@@ -13509,6 +13509,40 @@ test "Generator.generate: builds an executable that allocates through an arena w
     try std.testing.expectEqual(0, result.term.exited);
 }
 
+test "Generator.generate: builds a test executable whose tracking allocator passes balanced frees and reports a leak, a second free, an unknown free and a free with the wrong length" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    var output_directory = std.testing.tmpDir(.{});
+    defer output_directory.cleanup();
+    const allocator = arena.allocator();
+    const program_path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &program_directory.sub_path });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "tracking.mn", .data = "import mn::memory::{ self, Deinit, Tracking }\nimport mn::test::expect\n\ntest \"check: passes after a balanced allocate and free\"\n    var tracking: Tracking = ::init()\n    defer tracking.deinit()\n    with &tracking\n    const items = try memory::allocate(u8, 4)\n    memory::free(items)\n    try tracking.check()\n\ntest \"check: reports a missing free as a leak\"\n    var tracking: Tracking = ::init()\n    defer tracking.deinit()\n    with &tracking\n    _ = try memory::allocate(u8, 4)\n    try tracking.check()\n\ntest \"check: reports a second free\"\n    var tracking: Tracking = ::init()\n    defer tracking.deinit()\n    with &tracking\n    const items = try memory::allocate(u8, 4)\n    memory::free(items)\n    memory::free(items)\n    try tracking.check()\n\ntest \"check: reports a free of memory it did not hand out\"\n    var tracking: Tracking = ::init()\n    defer tracking.deinit()\n    const items = try memory::allocate(u8, 4) with memory::Heap\n    defer memory::free(items) with memory::Heap\n    memory::free(items) with &tracking\n    try tracking.check()\n\ntest \"check: reports a free with a different length\"\n    var tracking: Tracking = ::init()\n    defer tracking.deinit()\n    with &tracking\n    const items = try memory::allocate(u8, 4)\n    memory::free(items[..2])\n    try tracking.check()\n\ntest \"check: passes after a resize and a free with the new length\"\n    var tracking: Tracking = ::init()\n    defer tracking.deinit()\n    with &tracking\n    const items = try memory::allocate(u8, 4)\n    try expect(memory::resize(items, 2))\n    memory::free(items[..2])\n    try tracking.check()\n" });
+    var loader = @import("monolith").Loader.init(program_path, "library");
+    const modules = try loader.loadTestModules(&arena, std.testing.io, program_path, false);
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("monolith").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    var generator = Generator.init(try analyzer.analyze());
+    const file = try loader.buildModuleFileName(allocator, std.testing.io, loader.modules.items[modules[0]].path);
+    generator.tests = &.{.{ .module = modules[0], .file = file }};
+    const output_path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &output_directory.sub_path, "build", "tests" });
+    generator.executable_path = try std.fs.path.join(allocator, &.{ output_path, "test" });
+    try generator.generate(allocator, std.testing.io, "generators/c", output_path);
+
+    const build_directory = try output_directory.dir.openDir(std.testing.io, "build/tests", .{});
+    defer build_directory.close(std.testing.io);
+    const capture = "printf '%s\\n' '#!/bin/sh' 'cd \"$(dirname \"$0\")\" && exec ./test >stdout 2>stderr' > capture && chmod +x capture";
+    const created = try std.process.run(allocator, std.testing.io, .{ .argv = &.{ "sh", "-c", capture }, .cwd = .{ .dir = build_directory } });
+    try std.testing.expectEqual(0, created.term.exited);
+    var runner: @import("monolith").TestRunner = .{};
+    const status = try runner.run(allocator, std.testing.io, try std.fs.path.join(allocator, &.{ output_path, "capture" }));
+
+    try std.testing.expectEqual(1, status);
+    const expected = try std.fmt.allocPrint(allocator, "{s}/tracking.mn\n    check: passes after a balanced allocate and free\n    check: reports a missing free as a leak  failed: Leaked\n    check: reports a second free  failed: FreedTwice\n    check: reports a free of memory it did not hand out  failed: FreedUnknown\n    check: reports a free with a different length  failed: FreedWithWrongLength\n    check: passes after a resize and a free with the new length\n\n2 passed, 4 failed\n", .{program_path});
+    try std.testing.expectEqualStrings(expected, try build_directory.readFileAlloc(std.testing.io, "stderr", allocator, .unlimited));
+}
+
 test "Generator.generate: builds an executable that walks a directory with a path" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

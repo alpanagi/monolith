@@ -2651,8 +2651,8 @@ pub const NameResolver = struct {
             .range,
             .jump,
             .branching,
+            .case_literal,
             => return self.fail(expression.location, error.TypeMismatch),
-            .case_literal => return self.fail(expression.location, error.CaseWithoutEnum),
             .inferred_type => return self.fail(expression.location, error.TypeMismatch),
         }
     }
@@ -3143,34 +3143,9 @@ pub const NameResolver = struct {
                     },
                 }
             },
-            .call => |call| {
-                try self.expectBracedCasePattern(scope, pattern.location, call.callee);
-                try self.resolveNamesInExpression(scope, pattern);
-            },
             else => try self.resolveNamesInExpression(scope, pattern),
         }
         if (case.end) |*end| try self.resolveNamesInExpression(scope, end);
-    }
-
-    fn expectBracedCasePattern(self: *NameResolver, scope: Scope, location: token.Location, callee: ast.Name) ResolveError!void {
-        const case_name = switch (callee) {
-            .identifier => |identifier| name: {
-                if (isVisibleName(scope, identifier.name)) return;
-                if (try self.findDeclaredTarget(location, identifier.name) != null) return;
-                break :name identifier.name;
-            },
-            .path_expression => |path_expression| name: {
-                const target = try self.resolvePath(scope, location, buildRoute(path_expression));
-                if (target != .case) return;
-                break :name try std.mem.join(self.arena.allocator(), "::", path_expression.path);
-            },
-            .member => return,
-        };
-        const format = "a case's value is named in braces, not parentheses, e.g. `case {s}{{ value }}`";
-        const message = try std.fmt.allocPrint(self.arena.allocator(), format, .{case_name});
-        const name_error = self.fail(location, error.ParenthesizedCasePattern);
-        self.failure.?.message = message;
-        return name_error;
     }
 
     fn resolveCaseName(
@@ -4962,9 +4937,7 @@ pub const NameError = error{
     AnyInExternalFunction,
     InlineValue,
     ReservedImport,
-    CaseWithoutEnum,
     ParenthesizedCaseValue,
-    ParenthesizedCasePattern,
     LengthParameterOutsideArray,
     SelfConstructor,
     NotExternalField,
@@ -5282,9 +5255,7 @@ fn describeError(name_error: NameError) []const u8 {
         error.AnyInExternalFunction => "an external function cannot have an 'any' parameter",
         error.CallInArrayLength => "the length of an array in a type cannot come from a call, since nothing runs there",
         error.ReservedImport => "an import cannot make a reserved name available, use 'as' to name it",
-        error.CaseWithoutEnum => ast.case_without_enum_message,
         error.ParenthesizedCaseValue => "a case's value is written in braces, not parentheses, e.g. `Token::Number{ 42 }`",
-        error.ParenthesizedCasePattern => "a case's value is named in braces, not parentheses, e.g. `case Number{ digits }`",
         error.LengthParameterOutsideArray => "a length parameter of an instance is written alone as the length of an array in a signature",
         error.SelfConstructor => "`Self` is not a type in an instance for a type constructor; write the constructor's name instead",
         error.NotExternalField => "an external struct's fields must be numbers, bool, pointers, optional pointers, function pointers, arrays of these or external structs",
@@ -12206,46 +12177,6 @@ test "resolveBranchCase: resolves a constant and the end of a range" {
     try std.testing.expect(branches[1].cases[0].end.?.kind.identifier.resolution.? == .constant);
 }
 
-test "expectBracedCasePattern: rejects a case's value named in parentheses" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "enum Token\n    Number: i64\n    End\nfn show(token: Token) -> i64\n    match token\n        case (Number(digits)) return digits\n        case (End) return 0" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.ParenthesizedCasePattern, name_resolver.resolve());
-    try std.testing.expectEqual(token.Location{ .row = 6, .column = 15 }, name_resolver.failure.?.location.?);
-    try std.testing.expectEqualStrings("a case's value is named in braces, not parentheses, e.g. `case Number{ value }`", name_resolver.failure.?.message);
-}
-
-test "expectBracedCasePattern: rejects a case's value named in parentheses after its path" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "enum Token\n    Number: i64\n    End\nfn show(token: Token) -> i64\n    match token\n        case Token::Number(*digits)\n            return digits.*\n        case (End) return 0" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.ParenthesizedCasePattern, name_resolver.resolve());
-    try std.testing.expectEqual(token.Location{ .row = 6, .column = 14 }, name_resolver.failure.?.location.?);
-    try std.testing.expectEqualStrings("a case's value is named in braces, not parentheses, e.g. `case Token::Number{ value }`", name_resolver.failure.?.message);
-}
-
 test "resolveCaseName: resolves a type and leaves an undeclared case name to the type checker" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -18772,44 +18703,6 @@ test "checkName: rejects an alias that makes the name module available" {
 
     try std.testing.expectError(error.ReservedImport, analyzer.analyze());
     try std.testing.expectEqual(token.Location{ .row = 1, .column = 1 }, analyzer.failure.?.location.?);
-}
-
-test "expectOtherType: rejects the old form for a type of the module" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "struct Point\n    x: i32\nfn make(point: ::Point) -> i32 = point.x" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.CaseWithoutEnum, analyzer.analyze());
-    try std.testing.expectEqual(token.Location{ .row = 3, .column = 16 }, analyzer.failure.?.location.?);
-}
-
-test "expectOtherType: rejects the old form for a return type of the module" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "struct Point\n    x: i32\nfn make() -> ::Point = Point{ x = 1 }" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.CaseWithoutEnum, analyzer.analyze());
-    try std.testing.expectEqual(token.Location{ .row = 3, .column = 14 }, analyzer.failure.?.location.?);
 }
 
 test "dropResultLines: counts a parameter used on a dropped line as used" {

@@ -148,7 +148,7 @@ pub const Parser = struct {
         var position = offset.*;
         const keyword = self.match(&position, .keyword_test) orelse return null;
         const text = self.match(&position, .string_literal) orelse return self.fail(position, error.ExpectedTestText);
-        if (!try self.opensHeaderBlock(position)) return self.fail(position, error.ExpectedBlock);
+        if (!self.opensBlock(position)) return self.fail(position, error.ExpectedBlock);
         const body = try self.parseHeaderBlock(allocator, &position, 0);
         offset.* = position;
         const return_type: ast.Expression = .{ .kind = .{ .identifier = .{ .name = "void" } }, .location = keyword.location };
@@ -171,8 +171,7 @@ pub const Parser = struct {
         const signature = (try self.parseFunctionSignature(allocator, &position, null)) orelse {
             return self.fail(position, error.ExpectedFunctionKeyword);
         };
-        const next = self.tokens[position].kind;
-        if (next == .colon or next == .equals or self.opensBlock(position)) {
+        if (self.tokens[position].kind == .equals or self.opensBlock(position)) {
             return self.fail(position, error.ExternalFunctionBody);
         }
 
@@ -211,7 +210,7 @@ pub const Parser = struct {
         depth: usize,
     ) ParseError!?[]ast.Statement {
         if (self.match(offset, .equals) != null) return try self.parseEqualsBody(allocator, offset, depth);
-        if (!try self.opensHeaderBlock(offset.*)) return null;
+        if (!self.opensBlock(offset.*)) return null;
         return try self.parseHeaderBlock(allocator, offset, depth);
     }
 
@@ -476,42 +475,15 @@ pub const Parser = struct {
         }
     }
 
-    fn opensHeaderBlock(self: *Parser, offset: usize) ParseError!bool {
-        if (self.tokens[offset].kind == .colon) return self.fail(offset, error.HeaderColon);
-        return self.opensBlock(offset);
-    }
-
     fn expectHeaderEnd(self: *Parser, offset: usize) ParseError!void {
-        switch (self.tokens[offset].kind) {
-            .indent => {},
-            .colon => return self.fail(offset, error.HeaderColon),
-            else => return self.fail(offset, error.UnexpectedToken),
-        }
+        if (self.tokens[offset].kind != .indent) return self.fail(offset, error.UnexpectedToken);
     }
 
     fn openSameLineHeader(self: *Parser, offset: *usize, keyword: usize) ParseError!void {
         if (self.match(offset, .left_parenthesis) != null) return;
-        if (self.findHeaderColon(offset.*)) |colon| return self.fail(colon, error.HeaderColon);
         const branching = self.tokens[keyword].kind == .keyword_if;
         if (branching and self.opensBlock(offset.*)) return self.fail(keyword, error.MisplacedBranching);
         return self.fail(offset.*, error.ExpectedLeftParenthesis);
-    }
-
-    fn findHeaderColon(self: *const Parser, offset: usize) ?usize {
-        var depth: usize = 0;
-        var position = offset;
-        while (true) : (position += 1) {
-            switch (self.tokens[position].kind) {
-                .indent, .eof => return null,
-                .left_parenthesis, .left_bracket, .left_brace => depth += 1,
-                .right_parenthesis, .right_bracket, .right_brace => {
-                    if (depth == 0) return null;
-                    depth -= 1;
-                },
-                .colon => if (depth == 0) return position,
-                else => {},
-            }
-        }
     }
 
     fn parseIndentedBlock(
@@ -594,7 +566,6 @@ pub const Parser = struct {
         if (try self.parseReturn(allocator, offset, value_depth)) |statement| return statement;
         const else_depth: ?usize = if (owner) depth else null;
         if (try self.parseIf(allocator, offset, depth, else_depth, owner)) |statement| return statement;
-        if (self.isColonLabel(offset.*)) return self.fail(offset.*, error.LabelWithoutSigil);
         if (try self.parseWhile(allocator, offset, depth, else_depth, owner)) |statement| return statement;
         if (try self.parseFor(allocator, offset, depth, else_depth, owner)) |statement| return statement;
         if (try self.parseMatch(allocator, offset, depth, owner)) |statement| return statement;
@@ -801,7 +772,6 @@ pub const Parser = struct {
     ) ParseError!ValueNames {
         var position = offset.*;
         const variable = self.match(&position, .keyword_var) != null;
-        if (self.tokens[position].kind == .left_parenthesis) return self.fail(position, error.ParenthesizedPattern);
         const tuple = self.tokens[position].kind == .left_brace;
         const names = if (tuple)
             try self.parseElementNames(allocator, &position)
@@ -862,7 +832,6 @@ pub const Parser = struct {
         offset: *usize,
     ) ParseError![]ast.ElementName {
         var position = offset.*;
-        if (self.tokens[position].kind == .left_parenthesis) return self.fail(position, error.ParenthesizedPattern);
         if (self.match(&position, .left_brace) == null) {
             const name = try self.parseElementName(&position);
             offset.* = position;
@@ -924,7 +893,6 @@ pub const Parser = struct {
         const value = (try self.parseExpression(allocator, &position)) orelse {
             return self.fail(position, error.ExpectedExpression);
         };
-        if (self.tokens[position].kind == .colon) return self.fail(position, error.HeaderColon);
         if (!owner or !self.opensBlock(position)) return self.fail(position, error.ExpectedBlock);
         try self.expectHeaderEnd(position);
         var branches: std.ArrayList(ast.Branch) = .empty;
@@ -985,7 +953,7 @@ pub const Parser = struct {
         const body = if (block)
             try self.parseHeaderBlock(allocator, &position, depth)
         else
-            try self.parseBranchLine(allocator, &position, depth);
+            try self.parseSameLineBlock(allocator, &position, depth, false);
         const first_name = names.items.len;
         try names.appendSlice(allocator, value_names.names);
 
@@ -1013,16 +981,6 @@ pub const Parser = struct {
         return value_names;
     }
 
-    fn parseBranchLine(
-        self: *Parser,
-        allocator: std.mem.Allocator,
-        offset: *usize,
-        depth: usize,
-    ) ParseError![]ast.Statement {
-        if (self.tokens[offset.*].kind == .colon) return self.fail(offset.*, error.HeaderColon);
-        return self.parseSameLineBlock(allocator, offset, depth, false);
-    }
-
     fn parseBranchCase(
         self: *Parser,
         allocator: std.mem.Allocator,
@@ -1039,7 +997,6 @@ pub const Parser = struct {
         const pattern = (try self.parseOperation(allocator, &position)) orelse {
             return self.fail(position, error.ExpectedBranch);
         };
-        if (pattern.kind == .case_literal) return self.fail(offset.*, error.BranchCaseWithColons);
         var case: ast.BranchCase = .{ .pattern = pattern };
         if (self.match(&position, .dot_dot) != null) {
             case.range = true;
@@ -1080,12 +1037,6 @@ pub const Parser = struct {
         return name.kind.identifier;
     }
 
-    fn isColonLabel(self: *const Parser, offset: usize) bool {
-        if (self.tokens[offset].kind != .identifier or self.tokens[offset + 1].kind != .colon) return false;
-        const keyword = self.tokens[offset + 2].kind;
-        return keyword == .keyword_while or keyword == .keyword_for;
-    }
-
     fn matchElse(self: *Parser, offset: *usize, else_depth: ?usize) bool {
         const depth = else_depth orelse return false;
         const indentation = self.tokens[offset.*];
@@ -1102,7 +1053,6 @@ pub const Parser = struct {
         depth: usize,
         owner: bool,
     ) ParseError![]ast.Statement {
-        if (self.tokens[offset.*].kind == .colon) return self.fail(offset.*, error.HeaderColon);
         if (owner and self.opensBlock(offset.*)) return self.parseHeaderBlock(allocator, offset, depth);
         return self.parseSameLineBlock(allocator, offset, depth, true);
     }
@@ -1116,7 +1066,6 @@ pub const Parser = struct {
         }
         if (keyword.kind != .keyword_break and keyword.kind != .keyword_continue) return null;
         position += 1;
-        if (self.tokens[position].kind == .identifier) return self.fail(position, error.LabelWithoutSigil);
         var jump: ast.Jump = .{};
         if (self.match(&position, .at_sign) != null) {
             jump.label = (try self.expect(&position, .identifier, error.ExpectedIdentifier)).kind.identifier;
@@ -1205,7 +1154,6 @@ pub const Parser = struct {
         position += 1;
         switch (target.kind) {
             .identifier, .field_access, .index, .dereference => {},
-            .case_literal => return self.fail(offset.*, error.CaseWithoutEnum),
             else => return self.fail(offset.*, error.ExpectedTarget),
         }
         const value = (try self.parseValue(allocator, &position, depth)) orelse {
@@ -1239,11 +1187,8 @@ pub const Parser = struct {
         var position = offset.*;
         const keyword = self.tokens[position].kind;
         if (keyword != .keyword_const and keyword != .keyword_var) return null;
-        if (self.isConstantPointerStart(position)) return null;
         position += 1;
-        const opening = self.tokens[position].kind;
-        if (opening == .left_parenthesis) return self.fail(position, error.ParenthesizedPattern);
-        if (opening != .left_brace) return null;
+        if (self.tokens[position].kind != .left_brace) return null;
         const names = try self.parseElementNames(allocator, &position);
         _ = try self.expect(&position, .equals, error.ExpectedEquals);
         const value = (try self.parseValue(allocator, &position, depth)) orelse {
@@ -1308,7 +1253,7 @@ pub const Parser = struct {
         const name_location = self.tokens[position].location;
         const name = try self.expectName(&position);
         var fields: []ast.Field = &.{};
-        if (try self.opensHeaderBlock(position)) {
+        if (self.opensBlock(position)) {
             try self.expectHeaderEnd(position);
             const receiver = try buildReceiverExpression(allocator, name, name_location);
             fields = try self.parseMembers(allocator, &position, receiver, outer, sink, own, null);
@@ -1341,7 +1286,7 @@ pub const Parser = struct {
         const name_location = self.tokens[position].location;
         const name = try self.expectName(&position);
         var cases: std.ArrayList(ast.EnumCase) = .empty;
-        if (try self.opensHeaderBlock(position)) {
+        if (self.opensBlock(position)) {
             try self.expectHeaderEnd(position);
             const receiver = try buildReceiverExpression(allocator, name, name_location);
             const depth = try self.expectBlock(position, outer);
@@ -1547,7 +1492,7 @@ pub const Parser = struct {
         _ = try self.expect(&position, .right_parenthesis, error.ExpectedRightParenthesis);
         var functions: std.ArrayList(ast.FunctionSignature) = .empty;
         var defaults: std.ArrayList(?ast.Default) = .empty;
-        if (try self.opensHeaderBlock(position)) {
+        if (self.opensBlock(position)) {
             try self.parseTypeclassFunctions(allocator, &position, parameters.items, &functions, &defaults);
         }
 
@@ -1651,7 +1596,7 @@ pub const Parser = struct {
         }
         _ = try self.expect(&position, .right_parenthesis, error.ExpectedRightParenthesis);
         var count: usize = 0;
-        if (try self.opensHeaderBlock(position)) {
+        if (self.opensBlock(position)) {
             try self.expectHeaderEnd(position);
             const depth = try self.expectBlock(position, 0);
             while (try self.matchBlockLine(&position, depth, 0)) {
@@ -1887,9 +1832,6 @@ pub const Parser = struct {
         const right = (try self.parseOrElse(allocator, &position)) orelse {
             return self.fail(position, error.ExpectedExpression);
         };
-        if (findOperator(comparison_operators, self.tokens[position].kind) != null) {
-            return self.fail(position, error.ChainedComparison);
-        }
 
         offset.* = position;
         return try buildBinary(allocator, operator, operator_token.location, left, right);
@@ -2169,8 +2111,7 @@ pub const Parser = struct {
         offset: *usize,
     ) ParseError!?ast.Expression {
         if (self.tokens[offset.*].kind == .keyword_any) return self.fail(offset.*, error.MisplacedAny);
-        if (self.tokens[offset.*].kind == .keyword_const) return try self.parseConstantPointer(allocator, offset);
-        if (self.tokens[offset.*].kind == .keyword_many) return self.fail(offset.*, error.MisplacedMany);
+        if (self.isQualifier(offset.*, .keyword_const)) return try self.parseConstantPointer(allocator, offset);
         const keyword = self.tokens[offset.*].kind;
         if (keyword == .keyword_match) return self.fail(offset.*, error.MisplacedBranching);
         if (keyword == .keyword_if) return self.parseLineIf(allocator, offset);
@@ -2208,8 +2149,6 @@ pub const Parser = struct {
             literal.arguments = values.kind.composite_literal.elements;
             literal.braced = true;
         }
-        const next = self.tokens[position].kind;
-        if (next == .double_colon or next == .left_brace) return self.fail(offset.*, error.CaseWithoutEnum);
 
         offset.* = position;
         return .{ .kind = .{ .case_literal = literal }, .location = location };
@@ -2225,7 +2164,7 @@ pub const Parser = struct {
         const inlined = self.match(&position, .keyword_inline) != null;
         if (inlined and self.tokens[position].kind == .keyword_external) return self.fail(position, error.InlineExternalStruct);
         const keyword = self.match(&position, .keyword_struct) orelse return null;
-        if (!try self.opensHeaderBlock(position)) return self.fail(position, error.ExpectedBlock);
+        if (!self.opensBlock(position)) return self.fail(position, error.ExpectedBlock);
         try self.expectHeaderEnd(position);
         const receiver: ast.Expression = .{ .kind = .{ .identifier = .{ .name = "Self" } }, .location = keyword.location };
         var functions: std.ArrayList(ast.Declaration) = .empty;
@@ -2309,16 +2248,11 @@ pub const Parser = struct {
             if (!trailing_comma) break;
         }
         _ = try self.expect(&position, .right_bracket, error.ExpectedRightBracket);
-        const empty = elements.items.len == 0;
-        if (empty and self.tokens[position].kind == .keyword_const and !self.isQualifier(position, .keyword_const)) return self.fail(position, error.ConstPointerSyntax);
-        if (empty and self.tokens[position].kind == .keyword_many) return self.fail(position, error.MisplacedMany);
-        const has_comma = elements.items.len > 1 or trailing_comma;
-        if (has_comma or !self.isTypeStart(position)) {
+        if (elements.items.len != 1 or trailing_comma or !self.isTypeStart(position)) {
             offset.* = position;
             const tuple_type: ast.TupleType = .{ .elements = elements.items };
             return .{ .kind = .{ .tuple_type = tuple_type }, .location = bracket.location };
         }
-        if (empty) return self.fail(offset.*, error.MisplacedSlice);
         const length = try allocator.create(ast.Expression);
         length.* = elements.items[0];
         const array_type = try self.parseArrayType(allocator, &position, length);
@@ -2359,7 +2293,7 @@ pub const Parser = struct {
     fn isTypeStart(self: *Parser, offset: usize) bool {
         return switch (self.tokens[offset].kind) {
             .identifier, .asterisk, .question_mark, .left_parenthesis, .keyword_any => true,
-            .keyword_fn, .keyword_const, .keyword_many => self.tokens[offset + 1].kind == .left_parenthesis,
+            .keyword_fn, .keyword_const => self.tokens[offset + 1].kind == .left_parenthesis,
             .left_bracket => self.tokens[offset + 1].kind != .dot_dot,
             else => false,
         };
@@ -2367,10 +2301,7 @@ pub const Parser = struct {
 
     fn isSliceStart(self: *Parser, offset: usize) bool {
         if (self.tokens[offset].kind != .left_bracket or self.tokens[offset + 1].kind != .right_bracket) return false;
-        return switch (self.tokens[offset + 2].kind) {
-            .keyword_const, .keyword_many => true,
-            else => self.isTypeStart(offset + 2),
-        };
+        return self.isTypeStart(offset + 2);
     }
 
     fn parseSliceType(
@@ -2395,11 +2326,6 @@ pub const Parser = struct {
     ) ParseError!?ast.Expression {
         var position = offset.*;
         const asterisk = self.match(&position, .asterisk) orelse return null;
-        if (self.tokens[position].kind == .keyword_const) {
-            if (!self.isQualifier(position, .keyword_const)) return self.fail(position, error.ConstPointerSyntax);
-            if (self.tokens[position + 2].kind != .asterisk) return self.fail(position, error.ConstInsidePointer);
-        }
-        if (self.tokens[position].kind == .keyword_many) return self.fail(position, error.ManyPointerSyntax);
         const many = self.isManyStart(position);
         if (many) position += 3;
         if (!many and self.isSliceStart(position)) {
@@ -2437,7 +2363,6 @@ pub const Parser = struct {
     ) ParseError!ast.Expression {
         var position = offset.*;
         const keyword = self.tokens[position];
-        if (!self.isQualifier(position, .keyword_const)) return self.fail(position, error.ConstPointerSyntax);
         position += 2;
         if (self.tokens[position].kind != .asterisk) return self.fail(offset.*, error.ConstWithoutPointer);
         var pointer = (try self.parsePointerType(allocator, &position, true)).?;
@@ -2731,7 +2656,6 @@ pub const Parser = struct {
         if (self.match(offset, .asterisk) != null) {
             return .{ .kind = .{ .dereference = stored }, .location = value.location };
         }
-        if (self.tokens[offset.*].kind == .question_mark) return self.fail(offset.* - 1, error.RemovedUnwrap);
         const crossing = try self.matchCrossing(offset, .dot);
         const field = try self.expect(offset, .identifier, error.ExpectedIdentifier);
         if (self.match(offset, .left_parenthesis) != null) {
@@ -2884,18 +2808,12 @@ pub const ParseError = error{
     ExpectedErrorCase,
     ExpectedArrow,
     ExpectedType,
-    ConstPointerSyntax,
-    ManyPointerSyntax,
-    MisplacedMany,
-    MisplacedSlice,
     ConstWithoutPointer,
-    ConstInsidePointer,
     MisplacedBranching,
     NestedSameLineIf,
     MisplacedTypeDeclaration,
     ExpectedTestText,
     MisplacedTest,
-    HeaderColon,
     ExpectedEquals,
     ExpectedStatement,
     ExpectedExpression,
@@ -2908,21 +2826,16 @@ pub const ParseError = error{
     ParameterDefaultNotTrailing,
     TypeParameterDefault,
     ComptimeParameterDefault,
-    BranchCaseWithColons,
     LengthParameterType,
     ReservedImport,
-    CaseWithoutEnum,
     ExpectedBlock,
     UnexpectedIndentation,
     InconsistentIndentation,
-    ChainedComparison,
     ExpectedIn,
     ExpectedBranch,
     ExpectedCaseOrElse,
     ElseNotLast,
     NamedCases,
-    LabelWithoutSigil,
-    RemovedUnwrap,
     MisplacedAny,
     InlineExternal,
     InlineExternalStruct,
@@ -2931,7 +2844,6 @@ pub const ParseError = error{
     RangeOperand,
     DiscardedValueName,
     ExpectedDeferredStatement,
-    ParenthesizedPattern,
     MisplacedPrivate,
     MisplacedPublic,
     RepeatedPrivate,
@@ -3091,13 +3003,7 @@ fn describeError(parse_error: ParseError) []const u8 {
         error.ExpectedErrorCase => "expected a case",
         error.ExpectedArrow => "expected '->'",
         error.ExpectedType => "expected a type",
-        error.ConstPointerSyntax => "write const(*T) instead of *const T or const *T, with the pointer in parentheses",
-        error.ManyPointerSyntax => "write *[many]T instead of *many(T), with many in brackets",
-        error.MisplacedMany => "many is written only in brackets directly after *, e.g. *[many]T or const(*[many]T)",
-        error.MisplacedSlice => "[]T is allowed only directly after *, since a slice is a pointer: write *[]T or const(*[]T), e.g. *[]u8 instead of []u8",
         error.ConstWithoutPointer => "const(...) is written only around a pointer: const(*T), const(*[N]T), const(*[]T) or const(*[many]T); an optional read-only pointer is ?const(*T)",
-        error.ConstInsidePointer => "write const(*T) instead of *const(T), with const around the whole pointer",
-        error.HeaderColon => "a block has no ':' before it; write the header alone with the block indented below, e.g. `if count > limit`, or one statement on the same line, e.g. `if (count > limit) trim(list)`, `else 20` or `fn one -> u8 = 1`",
         error.MisplacedTypeDeclaration => "a struct, enum or error set can be declared only at the top level of a module or in the block of a struct or an enum",
         error.ExpectedTestText => "expected the text of the test after test, e.g. `test \"append: adds to the end\"`",
         error.MisplacedTest => "a test can be declared only at the top level of a module",
@@ -3115,21 +3021,16 @@ fn describeError(parse_error: ParseError) []const u8 {
         error.ParameterDefaultNotTrailing => "a parameter after one with a default needs a default too, since only trailing arguments can be left out",
         error.TypeParameterDefault => "a type parameter cannot have a default",
         error.ComptimeParameterDefault => "a comptime parameter cannot have a default",
-        error.BranchCaseWithColons => "a case of a match is written without a leading ::",
         error.LengthParameterType => "a compile-time parameter of an instance is an array length, written comptime N: usize",
         error.ReservedImport => "an import path cannot start with module::, which names the current module; a directory named module has to be renamed",
-        error.CaseWithoutEnum => ast.case_without_enum_message,
         error.ExpectedBlock => "expected an indented block",
         error.UnexpectedIndentation => "unexpected indentation",
         error.InconsistentIndentation => "indentation does not match any outer level",
-        error.ChainedComparison => "comparisons cannot be chained, use and",
         error.ExpectedIn => "expected 'in'",
         error.ExpectedBranch => "expected a case",
         error.ExpectedCaseOrElse => "expected 'case' or 'else'",
         error.ElseNotLast => "'else' must be the last branch",
         error.NamedCases => "a branch with several cases cannot name a value",
-        error.LabelWithoutSigil => "a label is written '@' and a name, e.g. '@outer while'",
-        error.RemovedUnwrap => "'.?' is not part of the language; write `value orelse unreachable`",
         error.MisplacedAny => "'any' can only be the type of a parameter",
         error.InlineExternal => "an external function cannot be inline",
         error.InlineExternalStruct => "an external struct cannot be inline, since C gives it its layout",
@@ -3138,7 +3039,6 @@ fn describeError(parse_error: ParseError) []const u8 {
         error.RangeOperand => "a range cannot be an operand",
         error.DiscardedValueName => "'as' needs a name, leave it out to leave the value without a name",
         error.ExpectedDeferredStatement => "expected a call, an assignment or a discard",
-        error.ParenthesizedPattern => "names that take a value apart are written in braces, not parentheses, e.g. `const { name, score } = pair`, `for { card, index } in Zip::zip({ cards, 0.. })` or `while map.pop() as { key, value }`",
         error.MisplacedPrivate => "private is written only before a top-level declaration other than an import or instance, before a function or type in the block of a struct, an enum or a typeclass, or before a struct field, e.g. `private fn build_text` or `private storage: *[]T`; at a use it is written between `.` or `::` and the name it crosses to, or before a field of a struct literal, e.g. `list.private.count`, `filesystem::private::build_path` or `{ private.bytes = text }`",
         error.MisplacedPublic => "public is written only before an import, e.g. `public import window::descriptor::WindowDescriptor`, since every declaration is reachable from other modules unless it is marked private",
         error.RepeatedPrivate => "private is written once before a declaration, a field or a name",
@@ -3679,17 +3579,6 @@ test "parseFunctionSignature: rejects a left out error set without a value type"
     try std.testing.expectEqual(token.Location{ .row = 1, .column = 14 }, parser.failure.?.location.?);
 }
 
-test "opensHeaderBlock: rejects a colon after a function signature" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn main():\n    noop");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.HeaderColon, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 10 }, parser.failure.?.location.?);
-}
-
 test "parseParameters: parses each parameter" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -3828,28 +3717,6 @@ test "parseOperand: rejects any as the target of a pointer type" {
     var parser = Parser.init(lexer.tokens.items);
 
     try std.testing.expectError(error.MisplacedAny, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 17 }, parser.failure.?.location.?);
-}
-
-test "parseOperand: rejects many without an asterisk" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn show(bytes: many(u8)) = noop");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.MisplacedMany, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 16 }, parser.failure.?.location.?);
-}
-
-test "parseOperand: rejects many without an asterisk in an optional" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn show(bytes: ?many(u8)) = noop");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.MisplacedMany, parser.parse(&arena));
     try std.testing.expectEqual(token.Location{ .row = 1, .column = 17 }, parser.failure.?.location.?);
 }
 
@@ -4534,28 +4401,6 @@ test "parseIf: parses a value name inside the parentheses of a same-line conditi
     try std.testing.expectEqualStrings("found", conditional.condition.kind.identifier.name);
 }
 
-test "expectHeaderEnd: rejects a colon after a condition before a block" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn main()\n    if ready:\n        start()");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.HeaderColon, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 2, .column = 13 }, parser.failure.?.location.?);
-}
-
-test "openSameLineHeader: rejects a colon after a same-line condition" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn main() = if ready: start()");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.HeaderColon, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 21 }, parser.failure.?.location.?);
-}
-
 test "parseIf: parses an else block on the line after the body" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -5190,17 +5035,6 @@ test "parseElementNames: rejects a missing closing brace" {
     try std.testing.expectEqual(token.Location{ .row = 1, .column = 32 }, parser.failure.?.location.?);
 }
 
-test "parseElementNames: rejects names in parentheses after for and as" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn main()\n    while map.pop() as (key, value)\n        noop\n");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.ParenthesizedPattern, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 2, .column = 24 }, parser.failure.?.location.?);
-}
-
 test "parseElementName: parses an underscore" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -5351,17 +5185,6 @@ test "parseMatch: parses branches with blocks and branches on one line" {
     try std.testing.expectEqual(0, branches[2].cases.len);
 }
 
-test "parseMatch: rejects a colon after the value" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn main()\n    match token:\n        case (End) noop");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.HeaderColon, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 2, .column = 16 }, parser.failure.?.location.?);
-}
-
 test "parseMatch: rejects a match without a block" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -5450,17 +5273,6 @@ test "parseBranch: numbers the names of each branch and parses names in braces a
     try std.testing.expect(second.branches[1].tuple);
     try std.testing.expectEqual(2, second.branches[1].first_name);
     try std.testing.expectEqualStrings("four", second.names[3].name);
-}
-
-test "parseBranch: rejects a colon after the cases" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn main()\n    match token\n        case End:\n            noop");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.HeaderColon, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 3, .column = 17 }, parser.failure.?.location.?);
 }
 
 test "parseBranch: rejects a case after a value name" {
@@ -5759,39 +5571,6 @@ test "matchElse: leaves an else after a statement that does not start its line" 
     try std.testing.expectEqualStrings("stop", branches[1].body[0].kind.call.kind.call.callee.identifier.name);
 }
 
-test "parseElseBlock: rejects a colon after else" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn main()\n    if (ready) step()\n    else: stop()");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.HeaderColon, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 3, .column = 9 }, parser.failure.?.location.?);
-}
-
-test "isColonLabel: rejects a label written with a colon before a while loop" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn main()\n    outer: while (running) step()");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.LabelWithoutSigil, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 2, .column = 5 }, parser.failure.?.location.?);
-}
-
-test "isColonLabel: rejects a label written with a colon before a for loop" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn main()\n    outer: for (item in items) step()");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.LabelWithoutSigil, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 2, .column = 5 }, parser.failure.?.location.?);
-}
-
 test "parseJump: parses break and continue with and without a label" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -5820,17 +5599,6 @@ test "parseJump: parses unreachable as a statement" {
     const body = module.declarations[0].kind.function_definition.body;
     try std.testing.expect(body[1].kind == .@"unreachable");
     try std.testing.expectEqual(token.Location{ .row = 3, .column = 5 }, body[1].location);
-}
-
-test "parseJump: rejects a label without the at sign" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn main()\n    @outer while (running) break outer");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.LabelWithoutSigil, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 2, .column = 34 }, parser.failure.?.location.?);
 }
 
 test "parseJump: rejects an at sign without a name" {
@@ -5992,17 +5760,6 @@ test "parseVariableDeclaration: rejects a missing value" {
 
     try std.testing.expectError(error.ExpectedExpression, parser.parse(&arena));
     try std.testing.expectEqual(token.Location{ .row = 1, .column = 29 }, parser.failure.?.location.?);
-}
-
-test "parseVariableDeclaration: rejects names in parentheses" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn main() = var (name, score) = pair");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.ParenthesizedPattern, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 17 }, parser.failure.?.location.?);
 }
 
 test "parseAssignment: parses an assignment to a field" {
@@ -6277,28 +6034,6 @@ test "parseTupleDeclaration: parses a pointer name among variable names in brace
     try std.testing.expect(!declaration.names[1].pointer);
 }
 
-test "parseTupleDeclaration: rejects names in parentheses" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn main() = const (path, record) = entry");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.ParenthesizedPattern, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 19 }, parser.failure.?.location.?);
-}
-
-test "parseTupleDeclaration: rejects names in parentheses after const" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn main()\n    const (name, score) = pair");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.ParenthesizedPattern, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 2, .column = 11 }, parser.failure.?.location.?);
-}
-
 test "parseConstantDeclaration: parses a path as the value" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -6427,17 +6162,6 @@ test "parseStructDefinition: parses fields in an indented block" {
     try std.testing.expectEqualStrings("i32", fields[0].type.kind.identifier.name);
     try std.testing.expectEqualStrings("y", fields[1].name);
     try std.testing.expectEqual(token.Location{ .row = 3, .column = 5 }, fields[1].location);
-}
-
-test "opensHeaderBlock: rejects a colon after the name of a struct" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("struct Card:\n    value: i32");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.HeaderColon, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 12 }, parser.failure.?.location.?);
 }
 
 test "parseStructDefinition: accepts a reserved word as the name of a struct and of an enum and an error set" {
@@ -6766,17 +6490,6 @@ test "parseBinary: combines error sets at the level of bitwise or" {
     const value = module.declarations[0].kind.constant_declaration.value.kind.binary;
     try std.testing.expectEqual(ast.BinaryOperator.bitwise_or, value.operator);
     try std.testing.expectEqual(ast.BinaryOperator.combine, value.left.kind.binary.operator);
-}
-
-test "parseMembers: rejects a field on the line of the colon" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("struct Meters: value: f64");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.HeaderColon, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 14 }, parser.failure.?.location.?);
 }
 
 test "parseMembers: rejects a line that is not a field" {
@@ -7822,28 +7535,6 @@ test "parseComparison: binds orelse tighter than a comparison" {
     try std.testing.expectEqual(ast.BinaryOperator.@"orelse", value.kind.binary.left.kind.binary.operator);
 }
 
-test "parseComparison: rejects a chained comparison" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn f() -> bool = return a < b < c");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.ChainedComparison, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 31 }, parser.failure.?.location.?);
-}
-
-test "parseComparison: rejects a chained equality" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn f() -> bool = return a == b != c");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.ChainedComparison, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 32 }, parser.failure.?.location.?);
-}
-
 test "parseComparison: parses a comparison in parentheses as an operand of a comparison" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -8239,17 +7930,6 @@ test "parseJumpExpression: parses unreachable as the fallback of orelse and catc
     const body = module.declarations[0].kind.function_definition.body;
     try std.testing.expect(body[0].kind.constant_declaration.value.kind.binary.right.kind.jump.kind == .@"unreachable");
     try std.testing.expect(body[1].kind.constant_declaration.value.kind.binary.right.kind.jump.kind == .@"unreachable");
-}
-
-test "parseJumpExpression: rejects a label without the at sign" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn f() = const a = b orelse break outer");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.LabelWithoutSigil, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 35 }, parser.failure.?.location.?);
 }
 
 test "parsePostfix: parses a chain of field accesses" {
@@ -8747,85 +8427,6 @@ test "parseBrackets: reads brackets with a trailing comma as a tuple type when a
     try std.testing.expectEqual(token.Location{ .row = 1, .column = 21 }, parser.failure.?.location.?);
 }
 
-test "parseBrackets: rejects const after empty brackets and names the new form" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn show(bytes: []const u8) = noop");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.ConstPointerSyntax, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 18 }, parser.failure.?.location.?);
-}
-
-test "parseBrackets: rejects many after empty brackets" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn show(bytes: []many(u8)) = noop");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.MisplacedMany, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 18 }, parser.failure.?.location.?);
-}
-
-test "parseBrackets: rejects a slice without a pointer and names the pointer form" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn main()\n    var bytes: []u8 = undefined\n    bytes = undefined");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.MisplacedSlice, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 2, .column = 16 }, parser.failure.?.location.?);
-    try std.testing.expectEqualStrings("[]T is allowed only directly after *, since a slice is a pointer: write *[]T or const(*[]T), e.g. *[]u8 instead of []u8", parser.failure.?.message);
-}
-
-test "parseBrackets: rejects a slice in a type argument without a pointer" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn show(lists: List([]u8)) = noop");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.MisplacedSlice, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 21 }, parser.failure.?.location.?);
-}
-
-test "parseBrackets: rejects the old read-only slice and names the new form" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn show(bytes: []const(u8)) = noop");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.MisplacedSlice, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 16 }, parser.failure.?.location.?);
-}
-
-test "parseBrackets: rejects many brackets without an asterisk and names the form" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn show(bytes: [many]u8) = noop");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.MisplacedMany, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 17 }, parser.failure.?.location.?);
-    try std.testing.expectEqualStrings("many is written only in brackets directly after *, e.g. *[many]T or const(*[many]T)", parser.failure.?.message);
-}
-
-test "parseBrackets: rejects many brackets as the element of an array" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn show(rows: *[4][many]u8) = noop");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.MisplacedMany, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 20 }, parser.failure.?.location.?);
-}
-
 test "parseSliceType: parses a slice type" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -8867,74 +8468,6 @@ test "parseSliceType: parses a constant slice type whose const spans several lin
     const slice_type = module.declarations[0].kind.function_definition.signature.parameters[0].type.kind.slice_type;
     try std.testing.expect(slice_type.constant);
     try std.testing.expectEqualStrings("u8", slice_type.element.kind.identifier.name);
-}
-
-test "parseSliceType: rejects a slice of a slice without a pointer" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn show(lines: *[][]u8) = noop");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.MisplacedSlice, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 19 }, parser.failure.?.location.?);
-}
-
-test "parsePointerType: rejects const after an asterisk and names the new form" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn show(card: *const Card) = noop");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.ConstPointerSyntax, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 16 }, parser.failure.?.location.?);
-}
-
-test "parsePointerType: rejects many after an asterisk and names the new form" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn show(bytes: *many u8) = noop");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.ManyPointerSyntax, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 17 }, parser.failure.?.location.?);
-}
-
-test "parsePointerType: rejects many const after an asterisk" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn show(bytes: *many const u8) = noop");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.ManyPointerSyntax, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 17 }, parser.failure.?.location.?);
-}
-
-test "parsePointerType: rejects the old many pointer and names the new form" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn show(bytes: *many(u8)) = noop");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.ManyPointerSyntax, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 17 }, parser.failure.?.location.?);
-    try std.testing.expectEqualStrings("write *[many]T instead of *many(T), with many in brackets", parser.failure.?.message);
-}
-
-test "parsePointerType: rejects the old read-only pointer and names the new form" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn show(card: *const(Card)) = noop");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.ConstInsidePointer, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 16 }, parser.failure.?.location.?);
-    try std.testing.expectEqualStrings("write const(*T) instead of *const(T), with const around the whole pointer", parser.failure.?.message);
 }
 
 test "parsePointerType: parses many and const after an asterisk" {
@@ -9823,18 +9356,6 @@ test "parseMember: parses a dereference" {
     try std.testing.expectEqual(token.Location{ .row = 1, .column = 24 }, value.location);
 }
 
-test "parseMember: rejects an optional unwrap and shows its replacement" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn f() -> i32 = return value.?");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.RemovedUnwrap, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 29 }, parser.failure.?.location.?);
-    try std.testing.expectEqualStrings("'.?' is not part of the language; write `value orelse unreachable`", parser.failure.?.message);
-}
-
 test "parseMember: rejects a dot without a name" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -10172,50 +9693,6 @@ test "parseCaseLiteral: reads a reserved name after the separator" {
     try std.testing.expect(value.kind.case_literal.called);
 }
 
-test "parseCaseLiteral: rejects a longer path, the old form for a declaration of the module" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn main() = ::Point::init()");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.CaseWithoutEnum, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 13 }, parser.failure.?.location.?);
-}
-
-test "parseCaseLiteral: rejects a path after a case with its value" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn make() = ::Point{ 1 }::init()");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.CaseWithoutEnum, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 13 }, parser.failure.?.location.?);
-}
-
-test "parseBranchCase: rejects a case with a leading separator in a block" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn give(mode: Mode) -> u8 = match mode\n    case ::Read\n        1");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.BranchCaseWithColons, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 2, .column = 10 }, parser.failure.?.location.?);
-}
-
-test "parseBranchCase: rejects a case with a leading separator on one line" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn give(mode: Mode) -> u8 = match mode\n    case (::Read) 1");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.BranchCaseWithColons, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 2, .column = 11 }, parser.failure.?.location.?);
-}
-
 test "parsePathStart: reads module before a separator as the current module" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -10253,17 +9730,6 @@ test "parsePathStart: leaves module later in a path as a name" {
     const value = module.declarations[0].kind.constant_declaration.value;
     try std.testing.expectEqualStrings("shapes", value.kind.path_expression.path[0]);
     try std.testing.expectEqualStrings("module", value.kind.path_expression.path[1]);
-}
-
-test "parseAssignment: rejects the old form of a declaration of the module as a target" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn give\n    ::total = 2");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.CaseWithoutEnum, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 2, .column = 5 }, parser.failure.?.location.?);
 }
 
 test "parseImport: rejects a path that starts with module" {
@@ -10313,17 +9779,6 @@ test "parseImport: keeps module later in a path" {
 
     const import_declaration = module.declarations[0].kind.import;
     try std.testing.expectEqualStrings("module", import_declaration.path[1]);
-}
-
-test "parseAssignment: rejects the old form of a declaration of the module as a target of a compound assignment" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn give\n    ::total += 1");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.CaseWithoutEnum, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 2, .column = 5 }, parser.failure.?.location.?);
 }
 
 test "parseArgument: reads an underscore as an inferred type" {
