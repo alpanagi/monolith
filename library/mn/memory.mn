@@ -29,28 +29,23 @@ typeclass Allocator(type A)
 
 
 fn allocate(type T, count: usize) -> Error!*[]T
-    with allocator
-    return allocator.allocate(T, count)
+    return mn::memory::allocator().allocate(T, count)
 
 
 fn(type T) resize(items: *[]T, count: usize) -> bool
-    with allocator
-    return allocator.resize(items, count)
+    return mn::memory::allocator().resize(items, count)
 
 
 fn(type T) free(items: const(*[]T))
-    with allocator
-    allocator.free(items)
+    mn::memory::allocator().free(items)
 
 
 fn create(type T) -> Error!*T
-    with allocator
-    return allocator.create(T)
+    return mn::memory::allocator().create(T)
 
 
 fn(type T) destroy(pointer: const(*T))
-    with allocator
-    allocator.destroy(pointer)
+    mn::memory::allocator().destroy(pointer)
 
 
 struct Heap
@@ -81,13 +76,13 @@ struct None
 
 fn Arena(type P: Allocator) -> type
     return struct
-        private parent: P
+        private parent: *P
         private block: ?*[many]u8
         used: usize
         capacity: usize
         last: usize
 
-        fn init(parent: P) -> Self = { parent = parent, block = null, used = 0, capacity = 0, last = 0 }
+        fn init(parent: *P) -> Self = { parent = parent, block = null, used = 0, capacity = 0, last = 0 }
 
 
         fn free_all(self: *Self)
@@ -148,113 +143,6 @@ instance(type P: Allocator) Allocator(Arena(P))
 instance(type P: Allocator) Deinit(Arena(P))
 
     fn deinit(arena: *Self) = arena.free_all()
-
-
-struct Tracking
-    private entries: *[]Entry
-    private count: usize
-    private fault: ?Error
-
-    fn init -> Self = { entries = {}, count = 0, fault = null }
-
-
-    fn check(self: const(*Self)) -> Error!void
-        if (self.fault as fault) return fault
-        for entry in self.entries[0..self.count]
-            if (entry.is_live) return Error::Leaked
-
-
-    private fn reserve(self: *Self) -> bool
-        if (self.count < self.entries.length) return true
-        var length = self.entries.length * 2
-        if (length == 0) length = 16
-        const pointer = mn_runtime_memory_allocate(mn::size(Entry) * length, mn::alignment(Entry)) orelse return false
-        const entries = mn::cast(*[many]Entry, pointer)[0..length]
-        if self.entries.length != 0
-            copy(entries, self.entries)
-            mn_runtime_memory_free(mn::cast(*[many]u8, self.entries.pointer))
-        self.entries = entries
-        return true
-
-
-    private fn record(self: *Self, address: *[many]u8, length: usize)
-        if self.find(address) as entry
-            entry.length = length
-            entry.is_live = true
-        else
-            self.entries[self.count] = { address, length, is_live = true }
-            self.count += 1
-
-
-    private fn find(self: *Self, address: *[many]u8) -> ?*Entry
-        for *entry in self.entries[0..self.count]
-            if (entry.address == address) return entry
-        return null
-
-
-    private fn release(self: *Self, address: *[many]u8, length: usize)
-        if self.find(address) as entry
-            if !entry.is_live
-                self.record_fault(Error::FreedTwice)
-            else if entry.length != length
-                self.record_fault(Error::FreedWithWrongLength)
-            else
-                mn_runtime_memory_free(address)
-                entry.is_live = false
-        else
-            self.record_fault(Error::FreedUnknown)
-
-
-    private fn record_fault(self: *Self, fault: Error)
-        if (self.fault == null) self.fault = fault
-
-    private struct Entry
-        address: *[many]u8
-        length: usize
-        is_live: bool
-
-    error Error
-        Leaked
-        FreedTwice
-        FreedUnknown
-        FreedWithWrongLength
-
-
-instance Allocator(Tracking)
-
-    fn allocate(tracking: *Self, type T, count: usize) -> Error!*[]T
-        if (count == 0) return {}
-        if mn::size(T) == 0
-            const empty: *[]T = {}
-            return empty.pointer[0..count]
-        if (!tracking.reserve()) return Error::OutOfMemory
-        const length = mn::size(T) * count
-        const pointer = mn_runtime_memory_allocate(length, mn::alignment(T)) orelse return Error::OutOfMemory
-        tracking.record(pointer, length)
-        return mn::cast(*[many]T, pointer)[0..count]
-
-
-    fn(type T) resize(tracking: *Self, items: *[]T, count: usize) -> bool
-        if (count > items.length) return false
-        if (mn::size(T) * items.length == 0) return true
-        const entry = tracking.find(mn::cast(*[many]u8, items.pointer)) orelse return false
-        if (!entry.is_live) return false
-        entry.length = mn::size(T) * count
-        return true
-
-
-    fn(type T) free(tracking: *Self, items: const(*[]T))
-        const length = mn::size(T) * items.length
-        if (length == 0) return
-        tracking.release(mn::cast(*[many]u8, items.pointer), length)
-
-
-instance Deinit(Tracking)
-
-    fn deinit(tracking: *Self)
-        for entry in tracking.entries[0..tracking.count]
-            if (entry.is_live) mn_runtime_memory_free(entry.address)
-        if (tracking.entries.length != 0) mn_runtime_memory_free(mn::cast(*[many]u8, tracking.entries.pointer))
 
 
 fn(type T) copy(destination: *[]T, source: const(*[]T))

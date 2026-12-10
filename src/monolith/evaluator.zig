@@ -197,7 +197,8 @@ pub const Evaluator = struct {
     fn isKnownResolution(self: *const Evaluator, resolution: ?ast.Resolution, calls: bool) bool {
         const resolved = resolution orelse return false;
         return switch (resolved) {
-            .constant, .function, .type, .case, .builtin => true,
+            .constant, .function, .type, .case => true,
+            .builtin => |builtin| builtin != .allocator,
             .local => |statement| {
                 if (statement.kind != .constant_declaration) return false;
                 return self.isKnownWith(statement.kind.constant_declaration.value, calls);
@@ -540,7 +541,7 @@ pub const Evaluator = struct {
     }
 
     fn evaluateBuiltin(self: *Evaluator, location: token.Location, call: ast.Call, builtin: ast.Builtin) EvaluateError!Value {
-        if (builtin == .@"align") return self.fail(location, error.CannotEvaluate);
+        if (builtin == .@"align" or builtin == .allocator or ast.isAtomicOperation(builtin)) return self.fail(location, error.CannotEvaluate);
         if (builtin == .@"error") unreachable;
         if (ast.findWrappingOperator(builtin)) |operator| return self.evaluateWrapping(call, operator);
         const target = (try self.evaluateExpression(&call.arguments[0].value)).type;
@@ -560,7 +561,9 @@ pub const Evaluator = struct {
                 return self.convertNumber(location, builtin, value, target.number);
             },
             .cast => return self.castPointer(location, target.pointer, &call.arguments[1].value),
-            .@"align", .@"error", .add_wrapping, .subtract_wrapping, .multiply_wrapping => unreachable,
+            .is_supported => return .{ .boolean = types.isAtomicType(target) },
+            .@"align", .@"error", .add_wrapping, .subtract_wrapping, .multiply_wrapping, .allocator => unreachable,
+            .load, .store, .exchange, .exchange_if_equal, .exchange_if_equal_weak, .add, .subtract, .bit_and, .bit_or, .bit_xor => unreachable,
         }
     }
 
@@ -655,6 +658,11 @@ pub const Evaluator = struct {
             .equal, .not_equal => {
                 const left = try self.evaluateExpression(binary.left);
                 const right = try self.evaluateExpression(binary.right);
+                const result_on_left = isResult(binary.left.*);
+                if (result_on_left or isResult(binary.right.*)) {
+                    const held = if (result_on_left) holdsError(left, right) else holdsError(right, left);
+                    return .{ .boolean = held == (binary.operator == .equal) };
+                }
                 return .{ .boolean = isEqual(left, right) == (binary.operator == .equal) };
             },
             .less_than, .less_than_or_equal, .greater_than, .greater_than_or_equal => {
@@ -1129,7 +1137,7 @@ pub const Evaluator = struct {
 
     fn executeOtherStatement(self: *Evaluator, statement: *const ast.Statement) EvaluateError!Flow {
         switch (statement.kind) {
-            .noop => return .next,
+            .noop, .function => return .next,
             .@"return" => unreachable,
             .discard, .call => {
                 try self.executeExpressionStatement(statement);
@@ -2015,6 +2023,16 @@ fn isSamePlace(one: Value.Pointer, two: Value.Pointer) bool {
     return one.root == two.root and std.mem.eql(usize, one.path, two.path);
 }
 
+fn isResult(expression: ast.Expression) bool {
+    const value_type = expression.type orelse return false;
+    return value_type == .result;
+}
+
+fn holdsError(result: Value, failure: Value) bool {
+    if (result != .failure) return false;
+    return isEqual(.{ .enumeration = result.failure }, failure);
+}
+
 test "Evaluator.isKnown: knows a local constant computed from constants but not one computed from a variable" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2462,6 +2480,30 @@ test "ArrayList: grows in place or by moving and reports running out of memory a
     try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 2 } }, exhausted);
 }
 
+test "ArrayList: appends a slice at compile time, growing once in place or by moving to the larger of double the capacity and the length needed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::container\nimport mn::convert::View\nimport mn::memory\nimport mn::memory::Allocator\nimport mn::memory::Deinit\nstruct Buffer\n    bytes: *[]u8\n    used: usize\n    last: usize\n    resizes: usize\n    frees: usize\ninstance Allocator(Buffer)\n\n    fn allocate(buffer: *Buffer, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (buffer.used + size > buffer.bytes.length) return memory::Error::OutOfMemory\n        buffer.last = buffer.used\n        buffer.used += size\n        return mn::cast(*[many]T, buffer.bytes[buffer.last..buffer.used].pointer)[0..count]\n    fn(type T) resize(buffer: *Buffer, items: *[]T, count: usize) -> bool\n        const size = mn::size(T) * count\n        if (items.length * mn::size(T) != buffer.used - buffer.last or buffer.last + size > buffer.bytes.length) return false\n        buffer.used = buffer.last + size\n        buffer.resizes += 1\n        return true\n    fn(type T) free(buffer: *Buffer, _: const(*[]T)) = buffer.frees += 1\nfn extend() -> memory::Error![6]usize\n    var storage: [256]u8 = undefined\n    var buffer = Buffer{ bytes = &storage, used = 0, last = 0, resizes = 0, frees = 0 }\n    var list = mn::container::ArrayList(u8)::init()\n    errdefer list.deinit() with &buffer\n    try list.append_slice(\"\") with &buffer\n    const empty = buffer.used\n    try list.append_slice(\"abc\") with &buffer\n    try list.append_slice(\"defghijklm\") with &buffer\n    const in_place = buffer.resizes\n    const ignored = try buffer.allocate(u8, 4)\n    defer buffer.free(ignored)\n    try list.append_slice(\"0123456789ABCDEFGHIJ\") with &buffer\n    const moved = buffer.frees\n    try list.append('!') with &buffer\n    const kept = memory::equal(list.view_as(const(*[]u8)), \"abcdefghijklm0123456789ABCDEFGHIJ!\")\n    const used = buffer.used\n    list.deinit() with &buffer\n    return { empty, in_place, moved, buffer.resizes, used, if (kept) 1 else 0 }\nconst EXTEND = extend() catch { 0, 0, 0, 0, 0, 0 }" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+
+    const declarations = loader.modules.items[0].declarations;
+    const extended = for (declarations) |declaration| {
+        if (declaration.kind == .constant_declaration and std.mem.eql(u8, declaration.kind.constant_declaration.name, "EXTEND")) break declaration.kind.constant_declaration.known.?.aggregate;
+    } else unreachable;
+    const expected = [_]u128{ 0, 1, 1, 2, 86, 1 };
+    for (expected, extended) |value, found| try std.testing.expectEqual(Value{ .integer = .{ .unsigned = value } }, found);
+}
+
 test "evaluateBuiltin: converts and truncates numbers at compile time" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2790,6 +2832,31 @@ test "evaluateBinary: compares arrays element by element" {
     const declarations = loader.modules.items[0].declarations;
     try std.testing.expectEqual(Value{ .boolean = true }, declarations[0].kind.constant_declaration.known.?.*);
     try std.testing.expectEqual(Value{ .boolean = false }, declarations[1].kind.constant_declaration.known.?.*);
+}
+
+test "evaluateBinary: compares a result with an error by the error it holds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "error Error\n    Missing\n    Broken\n    Code: u8\nfn make(code: u8) -> Error!u8\n    if (code == 0) return Error::Missing\n    if (code == 1) return Error::Code{ 7 }\n    return code\nconst HELD = make(0) == Error::Missing\nconst OTHER = make(0) == Error::Broken\nconst VALUE = make(5) == Error::Missing\nconst SAME = make(1) == Error::Code{ 7 }\nconst DIFFERENT = make(1) == Error::Code{ 8 }\nconst SWAPPED = Error::Missing != make(5)" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+
+    const declarations = loader.modules.items[0].declarations;
+    try std.testing.expectEqual(Value{ .boolean = true }, declarations[2].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .boolean = false }, declarations[3].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .boolean = false }, declarations[4].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .boolean = true }, declarations[5].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .boolean = false }, declarations[6].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .boolean = true }, declarations[7].kind.constant_declaration.known.?.*);
 }
 
 test "evaluateBinary: takes the right operand of orelse for null" {

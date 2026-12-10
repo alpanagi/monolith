@@ -1219,6 +1219,18 @@ pub fn isPointerOptional(value_type: Type) bool {
     return findInlineRepresentation(value_type.optional.child) == .pointer;
 }
 
+pub fn isAtomicType(value_type: Type) bool {
+    const has_atomic_kind = switch (value_type) {
+        .number => |number| switch (number) {
+            .i8, .i16, .i32, .i64, .i128, .isize, .u8, .u16, .u32, .u64, .u128, .usize => true,
+            .f16, .f32, .f64, .f128 => false,
+        },
+        .boolean, .pointer => true,
+        .void, .type, .@"struct", .@"enum", .array, .slice, .optional, .result, .tuple, .function, .variable, .application => false,
+    };
+    return has_atomic_kind and findLayout(value_type).size <= findLayout(.{ .number = .usize }).size;
+}
+
 fn hasVariables(value_type: Type) bool {
     return switch (value_type) {
         .variable => true,

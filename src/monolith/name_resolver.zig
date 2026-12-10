@@ -15,7 +15,10 @@ const Resolver = @import("type_checker.zig").Resolver;
 const TypeChecker = @import("type_checker.zig").TypeChecker;
 const Value = core.Value;
 
+const describeMissingAbove = @import("loader.zig").describeMissingAbove;
 const findBuiltin = @import("loader.zig").findBuiltin;
+const findRelativeBase = @import("loader.zig").findRelativeBase;
+const isBuiltinReachable = @import("loader.zig").isBuiltinReachable;
 
 const keywords = @import("name.zig").keywords;
 
@@ -48,6 +51,10 @@ pub const NameResolver = struct {
     resolving_public_imports: std.ArrayList(PublicImportReference) = .empty,
     preparing: bool = false,
     testing: bool = false,
+    resolving_template: bool = false,
+    current_function: ?ast.Resolution.Function = null,
+    offered_captures: ?OfferedCaptures = null,
+    captures: []const Capture = &.{},
     failure: ?Failure = null,
 
     pub fn init(
@@ -478,7 +485,7 @@ pub const NameResolver = struct {
             });
         }
         if (isReservedDeclarationName(module.path, declaration.kind, name)) return self.fail(location, error.ReservedName);
-        if (declaration.kind == .import and (isKeywordName(name) or std.mem.eql(u8, name, "module"))) return self.fail(location, error.ReservedImport);
+        if (declaration.kind == .import and (isKeywordName(name) or isRelativeWord(name))) return self.fail(location, error.ReservedImport);
         if (declaration.kind != .import and try self.hasMember(module.path, name)) {
             return self.fail(location, error.NamedLikeModule);
         }
@@ -576,6 +583,9 @@ pub const NameResolver = struct {
             try self.resolveParameterDefaults(signature);
         }
         self.bindings = typeclass_bindings;
+        const caller_resolving_template = self.resolving_template;
+        defer self.resolving_template = caller_resolving_template;
+        self.resolving_template = true;
         for (functions, definition.defaults) |signature, default| {
             const written = default orelse continue;
             if (ast.isGeneric(signature)) continue;
@@ -1025,13 +1035,16 @@ pub const NameResolver = struct {
         defer self.typeclass = caller_typeclass;
         defer self.bindings = caller_bindings;
         self.module_index = module_index;
-        self.self_type = null;
+        self.self_type = definition.enclosing_self_type;
         self.self_name = "Self";
         self.typeclass = null;
         self.bindings = definition.bindings;
         const caller_owner_name = self.owner_name;
         defer self.owner_name = caller_owner_name;
         self.owner_name = self.findOwnerName(definition.*);
+        const caller_captures = self.captures;
+        defer self.captures = caller_captures;
+        self.captures = self.findOfferedCaptures(module_index, index);
         if (definition.instance) |reference| {
             if (definition.template == null) try self.prepareInstanceFunction(definition, reference);
             self.bindings = definition.bindings;
@@ -1051,7 +1064,9 @@ pub const NameResolver = struct {
             const unique = signature.typeclass == null and index < module.declarations.len;
             if (unique) try self.expectUniqueMethod(module_index, index, receiver_type);
         }
+        if (definition.nested) try self.expectNestedNotGeneric(signature.*);
         try self.resolveConstraints(signature);
+        if (definition.nested) try self.expectNestedNotGeneric(signature.*);
         try self.resolveDeclaredTypes(signature);
         const caller_signature_definition = self.signature_definition;
         defer self.signature_definition = caller_signature_definition;
@@ -1060,6 +1075,13 @@ pub const NameResolver = struct {
         if (definition.default_of == null) try self.resolveParameterDefaults(signature);
         if (definition.instance) |reference| try self.inheritParameterDefaults(signature, reference);
         signature.progress = .done;
+    }
+
+    fn expectNestedNotGeneric(self: *NameResolver, signature: ast.FunctionSignature) NameError!void {
+        if (signature.declared.len > 0) return self.fail(signature.declared[0].location, error.GenericNestedFunction);
+        for (signature.parameters) |parameter| {
+            if (parameter.kind != .run_time) return self.fail(parameter.location, error.GenericNestedFunction);
+        }
     }
 
     fn resolveParameterDefaults(self: *NameResolver, signature: *ast.FunctionSignature) ResolveError!void {
@@ -1680,11 +1702,27 @@ pub const NameResolver = struct {
         const caller_testing = self.testing;
         defer self.testing = caller_testing;
         self.testing = definition.test_text != null;
+        const caller_resolving_template = self.resolving_template;
+        defer self.resolving_template = caller_resolving_template;
+        self.resolving_template = false;
+        const caller_current_function = self.current_function;
+        defer self.current_function = caller_current_function;
+        self.current_function = .{ .module = module_index, .declaration = index };
+        const caller_captures = self.captures;
+        defer self.captures = caller_captures;
+        self.captures = self.findOfferedCaptures(module_index, index);
+        if (definition.nested) self.self_type = definition.enclosing_self_type;
         if (definition.signature.receiver) |receiver| self.self_type = ast.extractType(receiver);
         self.self_name = if (definition.instance == null) "Self" else "";
         if (definition.default_of) |typeclass| self.module_index = typeclass.module;
         try self.resolveNamesInFunction(definition.*);
         definition.body_progress = .done;
+    }
+
+    fn findOfferedCaptures(self: *const NameResolver, module_index: usize, index: usize) []const Capture {
+        const offered = self.offered_captures orelse return &.{};
+        if (offered.function.module != module_index or offered.function.declaration != index) return &.{};
+        return offered.captures;
     }
 
     fn resolveExternalSignature(self: *NameResolver, module_index: usize, index: usize) ResolveError!void {
@@ -1784,6 +1822,15 @@ pub const NameResolver = struct {
             argument_index += 1;
             if (parameter.kind != .type) continue;
             try bindings.append(allocator, .{ .name = parameter.name, .target = .{ .type = argument.value.type } });
+        }
+        var bound_count: usize = 0;
+        for (signature.parameters) |parameter| {
+            if (parameter.kind != .run_time) bound_count += 1;
+        }
+        if (signature.declared.len > 0 and arguments.len == bound_count + signature.declared.len) {
+            for (signature.declared, arguments[bound_count..]) |declared, argument| {
+                try bindings.append(allocator, .{ .name = declared.name, .target = .{ .type = argument.value.type } });
+            }
         }
         const caller_module_index = self.module_index;
         const caller_self_type = self.self_type;
@@ -2779,6 +2826,7 @@ pub const NameResolver = struct {
                 try self.expectModifiedGroup(extractStatementLocals(locals[index..]));
             }
             if (self.isDroppedName(local.name)) continue;
+            if (local.statement.kind == .function) continue;
             if (local.statement.kind == .constant_declaration and local.statement.kind.constant_declaration.context) continue;
             const mutable = local.statement.kind == .variable_declaration;
             if (mutable and !local.use.modified) {
@@ -2888,8 +2936,139 @@ pub const NameResolver = struct {
             .@"break", .@"continue" => try self.resolveJump(block.loops.items, statement),
             .@"unreachable" => {},
             .replacement => |*replacement| try self.resolveReplacement(scope, statement.location, replacement),
+            .function => |*nested| return try self.declareNestedFunction(block, statement, nested),
         }
         return null;
+    }
+
+    fn declareNestedFunction(
+        self: *NameResolver,
+        block: Block,
+        statement: *ast.Statement,
+        nested: *ast.NestedFunction,
+    ) ResolveError!Local {
+        const allocator = self.arena.allocator();
+        const module = &self.loader.modules.items[self.module_index];
+        const name = nested.definition.signature.name;
+        if (isReservedName(module.path, name)) return self.fail(statement.location, error.ReservedName);
+        const function: ast.Resolution.Function = .{
+            .module = self.module_index,
+            .declaration = module.declarations.len + module.instances.items.len,
+        };
+        var bindings: std.ArrayList(ast.Binding) = .empty;
+        var captures: std.ArrayList(Capture) = .empty;
+        try bindings.appendSlice(allocator, self.bindings);
+        try captures.appendSlice(allocator, self.captures);
+        for (block.parameters) |parameter| {
+            if (parameter.hidden or ast.isDiscardedName(parameter.name)) continue;
+            try bindings.append(allocator, .{ .name = parameter.name, .target = .{ .enclosing_run_time = .parameter } });
+        }
+        for (block.locals.items) |*local| try self.captureLocal(&bindings, &captures, local);
+        try bindings.append(allocator, .{ .name = name, .target = .{ .function = function } });
+        var copy = try ast.cloneFunctionDefinition(allocator, nested.definition.*);
+        copy.bindings = bindings.items;
+        copy.nested = true;
+        copy.check_only = self.resolving_template;
+        copy.enclosing_self_type = if (std.mem.eql(u8, self.self_name, "Self")) self.self_type else null;
+        const created = try allocator.create(ast.Declaration);
+        created.* = .{
+            .kind = .{ .function_definition = copy },
+            .location = statement.location,
+            .enclosing = self.findEnclosingIndex(),
+        };
+        try module.instances.append(allocator, created);
+        nested.function = function;
+        const caller_offered_captures = self.offered_captures;
+        defer self.offered_captures = caller_offered_captures;
+        self.offered_captures = .{ .function = function, .captures = try removeCaptures(allocator, captures.items, name) };
+        try self.resolveFunctionBody(function.module, function.declaration);
+        return .{ .name = name, .target = .{ .function = function }, .statement = statement, .location = statement.location };
+    }
+
+    fn captureLocal(
+        self: *NameResolver,
+        bindings: *std.ArrayList(ast.Binding),
+        captures: *std.ArrayList(Capture),
+        local: *Local,
+    ) ResolveError!void {
+        const allocator = self.arena.allocator();
+        const target: ast.Binding.Target = switch (local.target) {
+            .type => |value_type| .{ .type = value_type },
+            .function => |function| .{ .function = function },
+            .typeclass => |typeclass| .{ .typeclass = typeclass },
+            .local => |statement| target: {
+                if (statement.kind != .constant_declaration) break :target .{ .enclosing_run_time = .local };
+                const constant = &statement.kind.constant_declaration;
+                if (constant.context) return;
+                if (!self.isKnownConstant(constant.*)) break :target .{ .enclosing_run_time = .local };
+                const captured = try allocator.create(ast.Captured);
+                captured.* = .{ .constant = constant };
+                break :target .{ .captured = captured };
+            },
+            .element => .{ .enclosing_run_time = .local },
+            .method, .namespace, .constant, .typeclass_method, .constructor, .case, .builtin => return,
+        };
+        try bindings.append(allocator, .{ .name = local.name, .target = target });
+        if (target != .enclosing_run_time) try captures.append(allocator, .{ .name = local.name, .use = &local.use });
+    }
+
+    fn findEnclosingIndex(self: *const NameResolver) ?usize {
+        const current = self.current_function orelse return null;
+        if (current.module != self.module_index) return null;
+        return current.declaration;
+    }
+
+    fn isKnownConstant(self: *NameResolver, constant: ast.ConstantDeclaration) bool {
+        const type_checker = self.type_checker orelse return false;
+        return type_checker.isKnown(self.loader.modules.items, constant.value);
+    }
+
+    fn markCaptured(self: *const NameResolver, name: []const u8) void {
+        var index = self.captures.len;
+        while (index > 0) {
+            index -= 1;
+            const capture = self.captures[index];
+            if (!std.mem.eql(u8, capture.name, name)) continue;
+            capture.use.used = true;
+            return;
+        }
+    }
+
+    fn hoistCaptured(self: *NameResolver, location: token.Location, captured: *ast.Captured) ResolveError!ast.Resolution.Constant {
+        if (captured.hoisted) |hoisted| return hoisted;
+        const allocator = self.arena.allocator();
+        const module = &self.loader.modules.items[self.module_index];
+        const index = module.declarations.len + module.instances.items.len;
+        const local = captured.constant;
+        const constant: ast.ConstantDeclaration = .{
+            .name = try std.fmt.allocPrint(allocator, "mn_captured_{d}_{s}", .{ index, local.name }),
+            .type = local.type,
+            .value = local.value,
+            .resolved = true,
+        };
+        const declaration = try allocator.create(ast.Declaration);
+        declaration.* = .{ .kind = .{ .constant_declaration = constant }, .location = location, .enclosing = self.findEnclosingIndex() };
+        try module.instances.append(allocator, declaration);
+        const hoisted: ast.Resolution.Constant = .{ .module = self.module_index, .declaration = index };
+        const type_checker = try self.prepareChecker();
+        type_checker.evaluateHoistedConstant(self.loader.modules.items, hoisted) catch |type_error| {
+            if (type_error == error.ExternalCall) return self.failEnclosingRunTime(location, local.name, .local);
+            self.adoptCheckerFailure(type_checker);
+            return type_error;
+        };
+        captured.hoisted = hoisted;
+        return hoisted;
+    }
+
+    fn failEnclosingRunTime(self: *NameResolver, location: token.Location, name: []const u8, kind: ast.EnclosingRunTime) ResolveError {
+        const failure = self.fail(location, error.EnclosingRunTimeName);
+        const format = "`{s}` is a run-time {s} of the enclosing function; a function inside a function sees only its own parameters and what is known at compile time";
+        const word = switch (kind) {
+            .parameter => "parameter",
+            .local => "local",
+        };
+        self.failure.?.message = try std.fmt.allocPrint(self.arena.allocator(), format, .{ name, word });
+        return failure;
     }
 
     fn resolveReplacement(
@@ -3210,16 +3389,6 @@ pub const NameResolver = struct {
         }
         if (isReservedName(module.path, constant.name)) {
             return self.fail(statement.location, error.ReservedName);
-        }
-        if (constant.with) {
-            if (hasAllocatorName(scope)) return self.fail(statement.location, error.AllocatorNameTaken);
-            if (findLocal(scope.locals, ast.context_local) != null) {
-                value.kind = .{ .identifier = .{ .name = ast.context_local } };
-                try self.resolveNamesInExpression(scope, value);
-            } else if (findTypedName(scope.parameters, ast.allocator_parameter) != null) {
-                try self.resolveNamesInExpression(scope, value);
-            }
-            return .{ .local = statement };
         }
         if (constant.type) |*written| {
             try self.resolveWrittenType(scope, written, value.*);
@@ -3550,7 +3719,7 @@ pub const NameResolver = struct {
         const resolution = callee.path_expression.resolution orelse return;
         if (resolution != .case) return;
         const format = "a case's value is written in braces, not parentheses, e.g. `{s}{{ value }}`";
-        const case_name = try std.mem.join(self.arena.allocator(), "::", callee.path_expression.path);
+        const case_name = try ast.renderPath(self.arena.allocator(), callee.path_expression.path);
         const message = try std.fmt.allocPrint(self.arena.allocator(), format, .{case_name});
         const name_error = self.fail(location, error.ParenthesizedCaseValue);
         self.failure.?.message = message;
@@ -3825,7 +3994,8 @@ pub const NameResolver = struct {
             .function => |function| {
                 const module = self.loader.modules.items[function.module];
                 const declaration = ast.findDeclaration(module, function.declaration).*;
-                if (ast.isMain(ast.extractFunctionSignature(declaration))) {
+                const nested = declaration.kind == .function_definition and declaration.kind.function_definition.nested;
+                if (!nested and ast.isMain(ast.extractFunctionSignature(declaration))) {
                     return self.fail(location, error.MainUsedAsValue);
                 }
                 return .{ .function = function };
@@ -4009,6 +4179,7 @@ pub const NameResolver = struct {
             const binding = self.bindings[binding_index];
             if (!std.mem.eql(u8, binding.name, name)) continue;
             if (binding.target == .constructor and std.mem.eql(u8, name, "Self")) return self.fail(location, error.SelfConstructor);
+            if (binding.target != .enclosing_run_time) self.markCaptured(name);
             return switch (binding.target) {
                 .type => |value_type| .{ .type = value_type },
                 .constant => |constant| .{ .constant = constant },
@@ -4018,6 +4189,10 @@ pub const NameResolver = struct {
                     .variable => .{ .constructor = constructor },
                     .typeclass_function => unreachable,
                 },
+                .function => |function| .{ .function = function },
+                .typeclass => |typeclass| .{ .typeclass = typeclass },
+                .captured => |captured| .{ .constant = try self.hoistCaptured(location, captured) },
+                .enclosing_run_time => |kind| self.failEnclosingRunTime(location, name, kind),
             };
         }
         if (self.self_type) |self_type| {
@@ -4166,7 +4341,22 @@ pub const NameResolver = struct {
         if (findTypedName(scope.parameters, last) != null) return null;
         if (std.mem.eql(u8, last, "Self")) return try self.resolveName(location, last);
         if (findBinding(self.bindings, last)) |binding| {
-            if (binding.target == .type) return .{ .type = binding.target.type };
+            switch (binding.target) {
+                .type => |value_type| {
+                    self.markCaptured(last);
+                    return .{ .type = value_type };
+                },
+                .typeclass => |typeclass| {
+                    self.markCaptured(last);
+                    return .{ .typeclass = typeclass };
+                },
+                .captured => |captured| {
+                    self.markCaptured(last);
+                    return self.findConstantOwner(try self.hoistCaptured(location, captured));
+                },
+                .enclosing_run_time => |kind| return self.failEnclosingRunTime(location, last, kind),
+                .constant, .constructor, .length, .function => {},
+            }
         }
         const index = self.findScopedDeclaration(last) orelse {
             const built_in_type = types.findBuiltInType(last) orelse return null;
@@ -4218,6 +4408,9 @@ pub const NameResolver = struct {
         copy.instance = definition.instance;
         copy.instance_arguments = definition.instance_arguments;
         copy.constraints = definition.constraints;
+        copy.test_text = definition.test_text;
+        copy.nested = definition.nested;
+        copy.enclosing_self_type = definition.enclosing_self_type;
         return copy;
     }
 
@@ -4276,7 +4469,7 @@ pub const NameResolver = struct {
     }
 
     fn findConstantOwner(self: *NameResolver, constant: ast.Resolution.Constant) ResolveError!?Target {
-        const declaration = &self.loader.modules.items[constant.module].declarations[constant.declaration];
+        const declaration = ast.findDeclaration(self.loader.modules.items[constant.module], constant.declaration);
         const caller_module_index = self.module_index;
         defer self.module_index = caller_module_index;
         self.module_index = constant.module;
@@ -4315,7 +4508,12 @@ pub const NameResolver = struct {
     ) ResolveError!Namespace {
         if (std.mem.eql(u8, name, ast.module_root)) {
             const module = self.loader.modules.items[self.module_index];
-            return .{ .path = module.path, .module = self.module_index, .directory = false };
+            return self.loader.findPath(module.path) orelse .{ .path = module.path, .module = self.module_index, .directory = false };
+        }
+        if (std.mem.eql(u8, name, ast.module_parent)) {
+            const module = self.loader.modules.items[self.module_index];
+            const base = findRelativeBase(module.path, &.{ast.module_parent}) orelse return self.failMissingAbove(location, 1);
+            return self.findAncestor(base);
         }
         if (findLocal(scope.locals, name) != null) return self.fail(location, error.NoMembers);
         if (findTypedName(scope.parameters, name) != null) {
@@ -4336,6 +4534,10 @@ pub const NameResolver = struct {
         crossing: Crossing,
     ) ResolveError!Namespace {
         const name = crossing.name;
+        if (std.mem.eql(u8, name, ast.module_parent)) {
+            if (namespace.path.len == 0) return self.failMissingAbove(location, ast.countRelativeNames(crossing.route.?.names));
+            return self.findAncestor(namespace.path[0 .. namespace.path.len - 1]);
+        }
         if (self.loader.findMember(namespace, name)) |member| {
             try self.expectNotCrossed(location, crossing);
             return member;
@@ -4349,6 +4551,18 @@ pub const NameResolver = struct {
         }
         if (namespace.directory) return self.failMissingModule(location, namespace.path, name);
         return self.fail(location, error.UnknownName);
+    }
+
+    fn findAncestor(self: *const NameResolver, path: ast.Path) Namespace {
+        return self.loader.findPath(path) orelse .{ .path = path, .module = null, .directory = true };
+    }
+
+    fn failMissingAbove(self: *NameResolver, location: token.Location, count: usize) ResolveError {
+        const module_path = self.loader.modules.items[self.module_index].path;
+        const message = try describeMissingAbove(self.arena.allocator(), module_path, count);
+        const name_error = self.fail(location, error.NoModuleAbove);
+        self.failure.?.message = message;
+        return name_error;
     }
 
     fn expectNamespace(
@@ -4381,8 +4595,10 @@ pub const NameResolver = struct {
     ) ResolveError!Target {
         const name = crossing.name;
         if (findBuiltin(namespace.path, name)) |builtin| {
-            try self.expectNotCrossed(location, crossing);
-            return .{ .builtin = builtin };
+            if (isBuiltinReachable(builtin, self.loader.modules.items[self.module_index].path)) {
+                try self.expectNotCrossed(location, crossing);
+                return .{ .builtin = builtin };
+            }
         }
         if (namespace.module) |module_index| {
             if (self.findMember(module_index, name)) |index| {
@@ -4925,12 +5141,12 @@ pub const NameError = error{
     DuplicateField,
     DuplicateMember,
     ReservedName,
-    AllocatorNameTaken,
     UnknownName,
     NotAFunction,
     MainUsedAsValue,
     NoMembers,
     ModuleNotFound,
+    NoModuleAbove,
     ConstantRefersToItself,
     StructContainsItself,
     CallInArrayLength,
@@ -5011,6 +5227,8 @@ pub const NameError = error{
     PrivateExternalField,
     PrivateInSignature,
     NeedlessPrivate,
+    EnclosingRunTimeName,
+    GenericNestedFunction,
 };
 
 const TypeCallEvaluation = struct {
@@ -5135,6 +5353,16 @@ const Loop = struct {
     label_used: bool = false,
 };
 
+const OfferedCaptures = struct {
+    function: ast.Resolution.Function,
+    captures: []const Capture,
+};
+
+const Capture = struct {
+    name: []const u8,
+    use: *ast.Use,
+};
+
 const ModuleStep = enum {
     skip,
     function,
@@ -5237,7 +5465,6 @@ fn describeError(name_error: NameError) []const u8 {
         error.DuplicateField => "field is already defined",
         error.DuplicateMember => "the block already has a field, case, function or type with this name",
         error.ReservedName => "name is reserved",
-        error.AllocatorNameTaken => "with allocator always reads the current allocator; rename the local or parameter named allocator",
         error.UnknownName => "unknown name",
         error.NotAFunction => "name is not a function",
         error.MainUsedAsValue => "main cannot be used as a value",
@@ -5249,6 +5476,7 @@ fn describeError(name_error: NameError) []const u8 {
         error.ReplacedNoInstance => "there is no instance of the typeclass for these types",
         error.NoMembers => "name has no members",
         error.ModuleNotFound => "there is no module with this name",
+        error.NoModuleAbove => "there is no module above for parent to name",
         error.ConstantRefersToItself => "constant refers to itself",
         error.StructContainsItself => "struct contains itself",
         error.InlineValue => "an inline function cannot be used as a value",
@@ -5330,6 +5558,8 @@ fn describeError(name_error: NameError) []const u8 {
         error.PrivateExternalField => "a field of an external struct cannot be private",
         error.PrivateInSignature => "a private type cannot appear in a declaration that is not private",
         error.NeedlessPrivate => "private at a use crosses into a private declaration or field of another module, and is written nowhere else",
+        error.EnclosingRunTimeName => "a function inside a function sees only its own parameters and what is known at compile time, not the run-time values of the enclosing function",
+        error.GenericNestedFunction => "a function inside a function cannot have type, comptime or any parameters, parameters whose type is a typeclass, or declared types for now",
     };
 }
 
@@ -5534,6 +5764,10 @@ fn isKeywordName(name: []const u8) bool {
     return keywords.has(name);
 }
 
+fn isRelativeWord(name: []const u8) bool {
+    return std.mem.eql(u8, name, "module") or std.mem.eql(u8, name, "parent");
+}
+
 fn isStandardLibrary(path: ast.Path) bool {
     return std.mem.eql(u8, path[0], "mn");
 }
@@ -5582,7 +5816,7 @@ fn renderCrossing(allocator: std.mem.Allocator, name: []const u8, crossing: Cros
     for (route.names, 0..) |segment, position| {
         if (position > 0) try text.appendSlice(allocator, "::");
         if (position == crossing.position or route.isCrossed(position)) try text.appendSlice(allocator, "private::");
-        try text.appendSlice(allocator, if (std.mem.eql(u8, segment, ast.module_root)) "module" else segment);
+        try text.appendSlice(allocator, ast.renderName(segment));
     }
     return text.items;
 }
@@ -5655,6 +5889,7 @@ fn dropDependent(
                 .tuple_declaration => |declaration| {
                     for (declaration.names) |name| try dependency.roots.append(allocator, name.name);
                 },
+                .function => |nested| try dependency.roots.append(allocator, nested.definition.signature.name),
                 .noop,
                 .@"return",
                 .discard,
@@ -5699,7 +5934,7 @@ fn dropDependent(
             .variable_declaration => |variable| {
                 if (mentionsAny(dependency.values.items, variable.value)) try dependency.values.append(allocator, variable.name);
             },
-            .noop, .@"return", .discard, .call, .tuple_declaration, .assignment, .@"defer", .@"break", .@"continue", .@"unreachable", .value, .replacement => {},
+            .noop, .@"return", .discard, .call, .tuple_declaration, .assignment, .@"defer", .@"break", .@"continue", .@"unreachable", .value, .replacement, .function => {},
         }
         try kept.append(allocator, copy);
     }
@@ -5709,6 +5944,7 @@ fn dropDependent(
 fn isDependentStatement(names: Names, statement: ast.Statement) bool {
     return switch (statement.kind) {
         .noop, .@"break", .@"continue", .@"unreachable", .replacement => false,
+        .function => true,
         .@"return" => |value| if (value) |returned| names.returns or isDependentExpression(names, returned, false) else false,
         .discard, .call, .value => |expression| isDependentExpression(names, expression, false),
         .constant_declaration => |constant| isDependentDeclaration(names, constant.type, constant.value),
@@ -5942,6 +6178,7 @@ fn collectStatementNames(
 ) std.mem.Allocator.Error!void {
     switch (statement.kind) {
         .noop, .@"break", .@"continue", .@"unreachable", .replacement => {},
+        .function => |nested| try collectFunctionNames(allocator, names, nested.definition.*),
         .@"defer" => |deferred| try collectStatementNames(allocator, names, deferred.statement.*),
         .@"return" => |value| if (value) |returned| try collectExpressionNames(allocator, names, returned),
         .discard, .call, .value => |expression| try collectExpressionNames(allocator, names, expression),
@@ -5990,6 +6227,16 @@ fn collectStatementNames(
             }
         },
     }
+}
+
+fn collectFunctionNames(
+    allocator: std.mem.Allocator,
+    names: *std.ArrayList([]const u8),
+    definition: ast.FunctionDefinition,
+) std.mem.Allocator.Error!void {
+    for (definition.signature.parameters) |parameter| try collectExpressionNames(allocator, names, parameter.type);
+    try collectExpressionNames(allocator, names, definition.signature.return_type);
+    for (definition.body) |statement| try collectStatementNames(allocator, names, statement);
 }
 
 fn collectExpressionNames(
@@ -6120,12 +6367,20 @@ fn findBinding(bindings: []const ast.Binding, name: []const u8) ?ast.Binding {
     return null;
 }
 
+fn removeCaptures(allocator: std.mem.Allocator, captures: []const Capture, name: []const u8) std.mem.Allocator.Error![]const Capture {
+    var kept: std.ArrayList(Capture) = .empty;
+    for (captures) |capture| {
+        if (!std.mem.eql(u8, capture.name, name)) try kept.append(allocator, capture);
+    }
+    return kept.items;
+}
+
 fn hasVariableBindings(bindings: []const ast.Binding) bool {
     for (bindings) |binding| {
         switch (binding.target) {
             .type => |value_type| if (value_type == .variable or value_type == .application) return true,
             .constructor => |constructor| if (constructor == .variable) return true,
-            .constant, .length => {},
+            .constant, .length, .function, .typeclass, .captured, .enclosing_run_time => {},
         }
     }
     return false;
@@ -6428,13 +6683,6 @@ fn findLoop(loops: []Loop, label: []const u8) ?*Loop {
         if (std.mem.eql(u8, loop_label, label)) return loop;
     }
     return null;
-}
-
-fn hasAllocatorName(scope: Scope) bool {
-    if (findTypedName(scope.parameters, ast.allocator_name) != null) return true;
-    const local = findLocal(scope.locals, ast.allocator_name) orelse return false;
-    const statement = local.statement.kind;
-    return statement != .constant_declaration or !statement.constant_declaration.with;
 }
 
 fn findLocal(locals: []Local, name: []const u8) ?*Local {
@@ -9844,6 +10092,26 @@ test "resolveTypedName: rejects a reserved parameter name" {
     try std.testing.expectEqual(token.Location{ .row = 1, .column = 8 }, name_resolver.failure.?.location.?);
 }
 
+test "resolveTypedName: accepts a parameter named parent and reads its field" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "struct Data\n    field: i32\n\nfn read(parent: Data) -> i32 = return parent.field" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+    try name_resolver.resolve();
+
+    const value = loader.modules.items[0].declarations[1].kind.function_definition.body[0].kind.@"return".?;
+    try std.testing.expectEqual(ast.Resolution{ .parameter = 0 }, value.kind.field_access.value.kind.identifier.resolution.?);
+}
+
 test "resolveTypedName: accepts a built-in type name as a parameter name" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -10932,7 +11200,7 @@ test "resolveNamesInBlock: counts an assignment in a nested block" {
     try std.testing.expectEqual(&body[0], assignment.target.kind.identifier.resolution.?.local);
 }
 
-test "resolveLocalConstant: rejects with allocator while a local named allocator is in scope" {
+test "resolveLocalConstant: sets the allocator from a parameter named allocator as from any other name" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -10942,50 +11210,15 @@ test "resolveLocalConstant: rejects with allocator while a local named allocator
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn f()\n    const allocator: u32 = 1\n    _ = allocator\n    with allocator\n    _ = allocator" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "struct Type\nfn f(allocator: *Type)\n    with allocator\n    _ = 1" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.AllocatorNameTaken, name_resolver.resolve());
-    try std.testing.expectEqual(token.Location{ .row = 4, .column = 5 }, name_resolver.failure.?.location.?);
-}
-
-test "resolveLocalConstant: rejects with allocator in a function with a parameter named allocator" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn f(allocator: u32)\n    _ = allocator\n    with allocator\n    _ = allocator" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.AllocatorNameTaken, name_resolver.resolve());
-    try std.testing.expectEqual(token.Location{ .row = 3, .column = 5 }, name_resolver.failure.?.location.?);
-}
-
-test "resolveLocalConstant: reads the allocator again after an earlier with allocator" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn f()\n    with allocator\n    _ = allocator\n    with allocator\n    _ = allocator" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
-
     try name_resolver.resolve();
+
+    const constant = loader.modules.items[0].declarations[1].kind.function_definition.body[0].kind.constant_declaration;
+    try std.testing.expect(constant.context);
+    try std.testing.expectEqual(ast.Resolution{ .parameter = 0 }, constant.value.kind.identifier.resolution.?);
 }
 
 test "resolveNamesInStatement: counts a compound assignment as a use and a modification" {
@@ -11196,6 +11429,363 @@ test "resolveNamesInStatement: resolves the value of a tuple declaration before 
     try std.testing.expectEqual(ast.Resolution{ .parameter = 0 }, body[0].kind.tuple_declaration.value.kind.identifier.resolution.?);
     const shadowed = body[1].kind.call.kind.call.arguments[0].value.kind.identifier.resolution.?;
     try std.testing.expectEqual(&body[0], shadowed.element.statement);
+}
+
+test "declareNestedFunction: resolves a call after the declaration to the function it declares" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn one()\n    fn two() = noop\n    two()" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+    try name_resolver.resolve();
+
+    const body = loader.modules.items[0].declarations[0].kind.function_definition.body;
+    const declared = body[0].kind.function.function.?;
+    try std.testing.expectEqual(declared, body[1].kind.call.kind.call.callee.identifier.resolution.?.function);
+    try std.testing.expect(ast.findDeclaration(loader.modules.items[0], declared.declaration).kind.function_definition.nested);
+}
+
+test "declareNestedFunction: leaves the name unknown before the declaration" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn one()\n    two()\n    fn two() = noop" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.UnknownName, name_resolver.resolve());
+    try std.testing.expectEqual(token.Location{ .row = 2, .column = 5 }, name_resolver.failure.?.location.?);
+}
+
+test "declareNestedFunction: leaves the name unknown outside its block" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn one()\n    if true\n        fn two() = noop\n        two()\n    two()" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.UnknownName, name_resolver.resolve());
+    try std.testing.expectEqual(token.Location{ .row = 5, .column = 5 }, name_resolver.failure.?.location.?);
+}
+
+test "declareNestedFunction: resolves a call in the body of the function to itself" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn one()\n    fn count(value: u8)\n        if (value > 0) count(value - 1)\n    count(3)" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+    try name_resolver.resolve();
+
+    const module = loader.modules.items[0];
+    const declared = module.declarations[0].kind.function_definition.body[0].kind.function.function.?;
+    const nested = ast.findDeclaration(module, declared.declaration).kind.function_definition;
+    const inner = nested.body[0].kind.@"if".body[0].kind.call.kind.call.callee.identifier.resolution.?.function;
+    try std.testing.expectEqual(declared, inner);
+}
+
+test "declareNestedFunction: shadows a top-level function from its declaration on" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn one() -> u8 = 1\nfn main()\n    _ = one()\n    fn one() -> u8 = 2\n    _ = one()" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+    try name_resolver.resolve();
+
+    const body = loader.modules.items[0].declarations[1].kind.function_definition.body;
+    const top_level: ast.Resolution.Function = .{ .module = 0, .declaration = 0 };
+    try std.testing.expectEqual(top_level, body[0].kind.discard.kind.call.callee.identifier.resolution.?.function);
+    try std.testing.expectEqual(body[1].kind.function.function.?, body[2].kind.discard.kind.call.callee.identifier.resolution.?.function);
+}
+
+test "declareNestedFunction: shadows an earlier function of the same name in its block" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn main()\n    fn two() = noop\n    two()\n    fn two() = noop\n    two()" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+    try name_resolver.resolve();
+
+    const body = loader.modules.items[0].declarations[0].kind.function_definition.body;
+    const first = body[0].kind.function.function.?;
+    const second = body[2].kind.function.function.?;
+    try std.testing.expect(first.declaration != second.declaration);
+    try std.testing.expectEqual(first, body[1].kind.call.kind.call.callee.identifier.resolution.?.function);
+    try std.testing.expectEqual(second, body[3].kind.call.kind.call.callee.identifier.resolution.?.function);
+}
+
+test "declareNestedFunction: rejects a reserved name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn main()\n    fn mn_helper() = noop\n    mn_helper()" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.ReservedName, name_resolver.resolve());
+    try std.testing.expectEqual(token.Location{ .row = 2, .column = 5 }, name_resolver.failure.?.location.?);
+}
+
+test "declareNestedFunction: rejects a run-time local of the enclosing function" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn one()\n    var total: u8 = 0\n    fn two() -> u8 = total\n    _ = two()" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.EnclosingRunTimeName, name_resolver.resolve());
+    try std.testing.expectEqual(token.Location{ .row = 3, .column = 22 }, name_resolver.failure.?.location.?);
+    try std.testing.expectEqualStrings("`total` is a run-time local of the enclosing function; a function inside a function sees only its own parameters and what is known at compile time", name_resolver.failure.?.message);
+}
+
+test "declareNestedFunction: rejects a run-time parameter of the enclosing function" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn one(count: u8)\n    fn two() -> u8 = count\n    _ = two()" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.EnclosingRunTimeName, name_resolver.resolve());
+    try std.testing.expectEqual(token.Location{ .row = 2, .column = 22 }, name_resolver.failure.?.location.?);
+    try std.testing.expectEqualStrings("`count` is a run-time parameter of the enclosing function; a function inside a function sees only its own parameters and what is known at compile time", name_resolver.failure.?.message);
+}
+
+test "declareNestedFunction: rejects a run-time local of a function two levels out" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn one()\n    var total: u8 = 0\n    fn two()\n        fn three() -> u8 = total\n        _ = three()\n    two()" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.EnclosingRunTimeName, name_resolver.resolve());
+    try std.testing.expectEqual(token.Location{ .row = 4, .column = 28 }, name_resolver.failure.?.location.?);
+}
+
+test "declareNestedFunction: rejects a name a loop of the enclosing function binds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn main()\n    for item in 0..3\n        fn two() -> usize = item\n        _ = two()" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.EnclosingRunTimeName, name_resolver.resolve());
+    try std.testing.expectEqual(token.Location{ .row = 3, .column = 29 }, name_resolver.failure.?.location.?);
+}
+
+test "declareNestedFunction: accepts a type parameter, a comptime parameter and a constant known at compile time of the enclosing function" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nfn size_of(type T, comptime count: usize) -> usize\n    const extra: usize = 2\n    fn total -> usize\n        return mn::size(T) * count + extra\n    return total()\nfn main()\n    _ = size_of(u32, 3)" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+
+    const module = loader.modules.items[0];
+    const instance_call = module.declarations[2].kind.function_definition.body[0].kind.discard.kind.call;
+    const instance = ast.findDeclaration(module, instance_call.callee.identifier.resolution.?.function.declaration).kind.function_definition;
+    const nested = ast.findDeclaration(module, instance.body[1].kind.function.function.?.declaration).kind.function_definition;
+    const sum = nested.body[0].kind.@"return".?.kind.binary;
+    const product = sum.left.kind.binary;
+    try std.testing.expectEqual(types.Type{ .number = .u32 }, product.left.kind.call.arguments[0].value.kind.identifier.resolution.?.type);
+    const count = findBinding(instance.bindings, "count").?.target.constant;
+    try std.testing.expectEqual(count, product.right.kind.identifier.resolution.?.constant);
+    const extra = sum.right.kind.identifier.resolution.?.constant;
+    try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 2 } }, ast.findDeclaration(module, extra.declaration).kind.constant_declaration.known.?.*);
+}
+
+test "declareNestedFunction: rejects a type parameter of its own" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn main()\n    fn two(type T) = noop\n    two(u8)" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.GenericNestedFunction, name_resolver.resolve());
+    try std.testing.expectEqual(token.Location{ .row = 2, .column = 17 }, name_resolver.failure.?.location.?);
+}
+
+test "declareNestedFunction: rejects a parameter whose type is a typeclass, directly or through a pointer" {
+    for ([_][]const u8{
+        "fn main()\n    const data = Data{ value = 1 }\n    fn two(_: Show) = noop\n    two(data)",
+        "fn main()\n    var data = Data{ value = 1 }\n    fn two(_: *Show) = noop\n    two(&data)",
+    }) |main| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var program_directory = std.testing.tmpDir(.{});
+        defer program_directory.cleanup();
+        const program_path = try std.fs.path.join(
+            arena.allocator(),
+            &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+        );
+        var loader = @import("loader.zig").Loader.init(program_path, program_path);
+        const source = try std.mem.concat(arena.allocator(), u8, &.{ "typeclass Show(type T)\n\n    fn show(self: T) -> u8\nstruct Data\n    value: u8\ninstance Show(Data)\n\n    fn show(self: Data) -> u8 = self.value\n", main });
+        try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = source });
+        try loader.loadMainModule(&arena, std.testing.io, "main");
+        var type_registry: types.Registry = .{};
+        var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+        try std.testing.expectError(error.GenericNestedFunction, analyzer.analyze());
+        try std.testing.expectEqual(token.Location{ .row = 11, .column = 12 }, analyzer.failure.?.location.?);
+    }
+}
+
+test "declareNestedFunction: accepts a constant known at compile time of an enclosing function that is resolved first" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn total -> usize\n    const extra: usize = 2\n    fn more -> usize = extra\n    return more()\nconst TOTAL = total()" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+
+    const known = loader.modules.items[0].declarations[1].kind.constant_declaration.known.?.*;
+    try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 2 } }, known);
+}
+
+test "declareNestedFunction: accepts a constant known at compile time of an enclosing function called before it is declared" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn main()\n    _ = total()\nfn total -> usize\n    const extra: usize = 2\n    fn more -> usize = extra\n    return more()" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    _ = try analyzer.analyze();
+}
+
+test "declareNestedFunction: rejects a constant of the enclosing function from a call that reaches an external function" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::process\nfn main()\n    const count = process::arguments().length\n    fn more -> usize = count\n    _ = more()" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.EnclosingRunTimeName, analyzer.analyze());
+    try std.testing.expectEqual(token.Location{ .row = 4, .column = 24 }, analyzer.failure.?.location.?);
+    try std.testing.expectEqualStrings("`count` is a run-time local of the enclosing function; a function inside a function sees only its own parameters and what is known at compile time", analyzer.failure.?.message);
 }
 
 test "resolveReplacement: rejects a replacement outside the body of a test" {
@@ -13618,7 +14208,7 @@ test "expectLength: rejects an array length computed by a call that allocates" {
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::memory\nimport mn::memory::Allocator\nfn take() -> memory::Error!usize\n    with allocator\n    const items = try allocator.allocate(u8, 1)\n    allocator.free(items)\n    return items.length\nfn main()\n    const size = take() catch 0\n    var bytes: [size]u8 = undefined\n    bytes[0] = 1\n    _ = bytes" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::memory\nimport mn::memory::Allocator\nfn take() -> memory::Error!usize\n    const allocator = memory::allocator()\n    const items = try allocator.allocate(u8, 1)\n    allocator.free(items)\n    return items.length\nfn main()\n    const size = take() catch 0\n    var bytes: [size]u8 = undefined\n    bytes[0] = 1\n    _ = bytes" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -15825,6 +16415,27 @@ test "resolveModule: accepts an import of a reserved name under another name" {
     try std.testing.expectEqualStrings("compile", loader.modules.items[0].declarations[0].kind.import.name);
 }
 
+test "resolveModule: rejects an import named parent" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    try program_directory.dir.createDirPath(std.testing.io, "shapes");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "shapes/parent.mn", .data = "fn area() = noop" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import shapes::parent" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.ReservedImport, name_resolver.resolve());
+    try std.testing.expectEqual(token.Location{ .row = 1, .column = 1 }, name_resolver.failure.?.location.?);
+}
+
 test "expectNamedSubmodule: rejects a public import named like a module of the directory of its module that it does not name" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -16040,6 +16651,97 @@ test "resolveFirstNamespace: rejects members of an imported function" {
     try std.testing.expectEqual(token.Location{ .row = 2, .column = 13 }, name_resolver.failure.?.location.?);
 }
 
+test "resolveFirstNamespace: resolves parent to the module above" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    try program_directory.dir.createDirPath(std.testing.io, "shapes");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "shapes/module.mn", .data = "fn area() = noop" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "shapes/circle.mn", .data = "fn draw() = parent::area()" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import shapes::circle" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+    try name_resolver.resolve();
+
+    const body = loader.modules.items[2].declarations[0].kind.function_definition.body;
+    const function = body[0].kind.call.kind.call.callee.path_expression.resolution.?.function;
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{"shapes"}), loader.modules.items[function.module].path);
+}
+
+test "resolveFirstNamespace: resolves parent in a module at the top to the root of the program" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    try program_directory.dir.createDirPath(std.testing.io, "shapes");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "square.mn", .data = "fn area() = noop" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "shapes/module.mn", .data = "fn draw() = parent::square::area()" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import shapes" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+    try name_resolver.resolve();
+
+    const body = loader.modules.items[1].declarations[0].kind.function_definition.body;
+    const function = body[0].kind.call.kind.call.callee.path_expression.resolution.?.function;
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{"square"}), loader.modules.items[function.module].path);
+}
+
+test "resolveFirstNamespace: rejects a private declaration of the module above without private, as its path does" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    try program_directory.dir.createDirPath(std.testing.io, "shapes");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "shapes/module.mn", .data = "private fn area() = noop" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "shapes/circle.mn", .data = "fn draw() = parent::area()" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import shapes::circle" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.PrivateDeclaration, name_resolver.resolve());
+    try std.testing.expectEqualStrings("`area` is private to `shapes`; write `parent::private::area` to use it anyway", name_resolver.failure.?.message);
+}
+
+test "resolveFirstNamespace: rejects parent in the root module" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "square.mn", .data = "fn area() = noop" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn main() = parent::square::area()" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.NoModuleAbove, name_resolver.resolve());
+    try std.testing.expectEqual(token.Location{ .row = 1, .column = 13 }, name_resolver.failure.?.location.?);
+    try std.testing.expectEqualStrings("`main` is the root of the program, so there is no module above it for `parent` to name", name_resolver.failure.?.message);
+}
+
 test "resolveMemberNamespace: rejects members of a function" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -16138,6 +16840,97 @@ test "resolveMemberNamespace: rejects an import of another module" {
     try std.testing.expectEqual(token.Location{ .row = 2, .column = 13 }, name_resolver.failure.?.location.?);
 }
 
+test "resolveMemberNamespace: resolves each parent to one module further up" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    try program_directory.dir.createDirPath(std.testing.io, "shapes");
+    try program_directory.dir.createDirPath(std.testing.io, "shapes/round");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "shapes/module.mn", .data = "fn area() = noop" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "shapes/round/circle.mn", .data = "fn draw() = parent::parent::area()" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import shapes::round::circle" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+    try name_resolver.resolve();
+
+    const body = loader.modules.items[2].declarations[0].kind.function_definition.body;
+    const function = body[0].kind.call.kind.call.callee.path_expression.resolution.?.function;
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{"shapes"}), loader.modules.items[function.module].path);
+}
+
+test "resolveMemberNamespace: rejects parent above the root of the program" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    try program_directory.dir.createDirPath(std.testing.io, "shapes");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "shapes/circle.mn", .data = "fn draw() = parent::parent::parent::area()" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import shapes::circle" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.NoModuleAbove, name_resolver.resolve());
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "shapes", "circle" }), name_resolver.failure.?.module.?);
+    try std.testing.expectEqual(token.Location{ .row = 1, .column = 13 }, name_resolver.failure.?.location.?);
+    try std.testing.expectEqualStrings("`parent::parent::parent` goes above the root of the program, which `shapes::circle` reaches with `parent::parent`", name_resolver.failure.?.message);
+}
+
+test "resolveMemberNamespace: names no module with module after parent" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    try program_directory.dir.createDirPath(std.testing.io, "shapes");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "shapes/module.mn", .data = "fn area() = noop" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "shapes/circle.mn", .data = "fn draw() = parent::module::area()" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import shapes::circle" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.ModuleNotFound, name_resolver.resolve());
+    try std.testing.expectEqualStrings("there is no module shapes::module", name_resolver.failure.?.message);
+}
+
+test "resolveMemberNamespace: rejects a module missing below a directory's own module through module, as its path does" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    try program_directory.dir.createDirPath(std.testing.io, "shapes");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "shapes/module.mn", .data = "fn draw() = module::missing::area()" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import shapes" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.ModuleNotFound, name_resolver.resolve());
+    try std.testing.expectEqualStrings("there is no module shapes::missing", name_resolver.failure.?.message);
+}
+
 test "resolveMember: reaches a declaration of a module and a module in its directory" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -16193,6 +16986,30 @@ test "resolveMember: reaches a sibling and its own declarations from the module 
         if (std.mem.eql(u8, module.path[0], "shapes")) count += 1;
     }
     try std.testing.expectEqual(2, count);
+}
+
+test "resolveMember: reaches a module below a directory's own module through module" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    try program_directory.dir.createDirPath(std.testing.io, "shapes");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "shapes/module.mn", .data = "fn draw() = module::circle::area()" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "shapes/circle.mn", .data = "fn area() = noop" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import shapes" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+    try name_resolver.resolve();
+
+    const body = loader.modules.items[1].declarations[0].kind.function_definition.body;
+    const function = body[0].kind.call.kind.call.callee.path_expression.resolution.?.function;
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "shapes", "circle" }), loader.modules.items[function.module].path);
 }
 
 test "resolveMember: resolves the built-in functions of mn through the module and through an import" {
@@ -16274,6 +17091,26 @@ test "resolveMember: rejects a reflection built-in directly under mn" {
 
     try std.testing.expectError(error.UnknownName, name_resolver.resolve());
     try std.testing.expectEqual(token.Location{ .row = 2, .column = 16 }, name_resolver.failure.?.location.?);
+}
+
+test "resolveMember: rejects an atomic built-in outside mn::atomic" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nconst SUPPORTED = mn::atomic::is_supported(u32)" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.UnknownName, name_resolver.resolve());
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{"main"}), name_resolver.failure.?.module.?);
+    try std.testing.expectEqual(token.Location{ .row = 2, .column = 19 }, name_resolver.failure.?.location.?);
 }
 
 test "resolveMember: rejects a call that ends at a directory" {

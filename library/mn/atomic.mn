@@ -1,0 +1,57 @@
+import mn
+
+
+enum Ordering
+    Relaxed
+    Acquire
+    Release
+    AcquireRelease
+    SequentiallyConsistent
+
+
+fn Atomic(type T) -> type
+    if (!mn::atomic::is_supported(T)) mn::comptime::error("Atomic(T) takes an integer, a bool or a pointer no wider than a machine word")
+    return struct
+        private value: T
+
+        fn init(value: T) -> Self = { value = value }
+
+
+        fn load(self: const(*Self), comptime ordering: Ordering) -> T = mn::atomic::load(&self.value, ordering)
+
+
+        fn store(self: *Self, value: T, comptime ordering: Ordering) = mn::atomic::store(&self.value, value, ordering)
+
+
+        fn exchange(self: *Self, value: T, comptime ordering: Ordering) -> T = mn::atomic::exchange(&self.value, value, ordering)
+
+
+        fn exchange_if_equal(
+            self: *Self,
+            expected: T,
+            value: T,
+            comptime success_ordering: Ordering,
+            comptime failure_ordering: Ordering,
+        ) -> ?T
+            var seen = expected
+            if (mn::atomic::exchange_if_equal(&self.value, &seen, value, success_ordering, failure_ordering)) return null
+            return seen
+
+
+        fn exchange_if_equal_weak(
+            self: *Self,
+            expected: T,
+            value: T,
+            comptime success_ordering: Ordering,
+            comptime failure_ordering: Ordering,
+        ) -> ?T
+            var seen = expected
+            if (mn::atomic::exchange_if_equal_weak(&self.value, &seen, value, success_ordering, failure_ordering)) return null
+            return seen
+
+
+        fn add(self: *Self, value: T, comptime ordering: Ordering) -> T = mn::atomic::add(&self.value, value, ordering)
+        fn subtract(self: *Self, value: T, comptime ordering: Ordering) -> T = mn::atomic::subtract(&self.value, value, ordering)
+        fn bit_and(self: *Self, value: T, comptime ordering: Ordering) -> T = mn::atomic::bit_and(&self.value, value, ordering)
+        fn bit_or(self: *Self, value: T, comptime ordering: Ordering) -> T = mn::atomic::bit_or(&self.value, value, ordering)
+        fn bit_xor(self: *Self, value: T, comptime ordering: Ordering) -> T = mn::atomic::bit_xor(&self.value, value, ordering)

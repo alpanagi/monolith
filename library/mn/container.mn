@@ -26,20 +26,16 @@ fn ArrayList(type T) -> type
 
 
         fn append(self: *Self, value: T) -> memory::Error!void
-            if self.count == self.storage.length
-                var capacity: usize = 8
-                if (self.storage.length > 0) capacity = self.storage.length * 2
-                if self.storage.length > 0 and memory::resize(self.storage, capacity)
-                    memory::refit(&self.storage, capacity)
-                else
-                    const storage = try memory::allocate(T, capacity)
-                    memory::copy(storage[..self.count], self.storage[..self.count])
-                    if self.storage.length > 0
-                        memory::free(memory::replace(&self.storage, storage))
-                    else
-                        self.storage = storage
+            if (self.count == self.storage.length) try self.grow(self.count + 1)
             self.storage[self.count] = value
             self.count += 1
+
+
+        fn append_slice(self: *Self, values: const(*[]T)) -> memory::Error!void
+            const needed = self.count + values.length
+            if (needed > self.storage.length) try self.grow(needed)
+            memory::copy(self.storage[self.count..needed], values)
+            self.count = needed
 
 
         fn pop(self: *Self) -> ?T
@@ -62,6 +58,21 @@ fn ArrayList(type T) -> type
             if (index != last) self.storage[index] = self.storage[last]
             self.count = last
             return removed
+
+
+        private fn grow(self: *Self, needed: usize) -> memory::Error!void
+            var capacity: usize = 8
+            if (self.storage.length > 0) capacity = self.storage.length * 2
+            if (needed > capacity) capacity = needed
+            if self.storage.length > 0 and memory::resize(self.storage, capacity)
+                memory::refit(&self.storage, capacity)
+            else
+                const storage = try memory::allocate(T, capacity)
+                memory::copy(storage[..self.count], self.storage[..self.count])
+                if self.storage.length > 0
+                    memory::free(memory::replace(&self.storage, storage))
+                else
+                    self.storage = storage
 
 
 instance(type E) Deinit(ArrayList(E))
@@ -93,8 +104,7 @@ instance(type T) View(*ArrayList(T), *[]T)
 instance stream::Writer(ArrayList(u8))
 
     fn write(list: *Self, bytes: const(*[]u8)) -> !void
-        for byte in bytes
-            try list.append(byte)
+        try list.append_slice(bytes)
 
 
 instance(type A: Encode(_, E), type E: Encoder) Encode(ArrayList(A), E)

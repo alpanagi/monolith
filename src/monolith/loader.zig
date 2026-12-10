@@ -14,6 +14,7 @@ const isName = @import("name.zig").isName;
 const isWordCharacter = @import("name.zig").isWordCharacter;
 const isWordStart = @import("name.zig").isWordStart;
 
+const root_module_name = "main";
 const runner_module_name = "runner";
 const script_module_name = "build";
 
@@ -40,7 +41,7 @@ pub const Loader = struct {
         try self.expectProgramLayout(allocator, io);
         const path = try allocator.dupe([]const u8, &.{name});
         _ = try self.loadModule(arena, io, path, try self.buildOuterFileName(allocator, path));
-        try self.loadReferencedModules(arena, io);
+        try self.loadReferencedModules(arena, io, false);
     }
 
     pub fn loadTestModules(
@@ -66,7 +67,7 @@ pub const Loader = struct {
         for (paths.items, modules) |path, *module| {
             module.* = self.findNamespace(path[0 .. path.len - 1], path[path.len - 1]).?.module.?;
         }
-        try self.loadReferencedModules(arena, io);
+        try self.loadReferencedModules(arena, io, true);
         return modules;
     }
 
@@ -79,7 +80,7 @@ pub const Loader = struct {
         self.runner_file = runner_file;
         const path = try arena.allocator().dupe([]const u8, &.{runner_module_name});
         _ = try self.loadModule(arena, io, path, runner_file);
-        try self.loadReferencedModules(arena, io);
+        try self.loadReferencedModules(arena, io, false);
     }
 
     pub fn buildModuleFileName(
@@ -102,6 +103,11 @@ pub const Loader = struct {
 
     pub fn findMember(self: *const Loader, namespace: Namespace, name: []const u8) ?Namespace {
         return self.findNamespace(namespace.path, name);
+    }
+
+    pub fn findPath(self: *const Loader, path: ast.Path) ?Namespace {
+        if (path.len == 0) return .{ .path = path, .module = null, .directory = true };
+        return self.findNamespace(path[0 .. path.len - 1], path[path.len - 1]);
     }
 
     pub fn hasMember(
@@ -225,21 +231,49 @@ pub const Loader = struct {
         return path.items;
     }
 
-    fn loadReferencedModules(self: *Loader, arena: *std.heap.ArenaAllocator, io: std.Io) LoadError!void {
+    fn loadReferencedModules(
+        self: *Loader,
+        arena: *std.heap.ArenaAllocator,
+        io: std.Io,
+        is_test_build: bool,
+    ) LoadError!void {
         const allocator = arena.allocator();
         var module_index: usize = 0;
         while (module_index < self.modules.items.len) : (module_index += 1) {
             const module = self.modules.items[module_index];
+            var has_test = false;
             for (module.declarations) |declaration| {
+                has_test = has_test or ast.isTest(declaration);
                 if (declaration.kind != .import) continue;
                 try self.loadPath(arena, io, declaration.kind.import.path);
             }
             for (module.paths) |path| {
+                if (ast.countRelativeNames(path) > 0) {
+                    try self.loadRelativePath(arena, io, module.path, path);
+                    continue;
+                }
                 const import = findImport(module, path[0]) orelse continue;
                 try self.loadPath(arena, io, try std.mem.concat(allocator, []const u8, &.{ import.path, path[1..] }));
             }
             if (module.has_range) try self.loadPath(arena, io, &.{ "mn", "range" });
+            if (is_test_build and has_test) try self.loadPath(arena, io, &.{ "mn", "test" });
         }
+    }
+
+    fn loadRelativePath(
+        self: *Loader,
+        arena: *std.heap.ArenaAllocator,
+        io: std.Io,
+        module_path: ast.Path,
+        path: ast.Path,
+    ) LoadError!void {
+        const base = findRelativeBase(module_path, path) orelse return;
+        if (std.mem.eql(u8, path[0], ast.module_root)) {
+            const namespace = self.findPath(module_path) orelse return;
+            if (!namespace.directory) return;
+        }
+        const absolute = try std.mem.concat(arena.allocator(), []const u8, &.{ base, path[ast.countRelativeNames(path)..] });
+        try self.loadPath(arena, io, absolute);
     }
 
     fn loadPath(self: *Loader, arena: *std.heap.ArenaAllocator, io: std.Io, path: ast.Path) LoadError!void {
@@ -402,6 +436,7 @@ pub const Loader = struct {
             self.failure.?.module = path;
             return parse_error;
         };
+        try self.resolveRelativeImports(allocator, path, module.declarations);
 
         try self.modules.append(allocator, .{
             .path = path,
@@ -410,6 +445,41 @@ pub const Loader = struct {
             .has_range = module.has_range,
         });
         return self.modules.items.len - 1;
+    }
+
+    fn resolveRelativeImports(
+        self: *Loader,
+        allocator: std.mem.Allocator,
+        module_path: ast.Path,
+        declarations: []ast.Declaration,
+    ) LoadError!void {
+        for (declarations) |*declaration| {
+            if (declaration.kind != .import) continue;
+            const import = &declaration.kind.import;
+            const count = ast.countRelativeNames(import.path);
+            if (count == 0) continue;
+            const base = findRelativeBase(module_path, import.path) orelse {
+                const message = try describeMissingAbove(allocator, module_path, count);
+                self.failure = .{ .module = module_path, .location = declaration.location, .message = message };
+                return error.NoModuleAbove;
+            };
+            const path = try std.mem.concat(allocator, []const u8, &.{ base, import.path[count..] });
+            if (path.len == 0) {
+                const format = "`{s}` names the root of the program from `{s}`, and the root is not a module that can be imported";
+                const prefix = try ast.renderPath(allocator, import.path[0..count]);
+                const message = try std.fmt.allocPrint(allocator, format, .{ prefix, try std.mem.join(allocator, "::", module_path) });
+                self.failure = .{ .module = module_path, .location = declaration.location, .message = message };
+                return error.RootImport;
+            }
+            if (import.crossings.len > 0) {
+                const crossings = try allocator.alloc(bool, path.len);
+                @memset(crossings[0..base.len], false);
+                @memcpy(crossings[base.len..], import.crossings[count..]);
+                import.crossings = crossings;
+            }
+            if (ast.isRelativeName(import.name)) import.name = path[path.len - 1];
+            import.path = path;
+        }
     }
 };
 
@@ -428,14 +498,31 @@ pub const LoadError = LexError ||
     ParseError ||
     std.Io.Dir.StatFileError ||
     std.Io.Dir.ReadFileAllocError ||
-    error{ ReservedModuleName, ModuleNextToDirectory, InvalidModuleName };
+    error{ ReservedModuleName, ModuleNextToDirectory, InvalidModuleName, NoModuleAbove, RootImport };
 
 pub fn isRootModuleName(name: []const u8) bool {
     return isName(name) and types.findBuiltInType(name) == null and !isLanguageModule(name);
 }
 
+pub fn findRelativeBase(module_path: ast.Path, path: ast.Path) ?ast.Path {
+    if (std.mem.eql(u8, path[0], ast.module_root)) return module_path;
+    const count = ast.countRelativeNames(path);
+    if (count > module_path.len or isRootModule(module_path)) return null;
+    return module_path[0 .. module_path.len - count];
+}
+
+pub fn describeMissingAbove(allocator: std.mem.Allocator, module_path: ast.Path, count: usize) std.mem.Allocator.Error![]const u8 {
+    if (isRootModule(module_path)) {
+        return std.fmt.allocPrint(allocator, "`{s}` is the root of the program, so there is no module above it for `parent` to name", .{module_path[0]});
+    }
+    const format = "`{s}` goes above the root of the program, which `{s}` reaches with `{s}`";
+    const written = try renderParents(allocator, count);
+    const reach = try renderParents(allocator, module_path.len);
+    return std.fmt.allocPrint(allocator, format, .{ written, try std.mem.join(allocator, "::", module_path), reach });
+}
+
 pub fn findBuiltin(path: ast.Path, name: []const u8) ?ast.Builtin {
-    if (!isLanguageModule(path[0])) return null;
+    if (path.len == 0 or !isLanguageModule(path[0])) return null;
     const builtin = std.meta.stringToEnum(ast.Builtin, name) orelse return null;
     const namespace = findBuiltinNamespace(builtin) orelse {
         if (path.len == 1) return builtin;
@@ -459,11 +546,21 @@ pub fn isLanguageNamespace(path: ast.Path) bool {
     return false;
 }
 
+pub fn isBuiltinReachable(builtin: ast.Builtin, module_path: ast.Path) bool {
+    const namespace = findBuiltinNamespace(builtin) orelse return true;
+    if (isLanguageNamespace(&.{ "mn", namespace }) or builtin == .allocator) return true;
+    if (module_path.len != 2 or !isLanguageModule(module_path[0])) return false;
+    return std.mem.eql(u8, module_path[1], namespace);
+}
+
 fn findBuiltinNamespace(builtin: ast.Builtin) ?[]const u8 {
     return switch (builtin) {
         .length, .join => "reflection",
         .@"error" => "comptime",
         .add_wrapping, .subtract_wrapping, .multiply_wrapping => "math",
+        .is_supported, .load, .store, .exchange, .exchange_if_equal, .exchange_if_equal_weak => "atomic",
+        .add, .subtract, .bit_and, .bit_or, .bit_xor => "atomic",
+        .allocator => "memory",
         .size, .alignment, .convert, .truncate, .cast, .@"align" => null,
     };
 }
@@ -504,6 +601,16 @@ fn isWord(name: []const u8) bool {
         if (!isWordCharacter(byte)) return false;
     }
     return true;
+}
+
+fn renderParents(allocator: std.mem.Allocator, count: usize) std.mem.Allocator.Error![]const u8 {
+    const names = try allocator.alloc([]const u8, count);
+    @memset(names, ast.module_parent);
+    return ast.renderPath(allocator, names);
+}
+
+fn isRootModule(path: ast.Path) bool {
+    return path.len == 1 and std.mem.eql(u8, path[0], root_module_name);
 }
 
 fn isDirectoryModuleName(name: []const u8) bool {
@@ -632,25 +739,6 @@ test "loadMainModule: reads the entry and not the module in its directory" {
     try std.testing.expectEqual(1, loader.modules.items[0].declarations.len);
 }
 
-test "loadMainModule: rejects an import path that starts with module when the directory exists" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const io = std.testing.io;
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    try program_directory.dir.createDirPath(io, "module");
-    try program_directory.dir.writeFile(io, .{ .sub_path = "module/thing.mn", .data = "const VALUE: i32 = 1" });
-    try program_directory.dir.writeFile(io, .{ .sub_path = "main.mn", .data = "const VALUE: i32 = 1\nimport module::thing" });
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = Loader.init(program_path, program_path);
-
-    try std.testing.expectError(error.ReservedImport, loader.loadMainModule(&arena, io, "main"));
-    try std.testing.expectEqual(token.Location{ .row = 2, .column = 1 }, loader.failure.?.location.?);
-}
-
 test "loadTestModules: loads every file under the directory in the order of its module path" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -670,7 +758,9 @@ test "loadTestModules: loads every file under the directory in the order of its 
     try std.testing.expectEqualDeep(@as(ast.Path, &.{"one"}), loader.modules.items[modules[0]].path);
     try std.testing.expectEqualDeep(@as(ast.Path, &.{ "one", "two" }), loader.modules.items[modules[1]].path);
     try std.testing.expectEqualDeep(@as(ast.Path, &.{"two"}), loader.modules.items[modules[2]].path);
-    try std.testing.expectEqual(4, loader.modules.items.len);
+    try std.testing.expectEqual(5, loader.modules.items.len);
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "mn", "test" }), loader.modules.items[3].path);
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "mn", "memory" }), loader.modules.items[4].path);
 }
 
 test "loadTestModules: rejects a file whose name cannot be the name of a module" {
@@ -1177,6 +1267,60 @@ test "loadReferencedModules: loads mn::range for a range" {
     try std.testing.expectEqualDeep(@as(ast.Path, &.{ "mn", "range" }), loader.modules.items[1].path);
 }
 
+test "loadReferencedModules: loads mn::test for a module with a test in a test build" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    var compiler_directory = std.testing.tmpDir(.{});
+    defer compiler_directory.cleanup();
+    try compiler_directory.dir.createDirPath(io, "mn");
+    try compiler_directory.dir.writeFile(io, .{ .sub_path = "mn/test.mn", .data = "struct TrackingAllocator\n" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "main.mn", .data = "fn main = noop\n\ntest \"main: does nothing\"\n    noop\n" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    const compiler_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &compiler_directory.sub_path },
+    );
+    var loader = Loader.init(program_path, compiler_path);
+
+    _ = try loader.loadTestModules(&arena, io, program_path, false);
+
+    try std.testing.expectEqual(2, loader.modules.items.len);
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "mn", "test" }), loader.modules.items[1].path);
+}
+
+test "loadReferencedModules: loads no mn::test for a module with a test in a program build" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    var compiler_directory = std.testing.tmpDir(.{});
+    defer compiler_directory.cleanup();
+    try compiler_directory.dir.createDirPath(io, "mn");
+    try compiler_directory.dir.writeFile(io, .{ .sub_path = "mn/test.mn", .data = "struct TrackingAllocator\n" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "main.mn", .data = "fn main = noop\n\ntest \"main: does nothing\"\n    noop\n" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    const compiler_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &compiler_directory.sub_path },
+    );
+    var loader = Loader.init(program_path, compiler_path);
+
+    try loader.loadMainModule(&arena, io, "main");
+
+    try std.testing.expectEqual(1, loader.modules.items.len);
+    try std.testing.expect(loader.findRoot("mn") == null);
+}
+
 test "loadReferencedModules: loads no module of the library for an import of mn" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1194,6 +1338,50 @@ test "loadReferencedModules: loads no module of the library for an import of mn"
 
     try std.testing.expectEqual(1, loader.modules.items.len);
     try std.testing.expectEqual(null, loader.findRoot("mn").?.module);
+}
+
+test "loadRelativePath: loads the module that a path in code names through parent" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    try program_directory.dir.createDirPath(io, "shapes");
+    try program_directory.dir.writeFile(io, .{ .sub_path = "main.mn", .data = "import shapes::circle" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "shapes/circle.mn", .data = "fn draw() = parent::square::area()" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "shapes/square.mn", .data = "fn area() = noop" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = Loader.init(program_path, program_path);
+
+    try loader.loadMainModule(&arena, io, "main");
+
+    try std.testing.expectEqual(3, loader.modules.items.len);
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "shapes", "square" }), loader.modules.items[2].path);
+}
+
+test "loadRelativePath: loads the module below a directory's own module that a path in code names through module" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    try program_directory.dir.createDirPath(io, "shapes");
+    try program_directory.dir.writeFile(io, .{ .sub_path = "main.mn", .data = "import shapes" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "shapes/module.mn", .data = "fn draw() = module::circle::area()" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "shapes/circle.mn", .data = "fn area() = noop" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = Loader.init(program_path, program_path);
+
+    try loader.loadMainModule(&arena, io, "main");
+
+    try std.testing.expectEqual(3, loader.modules.items.len);
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "shapes", "circle" }), loader.modules.items[2].path);
 }
 
 test "loadNamespace: loads a module at the top" {
@@ -1547,4 +1735,208 @@ test "loadModule: records the file it cannot read" {
     const file = try std.fs.path.join(arena.allocator(), &.{ program_path, "missing.mn" });
     const expected = try std.fmt.allocPrint(arena.allocator(), "cannot read '{s}': FileNotFound", .{file});
     try std.testing.expectEqualStrings(expected, loader.failure.?.message);
+}
+
+test "resolveRelativeImports: resolves module at the start of an import in a directory's own module to a module in its directory" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    try program_directory.dir.createDirPath(io, "shapes");
+    try program_directory.dir.writeFile(io, .{ .sub_path = "main.mn", .data = "import shapes" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "shapes/module.mn", .data = "import module::circle" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "shapes/circle.mn", .data = "fn draw() = noop" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = Loader.init(program_path, program_path);
+
+    try loader.loadMainModule(&arena, io, "main");
+
+    const import = loader.modules.items[1].declarations[0].kind.import;
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "shapes", "circle" }), import.path);
+    try std.testing.expectEqualStrings("circle", import.name);
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "shapes", "circle" }), loader.modules.items[2].path);
+}
+
+test "resolveRelativeImports: resolves module at the start of an import in the main module to the main module and not to a directory named module" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    try program_directory.dir.createDirPath(io, "module");
+    try program_directory.dir.writeFile(io, .{ .sub_path = "module/thing.mn", .data = "const VALUE: i32 = 1" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "main.mn", .data = "const VALUE: i32 = 1\nimport module::thing" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = Loader.init(program_path, program_path);
+
+    try loader.loadMainModule(&arena, io, "main");
+
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "main", "thing" }), loader.modules.items[0].declarations[1].kind.import.path);
+    try std.testing.expectEqual(1, loader.modules.items.len);
+}
+
+test "resolveRelativeImports: resolves parent at the start of an import to the module above" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    try program_directory.dir.createDirPath(io, "shapes");
+    try program_directory.dir.writeFile(io, .{ .sub_path = "main.mn", .data = "import shapes::circle" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "shapes/circle.mn", .data = "import parent::square" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "shapes/square.mn", .data = "fn area() = noop" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = Loader.init(program_path, program_path);
+
+    try loader.loadMainModule(&arena, io, "main");
+
+    const import = loader.modules.items[1].declarations[0].kind.import;
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "shapes", "square" }), import.path);
+    try std.testing.expectEqualStrings("square", import.name);
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "shapes", "square" }), loader.modules.items[2].path);
+}
+
+test "resolveRelativeImports: resolves each parent at the start of an import to one module further up" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    try program_directory.dir.createDirPath(io, "shapes/round");
+    try program_directory.dir.createDirPath(io, "shapes");
+    try program_directory.dir.writeFile(io, .{ .sub_path = "main.mn", .data = "import shapes::round::circle" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "shapes/round/circle.mn", .data = "import parent::parent::square" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "shapes/square.mn", .data = "fn area() = noop" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = Loader.init(program_path, program_path);
+
+    try loader.loadMainModule(&arena, io, "main");
+
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "shapes", "square" }), loader.modules.items[1].declarations[0].kind.import.path);
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "shapes", "square" }), loader.modules.items[2].path);
+}
+
+test "resolveRelativeImports: resolves parent in a module at the top to the root of the program" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    try program_directory.dir.createDirPath(io, "shapes");
+    try program_directory.dir.writeFile(io, .{ .sub_path = "main.mn", .data = "import shapes" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "shapes/module.mn", .data = "import parent::square" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "square.mn", .data = "fn area() = noop" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = Loader.init(program_path, program_path);
+
+    try loader.loadMainModule(&arena, io, "main");
+
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{"square"}), loader.modules.items[1].declarations[0].kind.import.path);
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{"square"}), loader.modules.items[2].path);
+}
+
+test "resolveRelativeImports: keeps the module itself, the alias and private of a group after parent" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    try program_directory.dir.createDirPath(io, "shapes");
+    try program_directory.dir.writeFile(io, .{ .sub_path = "main.mn", .data = "import shapes::circle" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "shapes/module.mn", .data = "fn helper() = noop" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "shapes/circle.mn", .data = "import parent::{ self, square as block }\nimport parent::private::helper" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "shapes/square.mn", .data = "fn area() = noop" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = Loader.init(program_path, program_path);
+
+    try loader.loadMainModule(&arena, io, "main");
+
+    const declarations = loader.modules.items[2].declarations;
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{"shapes"}), declarations[0].kind.import.path);
+    try std.testing.expectEqualStrings("shapes", declarations[0].kind.import.name);
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "shapes", "square" }), declarations[1].kind.import.path);
+    try std.testing.expectEqualStrings("block", declarations[1].kind.import.name);
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "shapes", "helper" }), declarations[2].kind.import.path);
+    try std.testing.expectEqualSlices(bool, &.{ false, true }, declarations[2].kind.import.crossings);
+}
+
+test "resolveRelativeImports: rejects parent in the root module" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    try program_directory.dir.writeFile(io, .{ .sub_path = "square.mn", .data = "fn area() = noop" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "main.mn", .data = "import parent::square" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = Loader.init(program_path, program_path);
+
+    try std.testing.expectError(error.NoModuleAbove, loader.loadMainModule(&arena, io, "main"));
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{"main"}), loader.failure.?.module.?);
+    try std.testing.expectEqual(token.Location{ .row = 1, .column = 1 }, loader.failure.?.location.?);
+    try std.testing.expectEqualStrings("`main` is the root of the program, so there is no module above it for `parent` to name", loader.failure.?.message);
+}
+
+test "resolveRelativeImports: rejects parent above the root of the program" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    try program_directory.dir.createDirPath(io, "shapes");
+    try program_directory.dir.writeFile(io, .{ .sub_path = "main.mn", .data = "import shapes::circle" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "shapes/circle.mn", .data = "const VALUE: i32 = 1\nimport parent::parent::parent::square" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "square.mn", .data = "fn area() = noop" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = Loader.init(program_path, program_path);
+
+    try std.testing.expectError(error.NoModuleAbove, loader.loadMainModule(&arena, io, "main"));
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "shapes", "circle" }), loader.failure.?.module.?);
+    try std.testing.expectEqual(token.Location{ .row = 2, .column = 1 }, loader.failure.?.location.?);
+    try std.testing.expectEqualStrings("`parent::parent::parent` goes above the root of the program, which `shapes::circle` reaches with `parent::parent`", loader.failure.?.message);
+}
+
+test "resolveRelativeImports: rejects an import of the root of the program" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    try program_directory.dir.createDirPath(io, "shapes");
+    try program_directory.dir.writeFile(io, .{ .sub_path = "main.mn", .data = "import shapes" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "shapes/module.mn", .data = "import parent::{ self }" });
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = Loader.init(program_path, program_path);
+
+    try std.testing.expectError(error.RootImport, loader.loadMainModule(&arena, io, "main"));
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{"shapes"}), loader.failure.?.module.?);
+    try std.testing.expectEqualStrings("`parent` names the root of the program from `shapes`, and the root is not a module that can be imported", loader.failure.?.message);
 }

@@ -44,6 +44,7 @@ pub const TypeChecker = struct {
     allocator_calls: std.ArrayList(AllocatorCall) = .empty,
     trace: []const InstanceCall = &.{},
     checking: bool = false,
+    checking_default: bool = false,
     need_calls: std.ArrayList(NeedCall) = .empty,
     undecided_calls: std.ArrayList(UndecidedCall) = .empty,
     need_undecided: bool = false,
@@ -175,6 +176,42 @@ pub const TypeChecker = struct {
         try self.prepareCreated(created_start);
         try self.finishNeeds();
         try self.checkInlineRecursion();
+        const tracked_start = self.created.items.len;
+        var tracked = false;
+        for (self.program.modules, 0..) |module, index| {
+            for (module.declarations, 0..) |*declaration, declaration_index| {
+                if (!ast.isTest(declaration.*)) continue;
+                const definition = &declaration.kind.function_definition;
+                if (definition.need != .yes) continue;
+                tracked = true;
+                self.module_index = index;
+                const function: ast.Resolution.Function = .{ .module = index, .declaration = declaration_index };
+                definition.tracked_instance = try self.findAllocatorInstance(function, try self.findTrackingAllocator(function));
+            }
+        }
+        if (!tracked) return;
+        try self.prepareCreated(tracked_start);
+        try self.finishNeeds();
+        try self.checkInlineRecursion();
+    }
+
+    fn findTrackingAllocator(self: *TypeChecker, function: ast.Resolution.Function) TypeError!types.Type {
+        for (self.program.modules) |module| {
+            if (!isTestModule(module.path)) continue;
+            for (module.declarations) |declaration| {
+                if (declaration.kind != .struct_definition) continue;
+                const definition = declaration.kind.struct_definition;
+                if (!std.mem.eql(u8, definition.name, "TrackingAllocator")) continue;
+                const pointer = try self.program.types.addPointer(self.arena.allocator(), .{ .target = definition.value.?, .many = false, .constant = false });
+                return .{ .pointer = pointer };
+            }
+        }
+        const declaration = ast.findDeclaration(self.program.modules[function.module], function.declaration);
+        const reason = declaration.kind.function_definition.need_reason orelse ast.NeedReason{ .location = declaration.location };
+        self.current_function = function;
+        if (reason.callee) |callee| return self.failMissingAllocator(reason.location, callee);
+        self.trace = &.{};
+        return self.fail(reason.location, error.MissingAllocator);
     }
 
     fn applyReplacements(self: *TypeChecker) TypeError!void {
@@ -185,11 +222,12 @@ pub const TypeChecker = struct {
         for (self.program.modules, 0..) |module, module_index| {
             for (module.declarations, 0..) |declaration, index| {
                 if (!ast.isTest(declaration)) continue;
-                const body = declaration.kind.function_definition.body;
+                const function = declaration.kind.function_definition.tracked_instance orelse ast.Resolution.Function{ .module = module_index, .declaration = index };
+                const body = ast.findDeclaration(module, function.declaration).kind.function_definition.body;
                 if (!hasReplacement(body)) continue;
                 found = true;
                 self.module_index = module_index;
-                self.current_function = .{ .module = module_index, .declaration = index };
+                self.current_function = function;
                 var active: std.ArrayList(ActiveReplacement) = .empty;
                 try self.replaceInBlock(&active, body);
             }
@@ -230,7 +268,7 @@ pub const TypeChecker = struct {
 
     fn replaceInStatement(self: *TypeChecker, active: *std.ArrayList(ActiveReplacement), statement: *ast.Statement) TypeError!void {
         switch (statement.kind) {
-            .noop, .@"break", .@"continue", .@"unreachable", .replacement => {},
+            .noop, .@"break", .@"continue", .@"unreachable", .replacement, .function => {},
             .@"return" => |*value| if (value.*) |*returned| try self.replaceInExpression(active, returned),
             .discard, .call, .value => |*expression| try self.replaceInExpression(active, expression),
             .constant_declaration => |*constant| if (constant.known == null) try self.replaceInExpression(active, &constant.value),
@@ -638,7 +676,7 @@ pub const TypeChecker = struct {
         if (declaration.kind != .function_definition) return;
         const definition = &declaration.kind.function_definition;
         if (definition.allocator != null or definition.allocator_root or definition.pattern or ast.isGeneric(definition.signature)) return;
-        if (ast.isMain(definition.signature) or definition.test_text != null) {
+        if (!definition.nested and ast.isMain(definition.signature)) {
             definition.allocator_root = true;
             definition.need = .no;
             return self.prepareFunction(function);
@@ -796,7 +834,7 @@ pub const TypeChecker = struct {
         }
         if (cleared) return self.failMissingAllocator(expression.location, resolution.function);
         if (call.with_value == null and context == null and self.allocator_type == null) {
-            if (!self.allocator_root and self.current_function != null) {
+            if (!self.allocator_root and (self.current_function != null or self.checking_default)) {
                 self.need_reason = .{ .location = expression.location, .callee = resolution.function };
                 return self.fail(expression.location, error.NeedsAllocator);
             }
@@ -867,11 +905,15 @@ pub const TypeChecker = struct {
         return null;
     }
 
-    fn failUnsetAllocator(self: *TypeChecker, location: token.Location) TypeError!void {
-        if (!self.allocator_root and self.current_function != null) {
+    fn failUnsetAllocator(self: *TypeChecker, location: token.Location) TypeError {
+        if (!self.allocator_root and (self.current_function != null or self.checking_default)) {
             self.need_reason = .{ .location = location };
             return self.fail(location, error.NeedsAllocator);
         }
+        return self.failClearedAllocator(location);
+    }
+
+    fn failClearedAllocator(self: *TypeChecker, location: token.Location) TypeError {
         self.trace = &.{};
         return self.fail(location, error.MissingAllocator);
     }
@@ -1275,6 +1317,16 @@ pub const TypeChecker = struct {
         return self.checkDeclaredValue(&.{}, written, &constant.value);
     }
 
+    pub fn evaluateHoistedConstant(
+        self: *TypeChecker,
+        modules: []ast.Module,
+        constant: ast.Resolution.Constant,
+    ) TypeError!void {
+        self.program.modules = modules;
+        _ = try self.checkConstant(constant);
+        _ = try self.evaluateConstant(constant);
+    }
+
     fn checkDefault(
         self: *TypeChecker,
         function: ast.FunctionDefinition,
@@ -1283,9 +1335,12 @@ pub const TypeChecker = struct {
     ) TypeError!void {
         const caller_module_index = self.module_index;
         const caller_constraints = self.constraints;
+        const caller_checking_default = self.checking_default;
         self.module_index = typeclass.module;
+        self.checking_default = true;
         defer self.module_index = caller_module_index;
         defer self.constraints = caller_constraints;
+        defer self.checking_default = caller_checking_default;
         const constraint: ast.Constraint = .{ .typeclass = typeclass, .arguments = arguments };
         self.constraints = try self.expandConstraints(&.{constraint});
         try self.checkFunction(function);
@@ -1347,7 +1402,7 @@ pub const TypeChecker = struct {
         self.compile_time_function = types.isCompileTimeOnly(ast.extractType(signature.return_type));
         self.compile_time = self.compile_time_function;
         self.return_type = ast.extractType(signature.return_type);
-        if (ast.isMain(signature)) {
+        if (!function.nested and ast.isMain(signature)) {
             if (!returnsNoValue(ast.extractType(signature.return_type))) {
                 return self.fail(signature.return_type.location, error.MainHasReturnType);
             }
@@ -1404,6 +1459,7 @@ pub const TypeChecker = struct {
             .@"continue",
             .@"unreachable",
             .replacement,
+            .function,
             => {},
         }
         try self.checkProducingBlock(signature, body, true);
@@ -1431,6 +1487,7 @@ pub const TypeChecker = struct {
             .assignment,
             .@"defer",
             .replacement,
+            .function,
             => if (!self.endsWithVoid()) {
                 const production = self.production orelse return self.fail(statement.location, error.MissingBranchValue);
                 if (!production.combining) return self.fail(statement.location, error.MissingBranchValue);
@@ -1614,7 +1671,7 @@ pub const TypeChecker = struct {
                 if (ast.isComptimeErrorCall(self.program.modules[self.module_index], expression)) return .ended;
                 return flow;
             },
-            .noop, .discard, .constant_declaration, .tuple_declaration, .@"defer", .value, .replacement => return flow,
+            .noop, .discard, .constant_declaration, .tuple_declaration, .@"defer", .value, .replacement, .function => return flow,
             .variable_declaration, .assignment => return flow,
             .@"return", .@"continue", .@"unreachable" => return .ended,
             .@"break" => |jump| {
@@ -1705,6 +1762,7 @@ pub const TypeChecker = struct {
         try self.expectReachableStatement(statement);
         switch (statement.kind) {
             .noop => {},
+            .function => |nested| if (nested.function) |function| try self.created.append(self.arena.allocator(), function),
             .@"return" => try self.checkReturn(parameters, statement, return_type),
             .discard => |*expression| try self.checkDiscard(parameters, expression),
             .call => |*expression| {
@@ -1718,16 +1776,6 @@ pub const TypeChecker = struct {
                     self.context_allocator = .{ .statement = statement, .type = operand };
                     return;
                 }
-                if (constant.with and isContextReading(constant.*)) {
-                    if (self.context_allocator) |context| {
-                        if (context.type == null) {
-                            self.trace = &.{};
-                            return self.fail(statement.location, error.MissingAllocator);
-                        }
-                        context.statement.kind.constant_declaration.context_used = true;
-                    }
-                }
-                if (constant.with and self.allocator_type == null and !isContextReading(constant.*)) return self.failUnsetAllocator(statement.location);
                 if (ast.isAlias(constant.*)) return;
                 const written = if (constant.type) |*written| written else null;
                 const caller_compile_time = self.compile_time;
@@ -2462,7 +2510,7 @@ pub const TypeChecker = struct {
     fn evaluateIfComputable(self: *TypeChecker, expression: *const ast.Expression) TypeError!?Value {
         if (!self.evaluator.isKnown(expression.*)) return null;
         return self.evaluateValue(expression) catch |evaluate_error| {
-            if (evaluate_error != error.ExternalCall) return evaluate_error;
+            if (evaluate_error != error.ExternalCall and evaluate_error != error.CannotEvaluate) return evaluate_error;
             self.failure = null;
             self.failed_function = null;
             return null;
@@ -3700,16 +3748,21 @@ pub const TypeChecker = struct {
     ) TypeError!types.Type {
         const arguments = expression.kind.call.arguments;
         const count: usize = switch (builtin) {
-            .size, .alignment, .length, .@"error" => 1,
-            .convert, .truncate, .cast, .@"align", .join, .add_wrapping, .subtract_wrapping, .multiply_wrapping => 2,
+            .allocator => 0,
+            .size, .alignment, .length, .@"error", .is_supported => 1,
+            .convert, .truncate, .cast, .@"align", .join, .add_wrapping, .subtract_wrapping, .multiply_wrapping, .load => 2,
+            .store, .exchange, .add, .subtract, .bit_and, .bit_or, .bit_xor => 3,
+            .exchange_if_equal, .exchange_if_equal_weak => 5,
         };
         if (arguments.len != count) return self.fail(expression.location, error.ArgumentCountMismatch);
         for (arguments) |argument| {
             if (argument.name != null) return self.fail(argument.location, error.NamedArgument);
         }
+        if (builtin == .allocator) return self.checkAllocatorBuiltin(parameters, expression);
         if (builtin == .@"align") return self.checkAlign(parameters, expression);
         if (builtin == .@"error") return self.fail(expression.location, error.ComptimeErrorAsValue);
         if (ast.findWrappingOperator(builtin)) |operator| return self.checkWrapping(parameters, expression, operator);
+        if (ast.isAtomicOperation(builtin)) return self.checkAtomicOperation(parameters, expression, builtin);
         const type_argument = &arguments[0].value;
         if (type_argument.kind == .inferred_type) try self.fillBuiltinTypeArgument(type_argument, builtin);
         const target = try self.checkTypeArgument(parameters, type_argument);
@@ -3754,8 +3807,35 @@ pub const TypeChecker = struct {
                 expression.type = target;
                 return target;
             },
-            .@"align", .@"error", .add_wrapping, .subtract_wrapping, .multiply_wrapping => unreachable,
+            .is_supported => return .boolean,
+            .@"align", .@"error", .add_wrapping, .subtract_wrapping, .multiply_wrapping, .allocator => unreachable,
+            .load, .store, .exchange, .exchange_if_equal, .exchange_if_equal_weak, .add, .subtract, .bit_and, .bit_or, .bit_xor => unreachable,
         }
+    }
+
+    fn checkAllocatorBuiltin(
+        self: *TypeChecker,
+        parameters: []const ast.TypedName,
+        expression: *ast.Expression,
+    ) TypeError!types.Type {
+        const location = expression.location;
+        if (expression.kind.call.with_value) |value| {
+            const given = try self.checkWithOperand(parameters, value) orelse return self.failClearedAllocator(location);
+            expression.* = value.*;
+            expression.type = given;
+            return given;
+        }
+        if (self.context_allocator) |context| {
+            const given = context.type orelse return self.failClearedAllocator(location);
+            context.statement.kind.constant_declaration.context_used = true;
+            const name: ast.Identifier = .{ .name = ast.context_local, .resolution = .{ .local = context.statement } };
+            expression.* = .{ .kind = .{ .identifier = name }, .location = location, .type = given };
+            return given;
+        }
+        const given = self.allocator_type orelse return self.failUnsetAllocator(location);
+        const name: ast.Identifier = .{ .name = ast.allocator_parameter, .resolution = .{ .parameter = self.signature.?.parameters.len - 1 } };
+        expression.* = .{ .kind = .{ .identifier = name }, .location = location, .type = given };
+        return given;
     }
 
     fn checkWrapping(
@@ -3775,6 +3855,74 @@ pub const TypeChecker = struct {
         if (!isInteger(operand_type)) return self.fail(expression.location, error.NotInteger);
         expression.type = operand_type;
         return operand_type;
+    }
+
+    fn checkAtomicOperation(
+        self: *TypeChecker,
+        parameters: []const ast.TypedName,
+        expression: *ast.Expression,
+        builtin: ast.Builtin,
+    ) TypeError!types.Type {
+        const arguments = expression.kind.call.arguments;
+        var has_known_orderings = true;
+        for (arguments[arguments.len - ast.countAtomicOrderings(builtin) ..]) |*argument| {
+            const is_known = try self.checkOrdering(parameters, &argument.value);
+            if (!is_known) has_known_orderings = false;
+        }
+        const pointer = &arguments[0].value;
+        const pointer_type = try self.inferType(parameters, pointer);
+        if (!isDataPointer(pointer_type) or pointer_type.pointer.many) return self.fail(pointer.location, error.ExpectedPointer);
+        if (builtin != .load and pointer_type.pointer.constant) return self.fail(pointer.location, error.NotWritable);
+        const target = pointer_type.pointer.target;
+        switch (builtin) {
+            .load => {},
+            .exchange_if_equal, .exchange_if_equal_weak => {
+                const allocator = self.arena.allocator();
+                const expected: types.Type = .{ .pointer = try self.program.types.addPointer(allocator, .{ .target = target, .many = false, .constant = false }) };
+                try self.checkExpression(parameters, &arguments[1].value, expected);
+                try self.checkExpression(parameters, &arguments[2].value, target);
+            },
+            else => try self.checkExpression(parameters, &arguments[1].value, target),
+        }
+        const result_type: types.Type = switch (builtin) {
+            .store => .void,
+            .exchange_if_equal, .exchange_if_equal_weak => .boolean,
+            else => target,
+        };
+        expression.type = result_type;
+        if (!has_known_orderings) return result_type;
+        if (!types.isAtomicType(target)) return self.fail(pointer.location, error.NotAtomicType);
+        const is_arithmetic = switch (builtin) {
+            .add, .subtract, .bit_and, .bit_or, .bit_xor => true,
+            else => false,
+        };
+        if (is_arithmetic and !isInteger(target)) return self.fail(expression.location, error.ExpectedInteger);
+        return result_type;
+    }
+
+    fn checkOrdering(
+        self: *TypeChecker,
+        parameters: []const ast.TypedName,
+        argument: *ast.Expression,
+    ) TypeError!bool {
+        const ordering_type = try self.inferType(parameters, argument);
+        if (!isOrderingType(self.program.modules, ordering_type)) return self.fail(argument.location, error.ExpectedOrdering);
+        if (!self.evaluator.isKnown(argument.*)) {
+            if (self.isCheckingCopy()) return false;
+            return self.fail(argument.location, error.RuntimeArgument);
+        }
+        const value = try self.evaluateValue(argument);
+        const enumeration = ordering_type.@"enum";
+        const index = findCaseIndex(enumeration, value.enumeration.case.name) orelse unreachable;
+        const case: ast.Resolution.Case = .{ .enumeration = enumeration, .index = index };
+        argument.kind = .{ .identifier = .{ .name = enumeration.cases[index].name, .resolution = .{ .case = case } } };
+        return true;
+    }
+
+    fn isCheckingCopy(self: *const TypeChecker) bool {
+        const function = self.current_function orelse return false;
+        const declaration = ast.findDeclaration(self.program.modules[function.module], function.declaration);
+        return declaration.kind == .function_definition and declaration.kind.function_definition.check_only;
     }
 
     fn checkComptimeError(
@@ -3881,18 +4029,25 @@ pub const TypeChecker = struct {
         return ast.isGeneric(self.extractSignature(resolution));
     }
 
+    fn isNestedFunction(self: *const TypeChecker, resolution: ast.Resolution) bool {
+        if (resolution != .function) return false;
+        const declaration = ast.findDeclaration(self.program.modules[resolution.function.module], resolution.function.declaration);
+        return declaration.kind == .function_definition and declaration.kind.function_definition.nested;
+    }
+
     fn checkFunctionCall(
         self: *TypeChecker,
         parameters: []const ast.TypedName,
         expression: *ast.Expression,
     ) TypeError!types.Type {
         const call = expression.kind.call;
-        const callee = self.extractSignature(ast.extractResolution(call.callee));
+        const resolution = ast.extractResolution(call.callee);
+        const callee = self.extractSignature(resolution);
         if (callee.progress == .running) return self.fail(expression.location, error.DependencyLoop);
         if (types.isCompileTimeOnly(ast.extractType(callee.return_type))) {
             if (!self.compile_time) return self.fail(expression.location, error.CompileTimeValue);
         }
-        if (ast.isMain(callee)) {
+        if (ast.isMain(callee) and !self.isNestedFunction(resolution)) {
             return self.fail(expression.location, error.MainCalled);
         }
         if (call.arguments.len != callee.parameters.len) {
@@ -3916,6 +4071,7 @@ pub const TypeChecker = struct {
     fn expectCallTakesAllocator(self: *TypeChecker, call: ast.Call) TypeError!void {
         const resolution = ast.extractResolution(call.callee);
         if (resolution == .function or resolution == .typeclass_function) return;
+        if (resolution == .builtin and resolution.builtin == .allocator) return;
         return self.fail(call.with_value.?.location, error.AllocatorNotNeeded);
     }
 
@@ -4015,6 +4171,7 @@ pub const TypeChecker = struct {
         }
         const allocator = self.arena.allocator();
         const resolver = &self.resolver.?;
+        var postponed: std.ArrayList(PostponedArgument) = .empty;
         for (call.arguments, signature.parameters, 0..) |*argument, parameter, position| {
             if (argument.name != null) return self.fail(argument.location, error.NamedArgument);
             const parameter_type: types.Type = switch (parameter.kind) {
@@ -4039,21 +4196,42 @@ pub const TypeChecker = struct {
                     if (argument.value.kind == .inferred_type) try self.fillTemplateTypeArgument(template, &argument.value, position);
                     break :type_parameter .type;
                 },
-                .compile_time => try resolver.resolveParameterType(resolver.context, template, position, bounds.items),
+                .compile_time => compile_time: {
+                    if (signature.declared.len > 0) {
+                        try postponed.append(allocator, .{ .position = position, .bound = bounds.items.len });
+                        try bounds.append(allocator, .{ .type = .void, .value = .void });
+                        continue;
+                    }
+                    break :compile_time try resolver.resolveParameterType(resolver.context, template, position, bounds.items);
+                },
             };
-            const caller_compile_time = self.compile_time;
-            self.compile_time = true;
-            defer self.compile_time = caller_compile_time;
-            try self.checkExpression(parameters, &argument.value, parameter_type);
-            if (!self.evaluator.isKnown(argument.value)) return self.fail(argument.location, error.RuntimeArgument);
-            const value = try self.evaluateValue(&argument.value);
-            for (parameter.resolved_requirements) |requirement| {
-                if (requirement.arguments.len == 0) try self.expectInstance(argument.location, requirement.typeclass, value.type);
-            }
-            try bounds.append(allocator, .{ .type = parameter_type, .value = value });
+            try bounds.append(allocator, try self.checkKnownArgument(parameters, argument, parameter, parameter_type));
         }
         try self.inferDeclaredTypes(parameters, expression, template, bounds);
+        for (postponed.items) |one| {
+            const parameter_type = try resolver.resolveParameterType(resolver.context, template, one.position, bounds.items);
+            bounds.items[one.bound] = try self.checkKnownArgument(parameters, &call.arguments[one.position], signature.parameters[one.position], parameter_type);
+        }
         try self.expectArgumentRequirements(expression, template, bounds.items);
+    }
+
+    fn checkKnownArgument(
+        self: *TypeChecker,
+        parameters: []const ast.TypedName,
+        argument: *ast.Argument,
+        parameter: ast.TypedName,
+        parameter_type: types.Type,
+    ) TypeError!Bound {
+        const caller_compile_time = self.compile_time;
+        self.compile_time = true;
+        defer self.compile_time = caller_compile_time;
+        try self.checkExpression(parameters, &argument.value, parameter_type);
+        if (!self.evaluator.isKnown(argument.value)) return self.fail(argument.location, error.RuntimeArgument);
+        const value = try self.evaluateValue(&argument.value);
+        for (parameter.resolved_requirements) |requirement| {
+            if (requirement.arguments.len == 0) try self.expectInstance(argument.location, requirement.typeclass, value.type);
+        }
+        return .{ .type = parameter_type, .value = value };
     }
 
     fn expectArgumentRequirements(
@@ -4497,8 +4675,13 @@ pub const TypeChecker = struct {
             .@"catch" => return self.checkCatch(parameters, binary),
             .equal, .not_equal => {
                 if (ast.isNullComparison(binary)) return self.checkNullComparison(parameters, binary);
-                const operand_type = try self.checkOperands(parameters, binary, null);
-                if (!isEquatable(operand_type)) return self.fail(location, error.NotEquatable);
+                const left_type = try self.inferOwnType(parameters, binary.left);
+                const right_type = try self.inferOwnType(parameters, binary.right);
+                if (isResultComparison(left_type, right_type)) {
+                    return self.checkResultComparison(parameters, binary, left_type, right_type);
+                }
+                const operand_type = try self.matchOperands(parameters, binary, left_type, right_type, null);
+                if (!isEquatable(operand_type)) return self.failNotEquatable(binary, operand_type);
                 return .boolean;
             },
             .less_than, .less_than_or_equal, .greater_than, .greater_than_or_equal => {
@@ -4578,6 +4761,62 @@ pub const TypeChecker = struct {
         const operand_type = try self.inferType(parameters, operand);
         try self.checkExpression(parameters, null_operand, operand_type);
         return .boolean;
+    }
+
+    fn checkResultComparison(
+        self: *TypeChecker,
+        parameters: []const ast.TypedName,
+        binary: ast.Binary,
+        left_type: ?types.Type,
+        right_type: ?types.Type,
+    ) TypeError!types.Type {
+        const result_on_left = left_type != null and left_type.? == .result;
+        const result_type = if (result_on_left) left_type.? else right_type.?;
+        const failure = if (result_on_left) binary.right else binary.left;
+        const known_failure_type = if (result_on_left) right_type else left_type;
+        const error_set: types.Type = .{ .@"enum" = result_type.result.error_set };
+        if (known_failure_type == null) try self.checkOperandExpression(parameters, failure, error_set);
+        if (self.isInferringErrorSet(error_set.@"enum")) return .boolean;
+        if (error_set.@"enum".cases.len == 0) return self.failUnfailingComparison(binary, result_type);
+        const failure_type = known_failure_type orelse error_set;
+        const operand_type = unifyTypes(error_set, failure_type) orelse {
+            return self.fail(binary.operator_location, error.MismatchedOperands);
+        };
+        if (!isEquatable(operand_type)) return self.failNotEquatable(binary, operand_type);
+        return .boolean;
+    }
+
+    fn isInferringErrorSet(self: *const TypeChecker, error_set: *const types.Enum) bool {
+        if (self.inferring) |inferring| {
+            if (inferring == error_set) return true;
+        }
+        for (self.inferring_functions.items) |definition| {
+            const own = definition.signature.error_set orelse continue;
+            if (own == error_set) return true;
+        }
+        for (self.groups.items) |grouped| {
+            const own = grouped.member.signature.error_set orelse continue;
+            if (own == error_set) return true;
+        }
+        return false;
+    }
+
+    fn failUnfailingComparison(self: *TypeChecker, binary: ast.Binary, result_type: types.Type) TypeError {
+        const allocator = self.arena.allocator();
+        const type_name = try ast.renderTypeName(allocator, self.program.modules, result_type);
+        const outcome = if (binary.operator == .equal) "false" else "true";
+        const failure = self.fail(binary.operator_location, error.UnfailingResultComparison);
+        self.failure.?.message = try std.fmt.allocPrint(allocator, "`{s}` cannot hold an error, so comparing it with an error is always {s}", .{ type_name, outcome });
+        return failure;
+    }
+
+    fn failNotEquatable(self: *TypeChecker, binary: ast.Binary, operand_type: types.Type) TypeError {
+        const allocator = self.arena.allocator();
+        const type_name = try ast.renderTypeName(allocator, self.program.modules, operand_type);
+        const operator = if (binary.operator == .equal) "==" else "!=";
+        const failure = self.fail(binary.operator_location, error.NotEquatable);
+        self.failure.?.message = try std.fmt.allocPrint(allocator, "`{s}` cannot be compared with `{s}`", .{ type_name, operator });
+        return failure;
     }
 
     fn checkAdditive(
@@ -5237,6 +5476,7 @@ pub const TypeChecker = struct {
                 .@"unreachable",
                 .value,
                 .replacement,
+                .function,
                 => unreachable,
             },
             .element => |element| ast.findElementName(element).type.?,
@@ -5622,6 +5862,7 @@ pub const CheckError = error{
     NotNumeric,
     NotInteger,
     NotEquatable,
+    UnfailingResultComparison,
     NotOrdered,
     NegatedUnsigned,
     MismatchedOperands,
@@ -5659,6 +5900,8 @@ pub const CheckError = error{
     ExpectedNumber,
     ExpectedInteger,
     NotTupleType,
+    NotAtomicType,
+    ExpectedOrdering,
     PointerOverIterator,
     CursorNotIterator,
     ReplacedNotFunction,
@@ -5768,7 +6011,8 @@ fn describeError(check_error: CheckError) []const u8 {
         error.MissingField => "missing field",
         error.NotNumeric => "operator needs integers or floats",
         error.NotInteger => "operator needs integers",
-        error.NotEquatable => "only numbers, bool, types, pointers, enums and arrays of them can be compared for equality",
+        error.NotEquatable => "the operands cannot be compared with `==` and `!=`",
+        error.UnfailingResultComparison => "the result cannot hold an error, so comparing it with an error always gives the same answer",
         error.NotOrdered => "only numbers and *[many]T pointers can be ordered",
         error.NegatedUnsigned => "unsigned integers cannot be negated",
         error.MismatchedOperands => "operands have different types",
@@ -5805,6 +6049,8 @@ fn describeError(check_error: CheckError) []const u8 {
         error.ExpectedNumber => "expected a number",
         error.ExpectedInteger => "expected an integer",
         error.NotTupleType => "only tuple types can be indexed",
+        error.NotAtomicType => "an atomic operation takes a pointer to an integer, a bool or a pointer no wider than a machine word",
+        error.ExpectedOrdering => "an atomic operation takes its ordering as a case of mn::atomic::Ordering",
         error.PointerOverIterator => "this element of the iterator is not a pointer, so it cannot be named by pointer; name it without *",
         error.CursorNotIterator => "the cursor that this value's Iterable instance gives has no instance of Iterator, so for cannot go over it",
         error.ReplacedNotFunction => "only a function can be replaced, and this path does not name one",
@@ -5931,9 +6177,10 @@ const NeedCall = struct {
     location: token.Location,
 };
 
-fn isContextReading(constant: ast.ConstantDeclaration) bool {
-    return constant.value.kind == .identifier and std.mem.eql(u8, constant.value.kind.identifier.name, ast.context_local);
-}
+const PostponedArgument = struct {
+    position: usize,
+    bound: usize,
+};
 
 fn renderExpression(allocator: std.mem.Allocator, expression: ast.Expression) std.mem.Allocator.Error!?[]const u8 {
     return switch (expression.kind) {
@@ -6010,6 +6257,23 @@ fn findCalleeName(callee: ast.Name) []const u8 {
 
 fn isMemoryModule(path: ast.Path) bool {
     return path.len == 2 and std.mem.eql(u8, path[0], "mn") and std.mem.eql(u8, path[1], "memory");
+}
+
+fn isTestModule(path: ast.Path) bool {
+    return path.len == 2 and std.mem.eql(u8, path[0], "mn") and std.mem.eql(u8, path[1], "test");
+}
+
+fn isOrderingType(modules: []const ast.Module, value_type: types.Type) bool {
+    if (value_type != .@"enum" or !std.mem.eql(u8, value_type.@"enum".name, "Ordering")) return false;
+    const path = modules[value_type.@"enum".module].path;
+    return path.len == 2 and std.mem.eql(u8, path[0], "mn") and std.mem.eql(u8, path[1], "atomic");
+}
+
+fn findCaseIndex(enumeration: *const types.Enum, name: []const u8) ?usize {
+    for (enumeration.cases, 0..) |case, index| {
+        if (std.mem.eql(u8, case.name, name)) return index;
+    }
+    return null;
 }
 
 const ContextAllocator = struct {
@@ -6153,7 +6417,7 @@ fn isEndless(statement: ast.Statement) bool {
         .@"while" => |loop| loop.condition.kind == .boolean_literal and loop.condition.kind.boolean_literal,
         .@"for" => |loop| loop.sequence == .range and loop.sequence.range.end == null,
         .noop, .@"return", .discard, .call, .constant_declaration, .tuple_declaration, .variable_declaration => false,
-        .assignment, .@"if", .match, .@"defer", .@"break", .@"continue", .@"unreachable", .value, .replacement => false,
+        .assignment, .@"if", .match, .@"defer", .@"break", .@"continue", .@"unreachable", .value, .replacement, .function => false,
     };
 }
 
@@ -6413,6 +6677,17 @@ fn unifyTypes(one: types.Type, two: types.Type) ?types.Type {
     return null;
 }
 
+fn isResultComparison(left_type: ?types.Type, right_type: ?types.Type) bool {
+    return isResultWithError(left_type, right_type) or isResultWithError(right_type, left_type);
+}
+
+fn isResultWithError(result_type: ?types.Type, failure_type: ?types.Type) bool {
+    const result = result_type orelse return false;
+    if (result != .result) return false;
+    const failure = failure_type orelse return true;
+    return failure == .@"enum" and failure.@"enum".kind == .error_set;
+}
+
 fn isEquatable(value_type: types.Type) bool {
     return switch (value_type) {
         .number, .boolean, .type, .pointer => true,
@@ -6574,7 +6849,7 @@ fn appendBlockCalls(
             .match => |matching| try appendExpressionCalls(allocator, calls, matching.value),
             .@"defer" => |deferred| try appendBlockCalls(allocator, calls, deferred.statement[0..1]),
             .value => |expression| try appendExpressionCalls(allocator, calls, expression),
-            .noop, .@"break", .@"continue", .@"unreachable", .replacement => {},
+            .noop, .@"break", .@"continue", .@"unreachable", .replacement, .function => {},
         }
         var blocks = ast.iterateBlocks(statement);
         while (blocks.next()) |block| try appendBlockCalls(allocator, calls, block);
@@ -6880,7 +7155,7 @@ fn hasUnfinishedErrorSet(signature: ast.FunctionSignature) bool {
 fn renderReplacementName(allocator: std.mem.Allocator, modules: []const ast.Module, expression: ast.Expression) std.mem.Allocator.Error![]const u8 {
     return switch (expression.kind) {
         .identifier => |identifier| identifier.name,
-        .path_expression => |path_expression| std.mem.join(allocator, "::", path_expression.path),
+        .path_expression => |path_expression| ast.renderPath(allocator, path_expression.path),
         .field_access => |access| std.fmt.allocPrint(allocator, "{s}.{s}", .{ try renderReplacementName(allocator, modules, access.value.*), access.field }),
         .member => |member| std.fmt.allocPrint(allocator, "{s}::{s}", .{ try renderWrittenType(allocator, modules, member.owner.*), member.name }),
         else => "",
@@ -6918,7 +7193,7 @@ fn isConcreteType(value_type: types.Type) bool {
 fn renderWrittenType(allocator: std.mem.Allocator, modules: []const ast.Module, written: ast.Expression) std.mem.Allocator.Error![]const u8 {
     return switch (written.kind) {
         .identifier => |identifier| identifier.name,
-        .path_expression => |path_expression| std.mem.join(allocator, "::", path_expression.path),
+        .path_expression => |path_expression| ast.renderPath(allocator, path_expression.path),
         .pointer_type => |pointer_type| {
             const target = try renderWrittenType(allocator, modules, pointer_type.target.*);
             const prefix = if (pointer_type.many) "*[many]" else "*";
@@ -6939,7 +7214,7 @@ fn renderWrittenType(allocator: std.mem.Allocator, modules: []const ast.Module, 
 fn renderWrittenCallee(allocator: std.mem.Allocator, modules: []const ast.Module, callee: ast.Name) std.mem.Allocator.Error![]const u8 {
     return switch (callee) {
         .identifier => |identifier| identifier.name,
-        .path_expression => |path_expression| std.mem.join(allocator, "::", path_expression.path),
+        .path_expression => |path_expression| ast.renderPath(allocator, path_expression.path),
         .member => |member| std.fmt.allocPrint(allocator, "{s}::{s}", .{ try renderWrittenType(allocator, modules, member.owner.*), member.name }),
     };
 }
@@ -7095,6 +7370,7 @@ fn recordTargetUses(
             .@"unreachable",
             .value,
             .replacement,
+            .function,
             => {},
         }
     }
@@ -8103,26 +8379,25 @@ test "checkTests: infers the error set of a test from what it tries and what it 
     try std.testing.expectEqualStrings("Other", error_set.cases[1].name);
 }
 
-test "checkTests: rejects a test that needs an allocator and sets none with the error main gets" {
-    const take = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nfn take() -> memory::Error!usize\n    with allocator\n    const items = try allocator.allocate(u8, 1)\n    return items.length\n";
-    for ([_][]const u8{ "fn main -> !void\n    _ = try take()", "test \"take: takes\"\n    _ = try take()" }) |caller| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        var program_directory = std.testing.tmpDir(.{});
-        defer program_directory.cleanup();
-        const program_path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &program_directory.sub_path });
-        var loader = @import("loader.zig").Loader.init(program_path, "library");
-        try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = try std.mem.concat(arena.allocator(), u8, &.{ take, caller }) });
-        try loader.loadMainModule(&arena, std.testing.io, "main");
-        var type_registry: types.Registry = .{};
-        var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+test "checkTests: gives a test that needs an allocator and sets none an instance that takes the tracking allocator, and none to a test that sets its own" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &program_directory.sub_path });
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nfn take() -> memory::Error!usize\n    const allocator = memory::allocator()\n    const items = try allocator.allocate(u8, 1)\n    allocator.free(items)\n    return items.length\n\ntest \"take: takes from the allocator it is given\"\n    _ = try take()\n\ntest \"take: takes from the heap\"\n    with memory::Heap\n    _ = try take()\n" });
+    _ = try loader.loadTestModules(&arena, std.testing.io, program_path, false);
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
 
-        try std.testing.expectError(error.MissingAllocator, analyzer.analyze());
-        try std.testing.expectEqual(token.Location{ .row = 5, .column = 5 }, analyzer.failure.?.location.?);
-        const trace = try analyzer.collectCallTrace(arena.allocator(), analyzer.failure.?);
-        try std.testing.expectEqual(1, trace.len);
-        try std.testing.expectEqual(token.Location{ .row = 9, .column = 13 }, trace[0].location);
-    }
+    const module = loader.modules.items[0];
+    const instance = module.declarations[4].kind.function_definition.tracked_instance.?;
+    const given = module.declarations[instance.declaration].kind.function_definition.allocator.?.pointer.target.@"struct";
+    try std.testing.expectEqualStrings("TrackingAllocator", given.name);
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "mn", "test" }), loader.modules.items[given.module].path);
+    try std.testing.expectEqual(null, module.declarations[5].kind.function_definition.tracked_instance);
 }
 
 test "checkTests: rejects a type error in a test of a program analyzed for a normal build" {
@@ -8292,6 +8567,52 @@ test "checkDefault: checks a default against the typeclass before the instances 
     try std.testing.expectError(error.NoFields, type_checker.check());
     try std.testing.expectEqualStrings("shapes", type_checker.failure.?.module.?[0]);
     try std.testing.expectEqual(token.Location{ .row = 4, .column = 45 }, type_checker.failure.?.location.?);
+}
+
+test "checkDefault: makes a default that allocates need an allocator" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\ntypeclass Take(type T)\n\n    fn count(self: T) -> usize\n    fn take(self: T) -> memory::Error!usize\n        const items = try memory::allocate(u8, self.count())\n        defer memory::free(items)\n        return items.length\nstruct Data\n    size: usize\ninstance Take(Data)\n\n    fn count(self: Data) -> usize = self.size\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const data = Data{ size = 5 }\n    const length = try data.take() with &fixed\n    return length * 100 + fixed.used\nconst RESULT = run() catch 0" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+
+    var found: ?Value = null;
+    for (loader.modules.items[0].declarations) |declaration| {
+        if (declaration.kind == .constant_declaration and std.mem.eql(u8, declaration.kind.constant_declaration.name, "RESULT")) found = declaration.kind.constant_declaration.known.?.*;
+    }
+    try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 505 } }, found.?);
+}
+
+test "checkDefault: makes a default that calls memory::allocator need an allocator" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\ntypeclass Take(type T)\n\n    fn count(self: T) -> usize\n    fn take(self: T) -> memory::Error!usize\n        const allocator = memory::allocator()\n        const items = try allocator.allocate(u8, self.count())\n        defer allocator.free(items)\n        return items.length\nstruct Data\n    size: usize\ninstance Take(Data)\n\n    fn count(self: Data) -> usize = self.size\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const data = Data{ size = 5 }\n    const length = try data.take() with &fixed\n    return length * 100 + fixed.used\nconst RESULT = run() catch 0" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+
+    var found: ?Value = null;
+    for (loader.modules.items[0].declarations) |declaration| {
+        if (declaration.kind == .constant_declaration and std.mem.eql(u8, declaration.kind.constant_declaration.name, "RESULT")) found = declaration.kind.constant_declaration.known.?.*;
+    }
+    try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 505 } }, found.?);
 }
 
 test "checkFieldDefaults: gives a struct literal default the type of its field" {
@@ -9859,7 +10180,7 @@ test "resolveAllocatorCall: gives a call the allocator of with and everything be
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn take(count: usize) -> memory::Error!usize\n    with allocator\n    const items = try allocator.allocate(u8, count)\n    defer allocator.free(items)\n    return items.length\nfn middle(count: usize) -> memory::Error!usize = take(count)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    return try middle(4) with &fixed\nconst USED = run() catch 0" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn take(count: usize) -> memory::Error!usize\n    const allocator = memory::allocator()\n    const items = try allocator.allocate(u8, count)\n    defer allocator.free(items)\n    return items.length\nfn middle(count: usize) -> memory::Error!usize = take(count)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    return try middle(4) with &fixed\nconst USED = run() catch 0" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -9885,7 +10206,7 @@ test "resolveAllocatorCall: lets the function of an instance need an allocator t
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\ntypeclass Source(type S)\n\n    fn read(source: S) -> !usize\nstruct Left\nstruct Right\ninstance Source(Left)\n\n    fn read(_: Left) -> !usize\n        with allocator\n        const items = try allocator.allocate(u8, 3)\n        defer allocator.free(items)\n        return items.length\ninstance Source(Right)\n\n    fn read(_: Right) -> !usize = 7\nfn report(source: Source) -> !usize = source.read()\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const one = try report(Left{}) with &fixed\n    const two = report(Right{}) catch 0\n    return one * 10 + two\nconst RESULT = run() catch 0" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\ntypeclass Source(type S)\n\n    fn read(source: S) -> !usize\nstruct Left\nstruct Right\ninstance Source(Left)\n\n    fn read(_: Left) -> !usize\n        const allocator = memory::allocator()\n        const items = try allocator.allocate(u8, 3)\n        defer allocator.free(items)\n        return items.length\ninstance Source(Right)\n\n    fn read(_: Right) -> !usize = 7\nfn report(source: Source) -> !usize = source.read()\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const one = try report(Left{}) with &fixed\n    const two = report(Right{}) catch 0\n    return one * 10 + two\nconst RESULT = run() catch 0" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -9908,7 +10229,7 @@ test "resolveAllocatorCall: rejects with on an instance of a generic function th
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\ntypeclass Source(type S)\n\n    fn read(source: S) -> !usize\nstruct Left\nstruct Right\ninstance Source(Left)\n\n    fn read(_: Left) -> !usize\n        with allocator\n        const items = try allocator.allocate(u8, 3)\n        return items.length\ninstance Source(Right)\n\n    fn read(_: Right) -> !usize = 7\nfn report(source: Source) -> !usize = source.read()\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    return report(Right{}) with &fixed catch 0\n" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\ntypeclass Source(type S)\n\n    fn read(source: S) -> !usize\nstruct Left\nstruct Right\ninstance Source(Left)\n\n    fn read(_: Left) -> !usize\n        const allocator = memory::allocator()\n        const items = try allocator.allocate(u8, 3)\n        return items.length\ninstance Source(Right)\n\n    fn read(_: Right) -> !usize = 7\nfn report(source: Source) -> !usize = source.read()\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    return report(Right{}) with &fixed catch 0\n" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -9927,7 +10248,7 @@ test "resolveAllocatorCall: infers the need of a generic function that calls its
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn depth(type T, count: usize) -> memory::Error!usize\n    if (count == 0) return 0\n    with allocator\n    const items = try allocator.allocate(T, 1)\n    defer allocator.free(items)\n    return items.length + try depth(T, count - 1)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    return try depth(u8, 3) with &fixed\nconst RESULT = run() catch 0" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn depth(type T, count: usize) -> memory::Error!usize\n    if (count == 0) return 0\n    const allocator = memory::allocator()\n    const items = try allocator.allocate(T, 1)\n    defer allocator.free(items)\n    return items.length + try depth(T, count - 1)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    return try depth(u8, 3) with &fixed\nconst RESULT = run() catch 0" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -9950,21 +10271,21 @@ test "resolveAllocatorCall: rejects a chain without with in main with the chain 
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nfn take() -> memory::Error!usize\n    with allocator\n    const items = try allocator.allocate(u8, 1)\n    return items.length\nfn middle() -> memory::Error!usize = take()\nfn main -> !void\n    _ = try middle()" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nfn take() -> memory::Error!usize\n    const allocator = memory::allocator()\n    const items = try allocator.allocate(u8, 1)\n    return items.length\nfn middle() -> memory::Error!usize = take()\nfn main -> !void\n    _ = try middle()" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
 
     try std.testing.expectError(error.MissingAllocator, analyzer.analyze());
     const failure = analyzer.failure.?;
-    try std.testing.expectEqual(token.Location{ .row = 5, .column = 5 }, failure.location.?);
+    try std.testing.expectEqual(token.Location{ .row = 5, .column = 23 }, failure.location.?);
     const trace = try analyzer.collectCallTrace(arena.allocator(), failure);
     try std.testing.expectEqual(2, trace.len);
     try std.testing.expectEqual(token.Location{ .row = 8, .column = 38 }, trace[0].location);
     try std.testing.expectEqual(token.Location{ .row = 10, .column = 13 }, trace[1].location);
 }
 
-test "prepareWithoutAllocator: gives main no allocator to read with allocator" {
+test "prepareWithoutAllocator: gives main no allocator for memory::allocator" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -9974,13 +10295,13 @@ test "prepareWithoutAllocator: gives main no allocator to read with allocator" {
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nfn main -> !void\n    with allocator\n    const items = try allocator.allocate(u8, 1)\n    allocator.free(items)" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nfn main -> !void\n    const allocator = memory::allocator()\n    const items = try allocator.allocate(u8, 1)\n    allocator.free(items)" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
 
     try std.testing.expectError(error.MissingAllocator, analyzer.analyze());
-    try std.testing.expectEqual(token.Location{ .row = 5, .column = 5 }, analyzer.failure.?.location.?);
+    try std.testing.expectEqual(token.Location{ .row = 5, .column = 23 }, analyzer.failure.?.location.?);
     try std.testing.expectEqual(0, (try analyzer.collectCallTrace(arena.allocator(), analyzer.failure.?)).len);
 }
 
@@ -9994,13 +10315,36 @@ test "checkFunctionAddress: rejects the address of a function that needs an allo
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nfn take() -> memory::Error!usize\n    with allocator\n    const items = try allocator.allocate(u8, 1)\n    return items.length\nfn main()\n    const pointer = &take\n    _ = pointer" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nfn take() -> memory::Error!usize\n    const allocator = memory::allocator()\n    const items = try allocator.allocate(u8, 1)\n    return items.length\nfn main()\n    const pointer = &take\n    _ = pointer" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
 
     try std.testing.expectError(error.AllocatorFunctionAddress, analyzer.analyze());
     try std.testing.expectEqual(token.Location{ .row = 9, .column = 22 }, analyzer.failure.?.location.?);
+}
+
+test "checkFunctionAddress: accepts the address of a function inside a function where a pointer to a function is expected" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn apply(function: *fn(u8) -> u8, value: u8) -> u8 = function(value)\nfn run() -> u8\n    fn double(value: u8) -> u8 = value * 2\n    return apply(&double, 21)\nconst RESULT = run()" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+
+    var found: ?Value = null;
+    for (loader.modules.items[0].declarations) |declaration| {
+        if (declaration.kind == .constant_declaration and std.mem.eql(u8, declaration.kind.constant_declaration.name, "RESULT")) found = declaration.kind.constant_declaration.known.?.*;
+    }
+    try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 42 } }, found.?);
 }
 
 test "resolveAllocatorCall: reaches memory::allocate at the bottom of a chain with the allocator of with" {
@@ -10026,6 +10370,29 @@ test "resolveAllocatorCall: reaches memory::allocate at the bottom of a chain wi
     try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 505 } }, found.?);
 }
 
+test "resolveAllocatorCall: gives a function inside a function the allocator in effect at its call" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn run() -> memory::Error!usize\n    fn take(count: usize) -> memory::Error!usize\n        const items = try memory::allocate(u8, count)\n        defer memory::free(items)\n        return items.length\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    with &fixed\n    const length = try take(5)\n    return length * 100 + fixed.used\nconst RESULT = run() catch 0" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+
+    var found: ?Value = null;
+    for (loader.modules.items[0].declarations) |declaration| {
+        if (declaration.kind == .constant_declaration and std.mem.eql(u8, declaration.kind.constant_declaration.name, "RESULT")) found = declaration.kind.constant_declaration.known.?.*;
+    }
+    try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 505 } }, found.?);
+}
+
 test "resolveAllocatorCall: allocates from the allocator of with in every function of a cycle with a written error set" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -10036,7 +10403,7 @@ test "resolveAllocatorCall: allocates from the allocator of with in every functi
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn even(count: usize) -> memory::Error!usize\n    with allocator\n    const ignored_18 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_18)\n    if (count == 0) return 0\n    return try odd(count - 1)\nfn odd(count: usize) -> memory::Error!usize\n    with allocator\n    const ignored_23 = try allocator.allocate(u8, 2)\n    allocator.free(ignored_23)\n    if (count == 0) return 0\n    return try even(count - 1)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try even(3) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn even(count: usize) -> memory::Error!usize\n    const allocator = memory::allocator()\n    const ignored_18 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_18)\n    if (count == 0) return 0\n    return try odd(count - 1)\nfn odd(count: usize) -> memory::Error!usize\n    const allocator = memory::allocator()\n    const ignored_23 = try allocator.allocate(u8, 2)\n    allocator.free(ignored_23)\n    if (count == 0) return 0\n    return try even(count - 1)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try even(3) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -10059,7 +10426,7 @@ test "resolveAllocatorCall: finds a need late through the back edge of a cycle w
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn first(count: usize) -> memory::Error!usize\n    if (count == 0) return 0\n    const value = try second(count - 1)\n    with allocator\n    const ignored_20 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_20)\n    return value + 1\nfn second(count: usize) -> memory::Error!usize = first(count)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try first(3) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn first(count: usize) -> memory::Error!usize\n    if (count == 0) return 0\n    const value = try second(count - 1)\n    const allocator = memory::allocator()\n    const ignored_20 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_20)\n    return value + 1\nfn second(count: usize) -> memory::Error!usize = first(count)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try first(3) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -10082,7 +10449,7 @@ test "resolveAllocatorCall: finds a need late through the forward edge of a cycl
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn first(count: usize) -> memory::Error!usize\n    if (count == 0) return 0\n    const value = try second(count - 1)\n    with allocator\n    const ignored_20 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_20)\n    return value + 1\nfn second(count: usize) -> memory::Error!usize = first(count)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try second(3) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn first(count: usize) -> memory::Error!usize\n    if (count == 0) return 0\n    const value = try second(count - 1)\n    const allocator = memory::allocator()\n    const ignored_20 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_20)\n    return value + 1\nfn second(count: usize) -> memory::Error!usize = first(count)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try second(3) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -10105,7 +10472,7 @@ test "resolveAllocatorCall: overrides the allocator for one call inside a cycle 
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn first(count: usize) -> memory::Error!usize\n    with allocator\n    const ignored_18 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_18)\n    if (count == 0) return 0\n    return try second(count)\nfn second(count: usize) -> memory::Error!usize\n    var other: Fixed = undefined\n    other.used = 0\n    const value = try first(count - 1) with &other\n    return value + other.used * 10\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try first(2) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn first(count: usize) -> memory::Error!usize\n    const allocator = memory::allocator()\n    const ignored_18 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_18)\n    if (count == 0) return 0\n    return try second(count)\nfn second(count: usize) -> memory::Error!usize\n    var other: Fixed = undefined\n    other.used = 0\n    const value = try first(count - 1) with &other\n    return value + other.used * 10\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try first(2) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -10128,7 +10495,7 @@ test "resolveAllocatorCall: overrides the allocator for one call inside a cycle 
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn first(count: usize) -> memory::Error!usize\n    if (count == 0) return 0\n    var other: Fixed = undefined\n    other.used = 0\n    const value = try second(count - 1) with &other\n    with allocator\n    const ignored_22 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_22)\n    return value + other.used * 10\nfn second(count: usize) -> memory::Error!usize = first(count)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try first(2) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn first(count: usize) -> memory::Error!usize\n    if (count == 0) return 0\n    var other: Fixed = undefined\n    other.used = 0\n    const value = try second(count - 1) with &other\n    const allocator = memory::allocator()\n    const ignored_22 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_22)\n    return value + other.used * 10\nfn second(count: usize) -> memory::Error!usize = first(count)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try first(2) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -10151,7 +10518,7 @@ test "resolveAllocatorCall: allocates from the allocator of with in every functi
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn even(count: usize) -> !usize\n    with allocator\n    const ignored_18 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_18)\n    if (count == 0) return 0\n    return try odd(count - 1)\nfn odd(count: usize) -> !usize\n    with allocator\n    const ignored_23 = try allocator.allocate(u8, 2)\n    allocator.free(ignored_23)\n    if (count == 0) return 0\n    return try even(count - 1)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try even(3) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn even(count: usize) -> !usize\n    const allocator = memory::allocator()\n    const ignored_18 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_18)\n    if (count == 0) return 0\n    return try odd(count - 1)\nfn odd(count: usize) -> !usize\n    const allocator = memory::allocator()\n    const ignored_23 = try allocator.allocate(u8, 2)\n    allocator.free(ignored_23)\n    if (count == 0) return 0\n    return try even(count - 1)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try even(3) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -10174,7 +10541,7 @@ test "resolveAllocatorCall: finds a need late through the back edge of a cycle w
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn first(count: usize) -> !usize\n    if (count == 0) return 0\n    const value = try second(count - 1)\n    with allocator\n    const ignored_20 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_20)\n    return value + 1\nfn second(count: usize) -> !usize = first(count)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try first(3) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn first(count: usize) -> !usize\n    if (count == 0) return 0\n    const value = try second(count - 1)\n    const allocator = memory::allocator()\n    const ignored_20 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_20)\n    return value + 1\nfn second(count: usize) -> !usize = first(count)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try first(3) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -10197,7 +10564,7 @@ test "resolveAllocatorCall: finds a need late through the forward edge of a cycl
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn first(count: usize) -> !usize\n    if (count == 0) return 0\n    const value = try second(count - 1)\n    with allocator\n    const ignored_20 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_20)\n    return value + 1\nfn second(count: usize) -> !usize = first(count)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try second(3) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn first(count: usize) -> !usize\n    if (count == 0) return 0\n    const value = try second(count - 1)\n    const allocator = memory::allocator()\n    const ignored_20 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_20)\n    return value + 1\nfn second(count: usize) -> !usize = first(count)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try second(3) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -10220,7 +10587,7 @@ test "resolveAllocatorCall: overrides the allocator for one call inside a cycle 
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn first(count: usize) -> !usize\n    with allocator\n    const ignored_18 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_18)\n    if (count == 0) return 0\n    return try second(count)\nfn second(count: usize) -> !usize\n    var other: Fixed = undefined\n    other.used = 0\n    const value = try first(count - 1) with &other\n    return value + other.used * 10\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try first(2) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn first(count: usize) -> !usize\n    const allocator = memory::allocator()\n    const ignored_18 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_18)\n    if (count == 0) return 0\n    return try second(count)\nfn second(count: usize) -> !usize\n    var other: Fixed = undefined\n    other.used = 0\n    const value = try first(count - 1) with &other\n    return value + other.used * 10\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try first(2) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -10243,7 +10610,7 @@ test "resolveAllocatorCall: overrides the allocator for one call inside a cycle 
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn first(count: usize) -> !usize\n    if (count == 0) return 0\n    var other: Fixed = undefined\n    other.used = 0\n    const value = try second(count - 1) with &other\n    with allocator\n    const ignored_22 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_22)\n    return value + other.used * 10\nfn second(count: usize) -> !usize = first(count)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try first(2) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn first(count: usize) -> !usize\n    if (count == 0) return 0\n    var other: Fixed = undefined\n    other.used = 0\n    const value = try second(count - 1) with &other\n    const allocator = memory::allocator()\n    const ignored_22 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_22)\n    return value + other.used * 10\nfn second(count: usize) -> !usize = first(count)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try first(2) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -10266,7 +10633,7 @@ test "resolveAllocatorCall: calls back into a function whose need is found after
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn first(count: usize) -> memory::Error!usize\n    if (count == 0) return 0\n    var other: Fixed = undefined\n    other.used = 0\n    const value = try helper(count - 1) with &other\n    with allocator\n    const ignored_22 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_22)\n    return value + other.used * 10\nfn helper(count: usize) -> memory::Error!usize\n    with allocator\n    const ignored_26 = try allocator.allocate(u8, 2)\n    allocator.free(ignored_26)\n    return try first(count)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try first(2) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn first(count: usize) -> memory::Error!usize\n    if (count == 0) return 0\n    var other: Fixed = undefined\n    other.used = 0\n    const value = try helper(count - 1) with &other\n    const allocator = memory::allocator()\n    const ignored_22 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_22)\n    return value + other.used * 10\nfn helper(count: usize) -> memory::Error!usize\n    const allocator = memory::allocator()\n    const ignored_26 = try allocator.allocate(u8, 2)\n    allocator.free(ignored_26)\n    return try first(count)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try first(2) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -10289,7 +10656,7 @@ test "resolveAllocatorCall: calls back into a function whose need is found after
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn first(count: usize) -> !usize\n    if (count == 0) return 0\n    var other: Fixed = undefined\n    other.used = 0\n    const value = try helper(count - 1) with &other\n    with allocator\n    const ignored_22 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_22)\n    return value + other.used * 10\nfn helper(count: usize) -> !usize\n    with allocator\n    const ignored_26 = try allocator.allocate(u8, 2)\n    allocator.free(ignored_26)\n    return try first(count)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try first(2) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn first(count: usize) -> !usize\n    if (count == 0) return 0\n    var other: Fixed = undefined\n    other.used = 0\n    const value = try helper(count - 1) with &other\n    const allocator = memory::allocator()\n    const ignored_22 = try allocator.allocate(u8, 1)\n    allocator.free(ignored_22)\n    return value + other.used * 10\nfn helper(count: usize) -> !usize\n    const allocator = memory::allocator()\n    const ignored_26 = try allocator.allocate(u8, 2)\n    allocator.free(ignored_26)\n    return try first(count)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const value = try first(2) with &fixed\n    return value * 100 + fixed.used\nconst RESULT = run() catch 0" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -10331,7 +10698,7 @@ test "resolveAllocatorCall: gives the call of a known local constant the allocat
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::memory\nimport mn::memory::Allocator\nfn take() -> memory::Error!usize\n    with allocator\n    const items = try allocator.allocate(u8, 1)\n    defer allocator.free(items)\n    return items.length\nfn main()\n    with memory::Heap\n    const size = take() catch 0\n    _ = size" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::memory\nimport mn::memory::Allocator\nfn take() -> memory::Error!usize\n    const allocator = memory::allocator()\n    const items = try allocator.allocate(u8, 1)\n    defer allocator.free(items)\n    return items.length\nfn main()\n    with memory::Heap\n    const size = take() catch 0\n    _ = size" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -10354,14 +10721,14 @@ test "evaluateConstant: rejects a top-level constant whose call needs an allocat
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::memory\nimport mn::memory::Allocator\nfn take() -> memory::Error!usize\n    with allocator\n    const items = try allocator.allocate(u8, 1)\n    allocator.free(items)\n    return items.length\nconst USED = take() catch 0\nfn use() -> usize = USED\nfn main() = _ = use()" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::memory\nimport mn::memory::Allocator\nfn take() -> memory::Error!usize\n    const allocator = memory::allocator()\n    const items = try allocator.allocate(u8, 1)\n    allocator.free(items)\n    return items.length\nconst USED = take() catch 0\nfn use() -> usize = USED\nfn main() = _ = use()" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
 
     try std.testing.expectError(error.MissingAllocator, analyzer.analyze());
     const failure = analyzer.failure.?;
-    try std.testing.expectEqual(token.Location{ .row = 4, .column = 5 }, failure.location.?);
+    try std.testing.expectEqual(token.Location{ .row = 4, .column = 23 }, failure.location.?);
     const trace = try analyzer.collectCallTrace(arena.allocator(), failure);
     try std.testing.expectEqual(1, trace.len);
     try std.testing.expectEqual(token.Location{ .row = 8, .column = 14 }, trace[0].location);
@@ -10377,7 +10744,7 @@ test "resolveAllocatorCall: overrides the allocator for an inner call with its o
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn take(count: usize) -> memory::Error!usize\n    with allocator\n    const items = try allocator.allocate(u8, count)\n    defer allocator.free(items)\n    return items.length\nfn outer() -> memory::Error![2]usize\n    var inner: Fixed = undefined\n    inner.used = 0\n    const one = try take(3) with &inner\n    const two = try take(5)\n    return { one + inner.used, two }\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const both = try outer() with &fixed\n    return both[0] * 100 + both[1] * 10 + fixed.used\nconst USED = run() catch 0" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn take(count: usize) -> memory::Error!usize\n    const allocator = memory::allocator()\n    const items = try allocator.allocate(u8, count)\n    defer allocator.free(items)\n    return items.length\nfn outer() -> memory::Error![2]usize\n    var inner: Fixed = undefined\n    inner.used = 0\n    const one = try take(3) with &inner\n    const two = try take(5)\n    return { one + inner.used, two }\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const both = try outer() with &fixed\n    return both[0] * 100 + both[1] * 10 + fixed.used\nconst USED = run() catch 0" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -10403,7 +10770,7 @@ test "resolveAllocatorCall: infers the need of functions that call each other" {
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn even(count: usize) -> memory::Error!usize\n    if (count == 0) return 0\n    return try odd(count - 1)\nfn odd(count: usize) -> memory::Error!usize\n    with allocator\n    const items = try allocator.allocate(u8, 1)\n    defer allocator.free(items)\n    return items.length + try even(count)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    return try even(3) with &fixed\nconst USED = run() catch 0" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn even(count: usize) -> memory::Error!usize\n    if (count == 0) return 0\n    return try odd(count - 1)\nfn odd(count: usize) -> memory::Error!usize\n    const allocator = memory::allocator()\n    const items = try allocator.allocate(u8, 1)\n    defer allocator.free(items)\n    return items.length + try even(count)\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    return try even(3) with &fixed\nconst USED = run() catch 0" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -10429,7 +10796,7 @@ test "resolveAllocatorCall: infers the need of an instance of a generic function
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn take(type T) -> memory::Error!usize\n    if T == u8\n        with allocator\n        const items = try allocator.allocate(u8, 2)\n        defer allocator.free(items)\n        return items.length\n    return 0\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const one = try take(u8) with &fixed\n    const two = try take(i32)\n    return one + two\nconst USED = run() catch 0" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nstruct Fixed\n    bytes: [32]u8\n    used: usize\ninstance Allocator(Fixed)\n\n    fn allocate(fixed: *Fixed, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (fixed.used + size > 32) return memory::Error::OutOfMemory\n        const start = fixed.used\n        fixed.used += size\n        return mn::cast(*[many]T, fixed.bytes[start..fixed.used].pointer)[0..count]\n    fn(type T) resize(_: *Fixed, _: *[]T, _: usize) -> bool = false\n    fn(type T) free(_: *Fixed, _: const(*[]T)) = noop\nfn take(type T) -> memory::Error!usize\n    if T == u8\n        const allocator = memory::allocator()\n        const items = try allocator.allocate(u8, 2)\n        defer allocator.free(items)\n        return items.length\n    return 0\nfn run() -> memory::Error!usize\n    var fixed: Fixed = undefined\n    fixed.used = 0\n    const one = try take(u8) with &fixed\n    const two = try take(i32)\n    return one + two\nconst USED = run() catch 0" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -10520,7 +10887,7 @@ test "checkStatement: rejects a with statement whose value is not a pointer to a
     try std.testing.expectEqual(token.Location{ .row = 7, .column = 10 }, analyzer.failure.?.location.?);
 }
 
-test "checkStatement: needs no allocator from the caller for with allocator after a with statement" {
+test "checkStatement: sets the allocator from a parameter named allocator as from any other name" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -10530,31 +10897,17 @@ test "checkStatement: needs no allocator from the caller for with allocator afte
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\n\nfn build() -> !usize\n    var heap = memory::Heap::init()\n    with &heap\n    with allocator\n    const items = try allocator.allocate(u8, 2)\n    defer allocator.free(items)\n    return items.length\n\nfn run() -> !usize\n    var heap = memory::Heap::init()\n    return build() with &heap\n" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::memory\nimport mn::memory::Allocator\n\nfn take() -> memory::Error!usize\n    const items = try memory::allocator().allocate(u8, 1)\n    memory::allocator().free(items)\n    return items.length\n\nfn run(allocator: *memory::Heap) -> memory::Error!usize\n    with allocator\n    return take()\n\nfn main()\n    var heap = memory::Heap::init()\n    _ = run(&heap) catch 0\n" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.AllocatorNotNeeded, analyzer.analyze());
-    try std.testing.expectEqual(token.Location{ .row = 15, .column = 25 }, analyzer.failure.?.location.?);
-}
-
-test "checkStatement: needs an allocator from the caller for with allocator before a with statement" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\n\nfn build() -> !usize\n    with allocator\n    const items = try allocator.allocate(u8, 2)\n    defer allocator.free(items)\n    var heap = memory::Heap::init()\n    with &heap\n    return items.length\n\nfn run() -> !usize\n    var heap = memory::Heap::init()\n    return build() with &heap\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
     _ = try analyzer.analyze();
+
+    const declarations = loader.modules.items[0].declarations;
+    const value = declarations[3].kind.function_definition.body[1].kind.@"return".?;
+    const callee = ast.extractResolution(value.kind.call.callee).function;
+    const given = ast.findDeclaration(loader.modules.items[0], callee.declaration).kind.function_definition.allocator.?.*;
+    try std.testing.expectEqualStrings("Heap", given.pointer.target.@"struct".name);
 }
 
 test "checkWithOperand: rejects an allocator type with fields in the with of a call" {
@@ -10633,17 +10986,19 @@ test "failMissingAllocator: reports the chain of calls from a with statement tha
     const failure = analyzer.failure.?;
     try std.testing.expectEqualStrings("mn", failure.module.?[0]);
     try std.testing.expectEqualStrings("memory", failure.module.?[1]);
-    try std.testing.expectEqual(token.Location{ .row = 37, .column = 5 }, failure.location.?);
+    try std.testing.expectEqual(token.Location{ .row = 36, .column = 12 }, failure.location.?);
     const trace = try analyzer.collectCallTrace(arena.allocator(), failure);
-    try std.testing.expectEqual(3, trace.len);
+    try std.testing.expectEqual(4, trace.len);
     try std.testing.expectEqualStrings("mn", loader.modules.items[trace[0].module].path[0]);
     try std.testing.expectEqual(2, loader.modules.items[trace[0].module].path.len);
     try std.testing.expectEqualStrings("container", loader.modules.items[trace[0].module].path[1]);
-    try std.testing.expectEqual(token.Location{ .row = 32, .column = 48 }, trace[0].location);
-    try std.testing.expectEqual(0, trace[1].module);
-    try std.testing.expectEqual(token.Location{ .row = 5, .column = 9 }, trace[1].location);
+    try std.testing.expectEqual(token.Location{ .row = 67, .column = 44 }, trace[0].location);
+    try std.testing.expectEqual(trace[0].module, trace[1].module);
+    try std.testing.expectEqual(token.Location{ .row = 29, .column = 56 }, trace[1].location);
     try std.testing.expectEqual(0, trace[2].module);
-    try std.testing.expectEqual(token.Location{ .row = 10, .column = 9 }, trace[2].location);
+    try std.testing.expectEqual(token.Location{ .row = 5, .column = 9 }, trace[2].location);
+    try std.testing.expectEqual(0, trace[3].module);
+    try std.testing.expectEqual(token.Location{ .row = 10, .column = 9 }, trace[3].location);
 }
 
 test "failMissingAllocator: reports the chain of calls from a call that cleared the allocator" {
@@ -10665,17 +11020,19 @@ test "failMissingAllocator: reports the chain of calls from a call that cleared 
     const failure = analyzer.failure.?;
     try std.testing.expectEqualStrings("mn", failure.module.?[0]);
     try std.testing.expectEqualStrings("memory", failure.module.?[1]);
-    try std.testing.expectEqual(token.Location{ .row = 37, .column = 5 }, failure.location.?);
+    try std.testing.expectEqual(token.Location{ .row = 36, .column = 12 }, failure.location.?);
     const trace = try analyzer.collectCallTrace(arena.allocator(), failure);
-    try std.testing.expectEqual(3, trace.len);
+    try std.testing.expectEqual(4, trace.len);
     try std.testing.expectEqualStrings("mn", loader.modules.items[trace[0].module].path[0]);
     try std.testing.expectEqual(2, loader.modules.items[trace[0].module].path.len);
     try std.testing.expectEqualStrings("container", loader.modules.items[trace[0].module].path[1]);
-    try std.testing.expectEqual(token.Location{ .row = 32, .column = 48 }, trace[0].location);
-    try std.testing.expectEqual(0, trace[1].module);
-    try std.testing.expectEqual(token.Location{ .row = 5, .column = 9 }, trace[1].location);
+    try std.testing.expectEqual(token.Location{ .row = 67, .column = 44 }, trace[0].location);
+    try std.testing.expectEqual(trace[0].module, trace[1].module);
+    try std.testing.expectEqual(token.Location{ .row = 29, .column = 56 }, trace[1].location);
     try std.testing.expectEqual(0, trace[2].module);
-    try std.testing.expectEqual(token.Location{ .row = 9, .column = 9 }, trace[2].location);
+    try std.testing.expectEqual(token.Location{ .row = 5, .column = 9 }, trace[2].location);
+    try std.testing.expectEqual(0, trace[3].module);
+    try std.testing.expectEqual(token.Location{ .row = 9, .column = 9 }, trace[3].location);
 }
 
 test "failMissingAllocator: reports the chain of calls through a function whose need was known before its caller" {
@@ -10688,7 +11045,7 @@ test "failMissingAllocator: reports the chain of calls through a function whose 
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::memory\nimport mn::memory::Allocator\n\nfn first() -> memory::Error!usize\n    with allocator\n    const items = try allocator.allocate(u8, 2)\n    return items.length\n\nfn second() -> memory::Error!usize\n    return first()\n\nfn main -> !void\n    with memory::None\n    _ = try second()\n" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::memory\nimport mn::memory::Allocator\n\nfn first() -> memory::Error!usize\n    const allocator = memory::allocator()\n    const items = try allocator.allocate(u8, 2)\n    return items.length\n\nfn second() -> memory::Error!usize\n    return first()\n\nfn main -> !void\n    with memory::None\n    _ = try second()\n" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -10696,31 +11053,11 @@ test "failMissingAllocator: reports the chain of calls through a function whose 
     try std.testing.expectError(error.MissingAllocator, analyzer.analyze());
     const failure = analyzer.failure.?;
     try std.testing.expectEqual(1, failure.module.?.len);
-    try std.testing.expectEqual(token.Location{ .row = 5, .column = 5 }, failure.location.?);
+    try std.testing.expectEqual(token.Location{ .row = 5, .column = 23 }, failure.location.?);
     const trace = try analyzer.collectCallTrace(arena.allocator(), failure);
     try std.testing.expectEqual(2, trace.len);
     try std.testing.expectEqual(token.Location{ .row = 10, .column = 12 }, trace[0].location);
     try std.testing.expectEqual(token.Location{ .row = 14, .column = 13 }, trace[1].location);
-}
-
-test "checkStatement: rejects with allocator after with memory::None" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::memory\n\nfn main -> !void\n    with memory::None\n    with allocator\n    _ = allocator\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.MissingAllocator, analyzer.analyze());
-    try std.testing.expectEqual(token.Location{ .row = 5, .column = 5 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqual(0, (try analyzer.collectCallTrace(arena.allocator(), analyzer.failure.?)).len);
 }
 
 test "checkReplacement: rejects a replacement with another signature and shows both signatures" {
@@ -10822,7 +11159,7 @@ test "findCreatingCall: reaches the call that created an allocator instance" {
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::container::ArrayList\nimport mn::memory\nimport mn::memory::Allocator\n\nstruct Counting\n    allocations: usize\n\ninstance Allocator(Counting)\n\n    fn allocate(counting: *Counting, type T, _: usize) -> memory::Error!*[]T\n        counting.allocations += 1\n        return memory::Error::OutOfMemory\n\n    fn(type T) resize(_: *Counting, _: *[]T, _: usize) -> bool = false\n\n    fn(type T) free(_: *Counting, _: const(*[]T)) = noop\n\nfn count() -> usize\n    with allocator\n    return allocator.allocations\n\nfn main -> !void\n    var counting = Counting{ allocations = 0 }\n    _ = count() with &counting\n    _ = count() with memory::Heap\n" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::container::ArrayList\nimport mn::memory\nimport mn::memory::Allocator\n\nstruct Counting\n    allocations: usize\n\ninstance Allocator(Counting)\n\n    fn allocate(counting: *Counting, type T, _: usize) -> memory::Error!*[]T\n        counting.allocations += 1\n        return memory::Error::OutOfMemory\n\n    fn(type T) resize(_: *Counting, _: *[]T, _: usize) -> bool = false\n\n    fn(type T) free(_: *Counting, _: const(*[]T)) = noop\n\nfn count() -> usize\n    const allocator = memory::allocator()\n    return allocator.allocations\n\nfn main -> !void\n    var counting = Counting{ allocations = 0 }\n    _ = count() with &counting\n    _ = count() with memory::Heap\n" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -10853,12 +11190,12 @@ test "checkStatement: rejects a defer that needs an allocator under with memory:
     try std.testing.expectError(error.MissingAllocator, analyzer.analyze());
     const failure = analyzer.failure.?;
     try std.testing.expectEqualStrings("memory", failure.module.?[1]);
-    try std.testing.expectEqual(token.Location{ .row = 42, .column = 5 }, failure.location.?);
+    try std.testing.expectEqual(token.Location{ .row = 40, .column = 5 }, failure.location.?);
     const trace = try analyzer.collectCallTrace(arena.allocator(), failure);
     try std.testing.expectEqual(2, trace.len);
     try std.testing.expectEqual(2, loader.modules.items[trace[0].module].path.len);
     try std.testing.expectEqualStrings("container", loader.modules.items[trace[0].module].path[1]);
-    try std.testing.expectEqual(token.Location{ .row = 69, .column = 30 }, trace[0].location);
+    try std.testing.expectEqual(token.Location{ .row = 80, .column = 30 }, trace[0].location);
     try std.testing.expectEqual(0, trace[1].module);
     try std.testing.expectEqual(token.Location{ .row = 11, .column = 11 }, trace[1].location);
 }
@@ -10899,12 +11236,12 @@ test "checkStatement: rejects a defer that needs an allocator where none is set"
     try std.testing.expectError(error.MissingAllocator, analyzer.analyze());
     const failure = analyzer.failure.?;
     try std.testing.expectEqualStrings("memory", failure.module.?[1]);
-    try std.testing.expectEqual(token.Location{ .row = 42, .column = 5 }, failure.location.?);
+    try std.testing.expectEqual(token.Location{ .row = 40, .column = 5 }, failure.location.?);
     const trace = try analyzer.collectCallTrace(arena.allocator(), failure);
     try std.testing.expectEqual(2, trace.len);
     try std.testing.expectEqual(2, loader.modules.items[trace[0].module].path.len);
     try std.testing.expectEqualStrings("container", loader.modules.items[trace[0].module].path[1]);
-    try std.testing.expectEqual(token.Location{ .row = 69, .column = 30 }, trace[0].location);
+    try std.testing.expectEqual(token.Location{ .row = 80, .column = 30 }, trace[0].location);
     try std.testing.expectEqual(0, trace[1].module);
     try std.testing.expectEqual(token.Location{ .row = 6, .column = 11 }, trace[1].location);
 }
@@ -11248,7 +11585,7 @@ test "expectAllocatorOperand: rejects a with operand that is not a pointer to an
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nfn take() -> memory::Error!usize\n    with allocator\n    const items = try allocator.allocate(u8, 1)\n    return items.length\nfn main -> !void\n    var count: usize = 1\n    count += 1\n    _ = try take() with &count" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nfn take() -> memory::Error!usize\n    const allocator = memory::allocator()\n    const items = try allocator.allocate(u8, 1)\n    return items.length\nfn main -> !void\n    var count: usize = 1\n    count += 1\n    _ = try take() with &count" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -11267,7 +11604,7 @@ test "expectAllocatorOperand: rejects a with operand that is not a pointer" {
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nfn take() -> memory::Error!usize\n    with allocator\n    const items = try allocator.allocate(u8, 1)\n    return items.length\nfn main -> !void\n    const heap = memory::Heap::init()\n    _ = try take() with heap" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nfn take() -> memory::Error!usize\n    const allocator = memory::allocator()\n    const items = try allocator.allocate(u8, 1)\n    return items.length\nfn main -> !void\n    const heap = memory::Heap::init()\n    _ = try take() with heap" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -16580,6 +16917,24 @@ test "evaluateIfComputable: keeps evaluating a local constant from a function th
     try std.testing.expectError(error.ConversionOutOfRange, analyzer.analyze());
 }
 
+test "evaluateIfComputable: leaves the conversion of a value an atomic operation gives to run time" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::atomic::Atomic\n\nfn main\n    const hits = Atomic(u32)::init(7)\n    _ = mn::convert(u64, hits.load(::Relaxed))\n    _ = mn::truncate(u8, hits.load(::Relaxed))\n" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    _ = try analyzer.analyze();
+}
+
 test "chooseBlock: checks only the block that a type comparison chooses" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -20332,6 +20687,47 @@ test "checkCall: rejects calling main" {
     try std.testing.expectEqual(token.Location{ .row = 1, .column = 15 }, type_checker.failure.?.location.?);
 }
 
+test "checkCall: calls a function inside a function named main and takes its address" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn apply(function: *fn() -> u8) -> u8 = function()\nfn run() -> u8\n    fn main() -> u8 = 3\n    return main() + apply(&main)\nconst RESULT = run()" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+
+    var found: ?Value = null;
+    for (loader.modules.items[0].declarations) |declaration| {
+        if (declaration.kind == .constant_declaration and std.mem.eql(u8, declaration.kind.constant_declaration.name, "RESULT")) found = declaration.kind.constant_declaration.known.?.*;
+    }
+    try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 6 } }, found.?);
+}
+
+test "checkCall: calls a function named main inside main" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn main()\n    fn main() -> u8 = 3\n    _ = main()" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    _ = try analyzer.analyze();
+}
+
 test "checkCall: checks arguments of external functions" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -20416,6 +20812,25 @@ test "checkCall: rejects a wrong number of arguments" {
 
     try std.testing.expectError(error.ArgumentCountMismatch, type_checker.check());
     try std.testing.expectEqual(token.Location{ .row = 4, .column = 17 }, type_checker.failure.?.location.?);
+}
+
+test "checkCall: rejects a wrong number of arguments to a function inside a function" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn main()\n    fn add(left: i32, right: i32) -> i32 = left + right\n    _ = add(1)" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.ArgumentCountMismatch, analyzer.analyze());
+    try std.testing.expectEqual(token.Location{ .row = 3, .column = 9 }, analyzer.failure.?.location.?);
 }
 
 test "checkCall: rejects an argument of another type" {
@@ -23385,6 +23800,83 @@ test "instantiateCall: checks a compile-time argument against an earlier type pa
     try std.testing.expectEqual(token.Location{ .row = 2, .column = 25 }, analyzer.failure.?.location.?);
 }
 
+test "instantiateCall: takes the type of a compile-time parameter from a declared type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn(type T) apply(comptime function: *fn(T) -> T, value: T) -> T = function(value)\nfn twice(value: u32) -> u32 = value * 2\nconst APPLIED = apply(&twice, 21u32)" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+
+    const known = loader.modules.items[0].declarations[2].kind.constant_declaration.known.?.*;
+    try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 42 } }, known);
+}
+
+test "instantiateCall: rejects a thread function that needs an allocator and sets none" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::memory\nimport mn::thread::Thread\n\nstruct Work\n    total: usize\n\nfn sum(work: *Work)\n    const items = memory::allocate(usize, 1) catch return\n    work.total = items.length\n\nfn main -> !void\n    var work: Work = { total = 0 }\n    const thread = try Thread::start(&sum, &work)\n    thread.join()" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.AllocatorFunctionAddress, analyzer.analyze());
+    try std.testing.expectEqual(token.Location{ .row = 13, .column = 39 }, analyzer.failure.?.location.?);
+}
+
+test "instantiateCall: rejects a thread function whose parameter is not the type of the argument" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::thread::Thread\n\nstruct Work\n    total: usize\n\nfn sum(work: *Work)\n    work.total = 1\n\nfn main -> !void\n    var count: u32 = 0\n    const thread = try Thread::start(&sum, &count)\n    thread.join()" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.TypeMismatch, analyzer.analyze());
+    try std.testing.expectEqual(token.Location{ .row = 11, .column = 38 }, analyzer.failure.?.location.?);
+}
+
+test "instantiateCall: rejects a thread function that returns an error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::thread::Thread\n\nerror Failure\n    Broken\n\nstruct Work\n    total: usize\n\nfn sum(work: *Work) -> Failure!void\n    if (work.total == 0) return Failure::Broken\n    work.total = 1\n\nfn main -> !void\n    var work: Work = { total = 0 }\n    const thread = try Thread::start(&sum, &work)\n    thread.join()" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.TypeMismatch, analyzer.analyze());
+    try std.testing.expectEqual(token.Location{ .row = 15, .column = 38 }, analyzer.failure.?.location.?);
+}
+
 test "instantiateCall: rejects an argument not known at compile time" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -23603,7 +24095,7 @@ test "inferDeclaredTypes: frees read-only slices, array pointers and read-only p
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nimport mn::memory::Deinit\nstruct Card\n    value: i64\nfn run() -> memory::Error!void\n    var heap = memory::Heap::init()\n    var arena = memory::Arena(memory::Heap)::init(heap)\n    defer arena.deinit()\n    const owned: const(*[]Card) = try arena.allocate(Card, 4)\n    arena.free(owned)\n    var fixed: [2]Card = { Card{ value = 1 }, Card{ value = 2 } }\n    arena.free(&fixed)\n    const card: const(*Card) = try heap.create(Card)\n    heap.destroy(card)" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\nimport mn::memory::Deinit\nstruct Card\n    value: i64\nfn run() -> memory::Error!void\n    var heap = memory::Heap::init()\n    var arena = memory::Arena(memory::Heap)::init(&heap)\n    defer arena.deinit()\n    const owned: const(*[]Card) = try arena.allocate(Card, 4)\n    arena.free(owned)\n    var fixed: [2]Card = { Card{ value = 1 }, Card{ value = 2 } }\n    arena.free(&fixed)\n    const card: const(*Card) = try heap.create(Card)\n    heap.destroy(card)" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -24111,6 +24603,185 @@ test "checkBuiltinCall: rejects a cast of a function pointer" {
     try std.testing.expectEqual(token.Location{ .row = 3, .column = 40 }, analyzer.failure.?.location.?);
 }
 
+test "checkBuiltinCall: accepts an Atomic of an integer, a bool and a pointer with the layout of its type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::atomic::Atomic\n\nfn count(counter: *Atomic(u32)) -> u32 = counter.add(1, ::Relaxed)\nfn raise(flag: *Atomic(bool)) -> bool = flag.exchange(true, ::AcquireRelease)\nfn swap(slot: *Atomic(*u8), current: *u8, next: *u8) -> ?*u8 = slot.exchange_if_equal(current, next, ::SequentiallyConsistent, ::Relaxed)\nconst COUNTER_SIZE = mn::size(Atomic(u32))\nconst COUNTER_ALIGNMENT = mn::alignment(Atomic(u32))\nconst FLAG_SIZE = mn::size(Atomic(bool))\nconst SLOT_SIZE = mn::size(Atomic(*u8))" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+
+    const declarations = loader.modules.items[0].declarations;
+    const expected = [_]u128{ 4, 4, 1, 8 };
+    for (expected, declarations[5..]) |size, declaration| {
+        try std.testing.expectEqual(Value{ .integer = .{ .unsigned = size } }, declaration.kind.constant_declaration.known.?.*);
+    }
+}
+
+test "checkBuiltinCall: rejects an Atomic of a struct" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::atomic::Atomic\n\nstruct Pair\n    one: u16\n    two: u16\n\nfn make() -> Atomic(Pair) = Atomic(Pair)::init({ one = 1, two = 2 })" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.ComptimeError, analyzer.analyze());
+    try std.testing.expectEqualStrings("Atomic(T) takes an integer, a bool or a pointer no wider than a machine word", analyzer.failure.?.message);
+}
+
+test "checkBuiltinCall: rejects an Atomic of an integer wider than a machine word" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::atomic::Atomic\n\nfn make() -> Atomic(u128) = Atomic(u128)::init(1)" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.ComptimeError, analyzer.analyze());
+    try std.testing.expectEqualStrings("Atomic(T) takes an integer, a bool or a pointer no wider than a machine word", analyzer.failure.?.message);
+}
+
+test "checkAllocatorBuiltin: gives the pointer of the call's own with" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::memory\n\nfn main()\n    var heap = memory::Heap::init()\n    const given = memory::allocator() with &heap\n    _ = given\n" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+
+    const body = loader.modules.items[0].declarations[1].kind.function_definition.body;
+    const value = body[1].kind.constant_declaration.value;
+    try std.testing.expectEqual(&body[0], value.kind.address_of.kind.identifier.resolution.?.local);
+}
+
+test "checkAllocatorBuiltin: gives the pointer of the with statement in reach" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::memory\n\nfn main()\n    with memory::Heap\n    const given = memory::allocator()\n    _ = given\n" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+
+    const body = loader.modules.items[0].declarations[1].kind.function_definition.body;
+    const value = body[1].kind.constant_declaration.value;
+    try std.testing.expectEqual(&body[0], value.kind.identifier.resolution.?.local);
+}
+
+test "checkAllocatorBuiltin: needs no allocator from the caller after a with statement" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\n\nfn build() -> !usize\n    var heap = memory::Heap::init()\n    with &heap\n    const allocator = memory::allocator()\n    const items = try allocator.allocate(u8, 2)\n    defer allocator.free(items)\n    return items.length\n\nfn run() -> !usize\n    var heap = memory::Heap::init()\n    return build() with &heap\n" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.AllocatorNotNeeded, analyzer.analyze());
+    try std.testing.expectEqual(token.Location{ .row = 15, .column = 25 }, analyzer.failure.?.location.?);
+}
+
+test "checkAllocatorBuiltin: needs an allocator from the caller before a with statement" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::memory\nimport mn::memory::Allocator\n\nfn build() -> !usize\n    const allocator = memory::allocator()\n    const items = try allocator.allocate(u8, 2)\n    defer allocator.free(items)\n    var heap = memory::Heap::init()\n    with &heap\n    return items.length\n\nfn run() -> !usize\n    var heap = memory::Heap::init()\n    return build() with &heap\n" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    _ = try analyzer.analyze();
+}
+
+test "checkAllocatorBuiltin: rejects memory::None as the call's own with" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::memory\n\nfn main()\n    const given = memory::allocator() with memory::None\n    _ = given\n" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.MissingAllocator, analyzer.analyze());
+    try std.testing.expectEqual(token.Location{ .row = 4, .column = 19 }, analyzer.failure.?.location.?);
+}
+
+test "checkAllocatorBuiltin: rejects memory::allocator after with memory::None" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::memory\n\nfn main -> !void\n    with memory::None\n    const allocator = memory::allocator()\n    _ = allocator\n" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.MissingAllocator, analyzer.analyze());
+    try std.testing.expectEqual(token.Location{ .row = 5, .column = 23 }, analyzer.failure.?.location.?);
+    try std.testing.expectEqual(0, (try analyzer.collectCallTrace(arena.allocator(), analyzer.failure.?)).len);
+}
+
 test "checkWrapping: gives a literal argument the type of the other operand" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -24189,6 +24860,25 @@ test "checkWrapping: rejects a literal that the other operand's type cannot hold
 
     try std.testing.expectError(error.LiteralOutOfRange, analyzer.analyze());
     try std.testing.expectEqual(token.Location{ .row = 2, .column = 61 }, analyzer.failure.?.location.?);
+}
+
+test "checkAtomicOperation: rejects arithmetic on an Atomic of a bool" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::atomic::Atomic\n\nfn toggle(flag: *Atomic(bool)) -> bool = flag.bit_xor(true, ::Relaxed)" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.ExpectedInteger, analyzer.analyze());
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "mn", "atomic" }), analyzer.failure.?.module.?);
 }
 
 test "checkAlign: gives the type of the multiple value pointer" {
@@ -24561,6 +25251,25 @@ test "checkFunctionCall: rejects a call that leaves out an argument" {
 
     try std.testing.expectError(error.ArgumentCountMismatch, type_checker.check());
     try std.testing.expectEqual(token.Location{ .row = 4, .column = 13 }, type_checker.failure.?.location.?);
+}
+
+test "checkFunctionCall: rejects a function of an Atomic called without its ordering" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::atomic::Atomic\n\nfn read(counter: *Atomic(u32)) -> u32 = counter.load()" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.ArgumentCountMismatch, analyzer.analyze());
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{"main"}), analyzer.failure.?.module.?);
 }
 
 test "checkFunctionCall: takes any tuple through mn::reflection::Tuple and checks the code that depends on it in each instance" {
@@ -25290,6 +25999,27 @@ test "checkFieldAccess: rejects a private field of a struct that a type construc
     try std.testing.expectEqualDeep(@as(ast.Path, &.{"main"}), analyzer.failure.?.module.?);
     try std.testing.expectEqual(token.Location{ .row = 9, .column = 14 }, analyzer.failure.?.location.?);
     try std.testing.expectEqualStrings("`count` is a private field of `ArrayList(u8)`; write `list.private.count` to use it anyway", analyzer.failure.?.message);
+}
+
+test "checkFieldAccess: rejects reading the value of an Atomic from another module" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::atomic::Atomic\n\nfn read(counter: Atomic(u32)) -> u32 = counter.value" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.PrivateField, analyzer.analyze());
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{"main"}), analyzer.failure.?.module.?);
+    try std.testing.expectEqual(token.Location{ .row = 3, .column = 48 }, analyzer.failure.?.location.?);
+    try std.testing.expectEqualStrings("`value` is a private field of `Atomic(u32)`; write `counter.private.value` to use it anyway", analyzer.failure.?.message);
 }
 
 test "checkFieldAccess: names a struct that a type constructor gives for a slice with the slice written as a pointer" {
@@ -26129,6 +26859,7 @@ test "checkBinary: rejects comparing slices for inequality" {
 
     try std.testing.expectError(error.NotEquatable, analyzer.analyze());
     try std.testing.expectEqual(token.Location{ .row = 1, .column = 65 }, analyzer.failure.?.location.?);
+    try std.testing.expectEqualStrings("`*[]i32` cannot be compared with `!=`", analyzer.failure.?.message);
 }
 
 test "checkBinary: rejects comparing a slice with a string literal" {
@@ -26467,6 +27198,45 @@ test "checkBinary: rejects ordering an optional and null" {
     try std.testing.expectEqual(token.Location{ .row = 1, .column = 46 }, type_checker.failure.?.location.?);
 }
 
+test "checkBinary: rejects comparing a result with a result" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "error Error\n    Missing\nfn check(one: Error!i32, two: Error!i32) -> bool = return one == two" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.NotEquatable, analyzer.analyze());
+    try std.testing.expectEqual(token.Location{ .row = 3, .column = 63 }, analyzer.failure.?.location.?);
+    try std.testing.expectEqualStrings("`Error!i32` cannot be compared with `==`", analyzer.failure.?.message);
+}
+
+test "checkBinary: rejects comparing a result with a value of its value type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "error Error\n    Missing\nfn check(value: Error!i32, count: i32) -> bool = return value == count" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.MismatchedOperands, analyzer.analyze());
+    try std.testing.expectEqual(token.Location{ .row = 3, .column = 63 }, analyzer.failure.?.location.?);
+}
+
 test "checkOrElse: gives the child type when the fallback fits the child" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -26795,6 +27565,308 @@ test "checkNullComparison: rejects comparing a value that is not an optional wit
 
     try std.testing.expectError(error.UnexpectedNull, type_checker.check());
     try std.testing.expectEqual(token.Location{ .row = 1, .column = 48 }, type_checker.failure.?.location.?);
+}
+
+test "checkResultComparison: compares a result of a slice, a struct or void with an error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "error Error\n    Missing\nstruct Data\n    text: const(*[]u8)\nfn one(value: Error!const(*[]u8)) -> bool = return value == Error::Missing\nfn two(value: Error!Data) -> bool = return value != Error::Missing\nfn three(value: Error!void) -> bool = return value == Error::Missing" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+
+    const declarations = loader.modules.items[0].declarations;
+    for (declarations[2..5]) |declaration| {
+        const value = declaration.kind.function_definition.body[0].kind.@"return".?;
+        try std.testing.expectEqual(types.Type.boolean, value.type.?);
+    }
+}
+
+test "checkResultComparison: compares a result with an error on either side" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "error Error\n    Missing\nfn check(value: Error!i32) -> bool = return value == Error::Missing and Error::Missing != value" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+
+    const value = loader.modules.items[0].declarations[1].kind.function_definition.body[0].kind.@"return".?;
+    const left = value.kind.binary.left.kind.binary;
+    const right = value.kind.binary.right.kind.binary;
+    try std.testing.expectEqual(left.left.type.?.result.error_set, left.right.type.?.@"enum");
+    try std.testing.expectEqual(right.right.type.?.result.error_set, right.left.type.?.@"enum");
+}
+
+test "checkResultComparison: rejects an error written with a leading :: as a comparison of errors does" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "error Error\n    Missing\nfn check(value: Error!i32) -> bool = return value == ::Missing" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.CaseWithoutEnum, analyzer.analyze());
+    try std.testing.expectEqual(token.Location{ .row = 3, .column = 54 }, analyzer.failure.?.location.?);
+}
+
+test "checkResultComparison: compares a result with an error of a set combined from its set or of a set its set is combined from" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "error ParseError\n    MissingEnd\nerror FileError\n    MissingFile\nfn one(value: ParseError!i32, failure: ParseError || FileError) -> bool = return value == failure\nfn two(value: (ParseError || FileError)!i32) -> bool = return value != ParseError::MissingEnd" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+
+    const declarations = loader.modules.items[0].declarations;
+    for (declarations[2..4]) |declaration| {
+        const value = declaration.kind.function_definition.body[0].kind.@"return".?;
+        try std.testing.expectEqual(types.Type.boolean, value.type.?);
+    }
+}
+
+test "checkResultComparison: rejects an error of a set that does not fit the set of the result" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "error ParseError\n    MissingEnd\nerror FileError\n    MissingFile\nfn check(value: ParseError!i32) -> bool = return value == FileError::MissingFile" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.MismatchedOperands, analyzer.analyze());
+    try std.testing.expectEqual(token.Location{ .row = 5, .column = 56 }, analyzer.failure.?.location.?);
+}
+
+test "checkResultComparison: rejects an error whose case carries a value without equality" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "error Error\n    Named: const(*[]u8)\nfn check(value: Error!i32) -> bool = return value == Error::Named{ \"name\" }" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.NotEquatable, analyzer.analyze());
+    try std.testing.expectEqual(token.Location{ .row = 3, .column = 51 }, analyzer.failure.?.location.?);
+}
+
+test "checkResultComparison: rejects a literal of the value type of the result" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "error Error\n    Missing\nfn check(value: Error!i32) -> bool = return value == 1" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.TypeMismatch, analyzer.analyze());
+    try std.testing.expectEqual(token.Location{ .row = 3, .column = 54 }, analyzer.failure.?.location.?);
+}
+
+test "checkResultComparison: rejects comparing a result whose inferred error set has no cases with an error" {
+    const sources = [_][]const u8{
+        "error Error\n    Missing\nfn make() -> !i32 = return 1\nfn check() -> bool = return make() == Error::Missing",
+        "error Error\n    Missing\nfn make() -> !i32 = return 1\nfn check() -> bool = return Error::Missing != make()",
+    };
+    const columns = [_]usize{ 36, 44 };
+    const messages = [_][]const u8{
+        "`!i32` cannot hold an error, so comparing it with an error is always false",
+        "`!i32` cannot hold an error, so comparing it with an error is always true",
+    };
+    for (sources, columns, messages) |source, column, message| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var program_directory = std.testing.tmpDir(.{});
+        defer program_directory.cleanup();
+        const program_path = try std.fs.path.join(
+            arena.allocator(),
+            &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+        );
+        var loader = @import("loader.zig").Loader.init(program_path, program_path);
+        try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = source });
+        try loader.loadMainModule(&arena, std.testing.io, "main");
+        var type_registry: types.Registry = .{};
+        var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+        try std.testing.expectError(error.UnfailingResultComparison, analyzer.analyze());
+        try std.testing.expectEqual(token.Location{ .row = 4, .column = column }, analyzer.failure.?.location.?);
+        try std.testing.expectEqualStrings(message, analyzer.failure.?.message);
+    }
+}
+
+test "checkResultComparison: rejects comparing a result whose written error set has no cases with an error" {
+    const sources = [_][]const u8{
+        "error Error\n    Missing\nerror Never\nfn check(value: Never!i32) -> bool = return value == Error::Missing",
+        "error Error\n    Missing\nerror Never\nfn check(value: Never!i32) -> bool = return Error::Missing != value",
+    };
+    const columns = [_]usize{ 51, 60 };
+    const messages = [_][]const u8{
+        "`Never!i32` cannot hold an error, so comparing it with an error is always false",
+        "`Never!i32` cannot hold an error, so comparing it with an error is always true",
+    };
+    for (sources, columns, messages) |source, column, message| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var program_directory = std.testing.tmpDir(.{});
+        defer program_directory.cleanup();
+        const program_path = try std.fs.path.join(
+            arena.allocator(),
+            &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+        );
+        var loader = @import("loader.zig").Loader.init(program_path, program_path);
+        try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = source });
+        try loader.loadMainModule(&arena, std.testing.io, "main");
+        var type_registry: types.Registry = .{};
+        var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+        try std.testing.expectError(error.UnfailingResultComparison, analyzer.analyze());
+        try std.testing.expectEqual(token.Location{ .row = 4, .column = column }, analyzer.failure.?.location.?);
+        try std.testing.expectEqualStrings(message, analyzer.failure.?.message);
+    }
+}
+
+test "checkResultComparison: compares the result of a function whose inferred error set has cases" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "error Error\n    Missing\nfn make(fail: bool) -> !i32\n    if (fail) return Error::Missing\n    return 1\nfn check(fail: bool) -> bool = return make(fail) == Error::Missing" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+
+    const value = loader.modules.items[0].declarations[2].kind.function_definition.body[0].kind.@"return".?;
+    try std.testing.expectEqual(types.Type.boolean, value.type.?);
+}
+
+test "checkResultComparison: compares the result of a call to the function itself before its error set is inferred" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "error Error\n    Missing\nfn count(depth: u8) -> !u8\n    if (depth == 0) return 0\n    if (count(depth - 1) == Error::Missing) return 1\n    return Error::Missing" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+
+    const condition = loader.modules.items[0].declarations[1].kind.function_definition.body[1].kind.@"if".condition;
+    try std.testing.expectEqual(1, condition.kind.binary.left.type.?.result.error_set.cases.len);
+}
+
+test "checkResultComparison: rejects comparing the result of a call to the function itself once its inferred error set has no cases" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "error Error\n    Missing\nfn count(depth: u8) -> !u8\n    if (depth == 0) return 0\n    if (count(depth - 1) == Error::Missing) return 1\n    return 2" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.UnfailingResultComparison, analyzer.analyze());
+    try std.testing.expectEqual(token.Location{ .row = 5, .column = 26 }, analyzer.failure.?.location.?);
+}
+
+test "checkResultComparison: compares the result of a generic function in an instance whose error set has cases" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "error Error\n    Missing\nfn make(type T) -> !i32\n    if (T == u8) return Error::Missing\n    return 1\nfn check(type T) -> bool = return make(T) == Error::Missing\nfn main()\n    _ = check(u8)" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+}
+
+test "checkResultComparison: rejects comparing the result of a generic function in an instance whose error set has no cases" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "error Error\n    Missing\nfn make(type T) -> !i32\n    if (T == u8) return Error::Missing\n    return 1\nfn check(type T) -> bool = return make(T) == Error::Missing\nfn main()\n    _ = check(u8)\n    _ = check(u16)" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.UnfailingResultComparison, analyzer.analyze());
+    try std.testing.expectEqual(token.Location{ .row = 6, .column = 43 }, analyzer.failure.?.location.?);
 }
 
 test "checkAdditive: gives a multiple value pointer moved by a literal its own type and the literal the type usize" {
@@ -28465,6 +29537,34 @@ test "checkConstruction: accepts leaving out fields with defaults" {
     var type_checker = TypeChecker.init(&arena, program);
 
     try type_checker.check();
+}
+
+test "checkConstruction: accepts leaving out fields with defaults of an external struct" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(
+        arena.allocator(),
+        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
+    );
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "external struct Data\n    one: i32 = 4\n    two: i32\n    three: i32 = 7\nfn make() -> Data = return Data{ two = 1 }" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = @import("name_resolver.zig").NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+    try name_resolver.resolve();
+    const program: ast.Program = .{ .modules = loader.modules.items, .types = &type_registry };
+    var type_checker = TypeChecker.init(&arena, program);
+    try type_checker.check();
+
+    const returned = loader.modules.items[0].declarations[1].kind.function_definition.body[0].kind.@"return".?;
+    const struct_type = returned.type.?.@"struct";
+    try std.testing.expect(struct_type.external);
+    try std.testing.expectEqualStrings("Data", struct_type.name);
+    try std.testing.expectEqual(Value{ .integer = .{ .signed = 4 } }, struct_type.fields[0].default_value.?.*.?);
+    try std.testing.expect(struct_type.fields[1].default_value == null);
+    try std.testing.expectEqual(Value{ .integer = .{ .signed = 7 } }, struct_type.fields[2].default_value.?.*.?);
 }
 
 test "checkConstruction: gives empty braces a struct whose fields all have defaults" {

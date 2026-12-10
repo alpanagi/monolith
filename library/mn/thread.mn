@@ -1,0 +1,99 @@
+import mn
+import mn::atomic::Atomic
+import mn::memory
+
+private external fn mn_runtime_thread_join(handle: u64)
+private external fn mn_runtime_thread_processor_count -> usize
+private external fn mn_runtime_thread_start(handle: *u64, entry: *fn(*void) -> *void, argument: *void, stack_size: usize, stack: ?*[many]u8) -> i32
+private external fn mn_runtime_thread_wait(address: *void, expected: u32)
+private external fn mn_runtime_thread_wake_all(address: *void)
+private external fn mn_runtime_thread_wake_one(address: *void)
+
+
+error Error
+    InvalidStack
+    SystemLimit
+    SystemFailure
+
+
+struct Thread
+    private handle: u64
+
+    fn(type A) start(comptime function: *fn(*A), argument: *A, options: Options = {}) -> Error!Self
+        var stack_size: usize = options.stack_size orelse 0
+        var stack: ?*[many]u8 = null
+        if options.stack as supplied
+            stack_size = supplied.length
+            stack = supplied.pointer
+        var handle: u64 = 0
+        const code = mn_runtime_thread_start(&handle, &Entry(A, function)::run, argument, stack_size, stack)
+        if (code < 0) return find_error(code)
+        return { handle = handle }
+
+
+    fn join(self: Self) = mn_runtime_thread_join(self.handle)
+
+    struct Options
+        stack_size: ?usize = null
+        stack: ?*[]u8 = null
+
+
+private fn Entry(type A, comptime function: *fn(*A)) -> type
+    return struct
+
+        fn run(argument: *void) -> *void
+            with memory::None
+            function(mn::cast(*A, argument))
+            return argument
+
+
+private fn find_error(code: i32) -> Error = match code
+    case (-1) Error::SystemLimit
+    case (-2) Error::InvalidStack
+    else Error::SystemFailure
+
+
+fn processor_count -> usize = mn_runtime_thread_processor_count()
+
+
+struct Mutex
+    private state: Atomic(u32)
+
+    fn init -> Self = { state = ::init(0) }
+
+
+    fn lock(self: *Self)
+        if (self.state.exchange_if_equal(0, 1, ::Acquire, ::Relaxed) == null) return
+        while (self.state.exchange(2, ::Acquire) != 0) mn_runtime_thread_wait(&self.state, 2)
+
+
+    fn unlock(self: *Self)
+        if (self.state.exchange(0, ::Release) == 2) mn_runtime_thread_wake_one(&self.state)
+
+
+struct Condition
+    private sequence: Atomic(u32)
+
+    fn init -> Self = { sequence = ::init(0) }
+
+
+    fn wait(self: *Self, mutex: *Mutex)
+        const sequence = self.sequence.load(::Relaxed)
+        mutex.unlock()
+        mn_runtime_thread_wait(&self.sequence, sequence)
+        mutex.lock()
+
+
+    fn wake_one(self: *Self)
+        self.advance()
+        mn_runtime_thread_wake_one(&self.sequence)
+
+
+    fn wake_all(self: *Self)
+        self.advance()
+        mn_runtime_thread_wake_all(&self.sequence)
+
+
+    private fn advance(self: *Self)
+        var seen = self.sequence.load(::Relaxed)
+        while (self.sequence.exchange_if_equal_weak(seen, mn::math::add_wrapping(seen, 1), ::Release, ::Relaxed) as current) seen = current

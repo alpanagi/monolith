@@ -6,6 +6,7 @@ const Integer = @import("value.zig").Integer;
 const Value = @import("value.zig").Value;
 
 pub const module_root = "";
+pub const module_parent = "^";
 pub const case_without_enum_message = "a leading :: names a case or a function of the expected type, and no enum or struct is expected here; use module:: for a declaration of this module, and the name of its error set for an error";
 pub const case_without_known_enum_message = "a leading :: names a case or a function of the expected type, and that type is not known from the surrounding code; use module:: for a declaration of this module";
 
@@ -27,6 +28,7 @@ pub const Declaration = struct {
     kind: DeclarationKind,
     location: token.Location,
     owner: ?usize = null,
+    enclosing: ?usize = null,
     private: bool = false,
 };
 
@@ -63,6 +65,9 @@ pub const FunctionDefinition = struct {
     body_progress: Progress = .pending,
     check_progress: Progress = .pending,
     test_text: ?[]const u8 = null,
+    tracked_instance: ?Resolution.Function = null,
+    nested: bool = false,
+    enclosing_self_type: ?types.Type = null,
 };
 
 pub const NeedReason = struct {
@@ -79,7 +84,6 @@ pub const Need = enum {
 
 pub const allocator_parameter = "mn_allocator";
 pub const context_local = "mn_context";
-pub const allocator_name = "allocator";
 pub const replacement_parameter = "mn_replacement";
 
 pub const Binding = struct {
@@ -91,7 +95,21 @@ pub const Binding = struct {
         constant: Resolution.Constant,
         constructor: types.Constructor,
         length: types.Variable,
+        function: Resolution.Function,
+        typeclass: Resolution.Typeclass,
+        captured: *Captured,
+        enclosing_run_time: EnclosingRunTime,
     };
+};
+
+pub const Captured = struct {
+    constant: *const ConstantDeclaration,
+    hoisted: ?Resolution.Constant = null,
+};
+
+pub const EnclosingRunTime = enum {
+    parameter,
+    local,
 };
 
 pub const InstanceReference = struct {
@@ -151,6 +169,7 @@ pub const StatementKind = union(enum) {
     @"unreachable",
     value: Expression,
     replacement: Replacement,
+    function: NestedFunction,
 };
 
 pub const ConstantDeclaration = struct {
@@ -162,7 +181,6 @@ pub const ConstantDeclaration = struct {
     evaluating: bool = false,
     bound: bool = false,
     measured: bool = false,
-    with: bool = false,
     context: bool = false,
     context_used: bool = false,
     called_early: bool = false,
@@ -400,6 +418,11 @@ pub const Replacement = struct {
     receiver: ?Expression = null,
 };
 
+pub const NestedFunction = struct {
+    definition: *const FunctionDefinition,
+    function: ?Resolution.Function = null,
+};
+
 pub const Expression = struct {
     kind: ExpressionKind,
     type: ?types.Type = null,
@@ -567,6 +590,18 @@ pub const Builtin = enum {
     add_wrapping,
     subtract_wrapping,
     multiply_wrapping,
+    is_supported,
+    load,
+    store,
+    exchange,
+    exchange_if_equal,
+    exchange_if_equal_weak,
+    add,
+    subtract,
+    bit_and,
+    bit_or,
+    bit_xor,
+    allocator,
 };
 
 pub const Binary = struct {
@@ -1072,6 +1107,32 @@ pub fn isPrivate(declaration: Declaration) bool {
     };
 }
 
+pub fn countRelativeNames(path: Path) usize {
+    if (std.mem.eql(u8, path[0], module_root)) return 1;
+    var count: usize = 0;
+    while (count < path.len and std.mem.eql(u8, path[count], module_parent)) count += 1;
+    return count;
+}
+
+pub fn isRelativeName(name: []const u8) bool {
+    return std.mem.eql(u8, name, module_root) or std.mem.eql(u8, name, module_parent);
+}
+
+pub fn renderPath(allocator: std.mem.Allocator, path: Path) std.mem.Allocator.Error![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    for (path, 0..) |name, position| {
+        if (position > 0) try text.appendSlice(allocator, "::");
+        try text.appendSlice(allocator, renderName(name));
+    }
+    return text.items;
+}
+
+pub fn renderName(name: []const u8) []const u8 {
+    if (std.mem.eql(u8, name, module_root)) return "module";
+    if (std.mem.eql(u8, name, module_parent)) return "parent";
+    return name;
+}
+
 pub fn renderTypeName(allocator: std.mem.Allocator, modules: []const Module, value_type: types.Type) std.mem.Allocator.Error![]const u8 {
     return switch (value_type) {
         .number => |number| @tagName(number),
@@ -1126,7 +1187,11 @@ pub fn isTest(declaration: Declaration) bool {
 }
 
 pub fn isTestOnly(module: Module, index: usize) bool {
-    if (isTest(findDeclaration(module, index).*)) return true;
+    const declaration = findDeclaration(module, index).*;
+    if (isTest(declaration)) return true;
+    if (declaration.enclosing) |enclosing| {
+        if (isTestOnly(module, enclosing)) return true;
+    }
     const first = module.first_test_instance orelse return false;
     return index >= first;
 }
@@ -1533,6 +1598,7 @@ pub fn extractBlocks(statement: Statement) [2][]const Statement {
         .@"unreachable",
         .value,
         .replacement,
+        .function,
         => .{ &.{}, &.{} },
     };
 }
@@ -1558,7 +1624,7 @@ fn isEndingStatement(module: Module, statement: Statement) bool {
             }
             return true;
         },
-        .noop, .discard, .constant_declaration, .tuple_declaration, .variable_declaration, .assignment, .@"while", .@"for", .@"defer", .value, .replacement => false,
+        .noop, .discard, .constant_declaration, .tuple_declaration, .variable_declaration, .assignment, .@"while", .@"for", .@"defer", .value, .replacement, .function => false,
     };
 }
 
@@ -1584,7 +1650,7 @@ pub fn extractExpressions(statement: *const Statement) Expressions {
             },
         },
         .match => |*matching| expressions.append(&matching.value),
-        .noop, .@"defer", .@"break", .@"continue", .@"unreachable", .replacement => {},
+        .noop, .@"defer", .@"break", .@"continue", .@"unreachable", .replacement, .function => {},
     }
     return expressions;
 }
@@ -1747,8 +1813,21 @@ pub fn findWrappingOperator(builtin: Builtin) ?BinaryOperator {
         .add_wrapping => .add,
         .subtract_wrapping => .subtract,
         .multiply_wrapping => .multiply,
-        .size, .alignment, .convert, .truncate, .cast, .@"align", .length, .join, .@"error" => null,
+        .size, .alignment, .convert, .truncate, .cast, .@"align", .length, .join, .@"error", .is_supported, .allocator => null,
+        .load, .store, .exchange, .exchange_if_equal, .exchange_if_equal_weak, .add, .subtract, .bit_and, .bit_or, .bit_xor => null,
     };
+}
+
+pub fn isAtomicOperation(builtin: Builtin) bool {
+    return switch (builtin) {
+        .load, .store, .exchange, .exchange_if_equal, .exchange_if_equal_weak, .add, .subtract, .bit_and, .bit_or, .bit_xor => true,
+        .size, .alignment, .convert, .truncate, .cast, .@"align", .length, .join, .@"error" => false,
+        .add_wrapping, .subtract_wrapping, .multiply_wrapping, .is_supported, .allocator => false,
+    };
+}
+
+pub fn countAtomicOrderings(builtin: Builtin) usize {
+    return if (builtin == .exchange_if_equal or builtin == .exchange_if_equal_weak) 2 else 1;
 }
 
 pub fn isComptimeErrorCall(module: Module, expression: Expression) bool {
@@ -1782,7 +1861,7 @@ pub fn findBranching(statement: *const Statement) ?*Statement {
         .tuple_declaration => |declaration| declaration.value,
         .variable_declaration => |variable| variable.value,
         .assignment => |assignment| assignment.value,
-        .noop, .discard, .call, .@"if", .@"while", .@"for", .match, .@"defer", .@"break", .@"continue", .@"unreachable", .value, .replacement => return null,
+        .noop, .discard, .call, .@"if", .@"while", .@"for", .match, .@"defer", .@"break", .@"continue", .@"unreachable", .value, .replacement, .function => return null,
     };
     if (value.kind != .branching) return null;
     return value.kind.branching;
@@ -1808,6 +1887,7 @@ pub fn extractLabel(statement: Statement) ?[]const u8 {
         .@"unreachable",
         .value,
         .replacement,
+        .function,
         => null,
     };
 }
@@ -1857,6 +1937,7 @@ pub fn extractElementNames(statement: Statement) []ElementName {
         .@"unreachable",
         .value,
         .replacement,
+        .function,
         => unreachable,
     };
 }
@@ -1903,7 +1984,7 @@ pub fn isDiscardedName(name: []const u8) bool {
 }
 
 pub fn isAlias(constant: ConstantDeclaration) bool {
-    if (constant.with or constant.context) return false;
+    if (constant.context) return false;
     return switch (constant.value.kind) {
         inline .identifier, .path_expression => |name| name.resolution == null,
         .array_type, .slice_type, .pointer_type, .optional_type, .tuple_type, .function_type => {
@@ -2158,7 +2239,6 @@ fn cloneStatement(allocator: std.mem.Allocator, statement: Statement) std.mem.Al
             .name = constant.name,
             .type = try cloneOptionalExpression(allocator, constant.type),
             .value = try cloneExpression(allocator, constant.value),
-            .with = constant.with,
             .context = constant.context,
         } },
         .tuple_declaration => |declaration| .{ .tuple_declaration = .{
@@ -2219,6 +2299,7 @@ fn cloneStatement(allocator: std.mem.Allocator, statement: Statement) std.mem.Al
             .target = try cloneExpression(allocator, replacement.target),
             .replacement = try cloneExpression(allocator, replacement.replacement),
         } },
+        .function => |nested| .{ .function = .{ .definition = nested.definition } },
     };
     return .{ .kind = kind, .location = statement.location };
 }

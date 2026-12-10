@@ -561,6 +561,7 @@ pub const Parser = struct {
             return .{ .kind = .noop, .location = location };
         }
         if (self.isTypeDeclaration(offset.*)) return self.fail(offset.*, error.MisplacedTypeDeclaration);
+        if (try self.parseNestedFunction(allocator, offset, depth)) |statement| return statement;
         if (self.match(offset, .keyword_with) != null) return try self.parseWithStatement(allocator, offset, location);
         const value_depth: ?usize = if (owner) depth else null;
         if (try self.parseReturn(allocator, offset, value_depth)) |statement| return statement;
@@ -588,6 +589,60 @@ pub const Parser = struct {
         }
         if (try self.parseAssignment(allocator, offset, value_depth)) |statement| return statement;
         return self.parseCallStatement(allocator, offset);
+    }
+
+    fn parseNestedFunction(
+        self: *Parser,
+        allocator: std.mem.Allocator,
+        offset: *usize,
+        depth: usize,
+    ) ParseError!?ast.Statement {
+        const start = offset.*;
+        switch (self.tokens[start].kind) {
+            .keyword_private => {
+                const next = self.tokens[start + 1].kind;
+                if (next == .keyword_fn or next == .keyword_inline or next == .keyword_external) return self.fail(start, error.PrivateNestedFunction);
+                return null;
+            },
+            .keyword_external => {
+                if (self.tokens[start + 1].kind == .keyword_fn) return self.fail(start, error.ExternalNestedFunction);
+                return null;
+            },
+            .keyword_inline => {
+                if (self.tokens[start + 1].kind == .keyword_fn) return self.fail(start, error.InlineNestedFunction);
+                return null;
+            },
+            .keyword_fn => {},
+            else => return null,
+        }
+        const name = self.findNestedFunctionName(start) orelse return null;
+        if (self.tokens[name].kind != .identifier) return self.fail(name, error.ExpectedIdentifier);
+        var position = start;
+        const definition = try allocator.create(ast.FunctionDefinition);
+        definition.* = (try self.parseFunctionDefinition(allocator, &position, null, depth)).?;
+
+        offset.* = position;
+        return .{ .kind = .{ .function = .{ .definition = definition } }, .location = self.tokens[start].location };
+    }
+
+    fn findNestedFunctionName(self: *const Parser, offset: usize) ?usize {
+        const next = self.tokens[offset + 1].kind;
+        if (next == .identifier or findKeywordName(next) != null) return offset + 1;
+        if (next != .left_parenthesis) return null;
+        const marker = self.tokens[offset + 2].kind;
+        if (marker != .identifier or !std.mem.eql(u8, marker.identifier, "type")) return null;
+        if (self.tokens[offset + 3].kind != .identifier) return null;
+        var position = offset + 2;
+        var open: usize = 1;
+        while (open > 0) : (position += 1) {
+            switch (self.tokens[position].kind) {
+                .left_parenthesis => open += 1,
+                .right_parenthesis => open -= 1,
+                .eof => return null,
+                else => {},
+            }
+        }
+        return position;
     }
 
     fn parseReturn(
@@ -1679,15 +1734,17 @@ pub const Parser = struct {
         var position = offset.*;
         const location = self.tokens[position].location;
         const public = self.match(&position, .keyword_public) != null;
-        const keyword = position;
         if (self.match(&position, .keyword_import) == null) {
             if (public) return self.fail(offset.*, error.MisplacedPublic);
             return null;
         }
-        const first = try self.expect(&position, .identifier, error.ExpectedIdentifier);
-        const prefix = try self.parseSegments(allocator, &position, first.kind.identifier, true);
+        const start = try self.matchRelativePrefix(allocator, &position) orelse named: {
+            const first = try self.expect(&position, .identifier, error.ExpectedIdentifier);
+            break :named try allocator.dupe([]const u8, &.{first.kind.identifier});
+        };
+        const prefix = try self.parseSegments(allocator, &position, start, true);
         if (self.match(&position, .double_colon) == null) {
-            const import = try self.parseImportName(&position, keyword, prefix, public);
+            const import = try self.parseImportName(&position, prefix, public);
             offset.* = position;
             return try allocator.dupe(ast.Declaration, &.{.{ .kind = .{ .import = import }, .location = location }});
         }
@@ -1697,6 +1754,7 @@ pub const Parser = struct {
         while (true) {
             try declarations.append(allocator, try self.parseImportItem(allocator, &position, prefix, crossing, public));
             if (self.match(&position, .comma) == null) break;
+            if (self.tokens[position].kind == .right_brace) break;
         }
         _ = try self.expect(&position, .right_brace, error.ExpectedRightBrace);
 
@@ -1731,7 +1789,7 @@ pub const Parser = struct {
             crossings[prefix.path.len] = crossing;
             break :written .{ .path = path, .crossings = crossings };
         };
-        const import = try self.parseImportName(&position, start, written, public);
+        const import = try self.parseImportName(&position, written, public);
 
         offset.* = position;
         return .{ .kind = .{ .import = import }, .location = item.location };
@@ -1740,13 +1798,11 @@ pub const Parser = struct {
     fn parseImportName(
         self: *Parser,
         offset: *usize,
-        start: usize,
         written: ast.PathExpression,
         public: bool,
     ) ParseError!ast.Import {
         var position = offset.*;
         const path = written.path;
-        if (path.len > 1 and std.mem.eql(u8, path[0], "module")) return self.fail(start, error.ReservedImport);
         var name = path[path.len - 1];
         if (self.match(&position, .keyword_as) != null) {
             name = (try self.expect(&position, .identifier, error.ExpectedIdentifier)).kind.identifier;
@@ -2079,12 +2135,6 @@ pub const Parser = struct {
         offset: *usize,
         location: token.Location,
     ) ParseError!ast.Statement {
-        const current = self.tokens[offset.*].kind;
-        if (current == .identifier and std.mem.eql(u8, current.identifier, ast.allocator_name) and self.endsValueLine(offset.* + 1)) {
-            offset.* += 1;
-            const value: ast.Expression = .{ .kind = .{ .identifier = .{ .name = ast.allocator_parameter } }, .location = location };
-            return .{ .kind = .{ .constant_declaration = .{ .name = ast.allocator_name, .value = value, .with = true } }, .location = location };
-        }
         const start = offset.*;
         const value = (try self.parseExpression(allocator, offset)) orelse return self.fail(start, error.ExpectedExpression);
         if (self.match(offset, .equals) != null) return self.parseReplacement(allocator, offset, location, value);
@@ -2464,17 +2514,41 @@ pub const Parser = struct {
     ) ParseError!?ast.PathExpression {
         const first = self.tokens[offset.*];
         if (first.kind != .identifier) return null;
-        if (!std.mem.eql(u8, first.kind.identifier, "module") or self.tokens[offset.* + 1].kind != .double_colon) {
+        var position = offset.*;
+        const start = try self.matchRelativePrefix(allocator, &position) orelse {
             offset.* += 1;
             const written = try self.parsePath(allocator, offset, first);
             if (written.path.len > 1) try self.recordPath(allocator, written.path);
             return written;
-        }
-        var position = offset.* + 1;
-        const written = try self.parseSegments(allocator, &position, ast.module_root, false);
+        };
+        const written = try self.parseSegments(allocator, &position, start, false);
+        const is_own = std.mem.eql(u8, start[0], ast.module_root) and written.path.len == 2;
+        if (!is_own) try self.recordPath(allocator, written.path);
 
         offset.* = position;
         return written;
+    }
+
+    fn matchRelativePrefix(self: *const Parser, allocator: std.mem.Allocator, offset: *usize) std.mem.Allocator.Error!?ast.Path {
+        if (self.isRelativeWord(offset.*, "module")) {
+            offset.* += 1;
+            return try allocator.dupe([]const u8, &.{ast.module_root});
+        }
+        var position = offset.*;
+        var prefix: std.ArrayList([]const u8) = .empty;
+        while (self.isRelativeWord(position, "parent")) : (position += 2) {
+            try prefix.append(allocator, ast.module_parent);
+        }
+        if (prefix.items.len == 0) return null;
+
+        offset.* = position - 1;
+        return prefix.items;
+    }
+
+    fn isRelativeWord(self: *const Parser, offset: usize, word: []const u8) bool {
+        const current = self.tokens[offset].kind;
+        if (current != .identifier or !std.mem.eql(u8, current.identifier, word)) return false;
+        return self.tokens[offset + 1].kind == .double_colon;
     }
 
     fn recordPath(self: *Parser, allocator: std.mem.Allocator, path: ast.Path) std.mem.Allocator.Error!void {
@@ -2493,22 +2567,22 @@ pub const Parser = struct {
         offset: *usize,
         first: token.Token,
     ) ParseError!ast.PathExpression {
-        return self.parseSegments(allocator, offset, first.kind.identifier, false);
+        return self.parseSegments(allocator, offset, &.{first.kind.identifier}, false);
     }
 
     fn parseSegments(
         self: *Parser,
         allocator: std.mem.Allocator,
         offset: *usize,
-        first: []const u8,
+        start: ast.Path,
         before_group: bool,
     ) ParseError!ast.PathExpression {
         var position = offset.*;
         var path: std.ArrayList([]const u8) = .empty;
         var crossings: std.ArrayList(bool) = .empty;
         var crossed = false;
-        try path.append(allocator, first);
-        try crossings.append(allocator, false);
+        try path.appendSlice(allocator, start);
+        try crossings.appendNTimes(allocator, false, start.len);
         while (self.tokens[position].kind == .double_colon) {
             if (before_group and self.isGroupStart(position + 1)) break;
             position += 1;
@@ -2737,7 +2811,7 @@ pub const Parser = struct {
             return self.failAt(self.tokens[opening].location, error.UnclosedParenthesis);
         }
         const reported = switch (self.tokens[offset].kind) {
-            .keyword_private => if (parse_error == error.RepeatedPrivate) parse_error else error.MisplacedPrivate,
+            .keyword_private => if (parse_error == error.RepeatedPrivate or parse_error == error.PrivateNestedFunction) parse_error else error.MisplacedPrivate,
             .keyword_public => error.MisplacedPublic,
             .keyword_test => if (self.tokens[offset + 1].kind == .string_literal) error.MisplacedTest else parse_error,
             else => parse_error,
@@ -2827,7 +2901,6 @@ pub const ParseError = error{
     TypeParameterDefault,
     ComptimeParameterDefault,
     LengthParameterType,
-    ReservedImport,
     ExpectedBlock,
     UnexpectedIndentation,
     InconsistentIndentation,
@@ -2848,6 +2921,9 @@ pub const ParseError = error{
     MisplacedPublic,
     RepeatedPrivate,
     PrivateInstance,
+    PrivateNestedFunction,
+    ExternalNestedFunction,
+    InlineNestedFunction,
 };
 
 const Sink = struct {
@@ -3022,7 +3098,6 @@ fn describeError(parse_error: ParseError) []const u8 {
         error.TypeParameterDefault => "a type parameter cannot have a default",
         error.ComptimeParameterDefault => "a comptime parameter cannot have a default",
         error.LengthParameterType => "a compile-time parameter of an instance is an array length, written comptime N: usize",
-        error.ReservedImport => "an import path cannot start with module::, which names the current module; a directory named module has to be renamed",
         error.ExpectedBlock => "expected an indented block",
         error.UnexpectedIndentation => "unexpected indentation",
         error.InconsistentIndentation => "indentation does not match any outer level",
@@ -3043,6 +3118,9 @@ fn describeError(parse_error: ParseError) []const u8 {
         error.MisplacedPublic => "public is written only before an import, e.g. `public import window::descriptor::WindowDescriptor`, since every declaration is reachable from other modules unless it is marked private",
         error.RepeatedPrivate => "private is written once before a declaration, a field or a name",
         error.PrivateInstance => "an instance cannot be private, since instances are always visible wherever their typeclass and type are",
+        error.PrivateNestedFunction => "a function inside a function cannot be private, since its name is visible only in its block",
+        error.ExternalNestedFunction => "a function inside a function cannot be external; declare the external function at the top level of the module",
+        error.InlineNestedFunction => "a function inside a function cannot be inline for now",
     };
 }
 
@@ -4187,6 +4265,118 @@ test "parseStatement: parses a constant inside a function" {
     try std.testing.expectEqualStrings("limit", constant.name);
     try std.testing.expectEqualStrings("i32", constant.type.?.kind.identifier.name);
     try std.testing.expectEqual(token.Location{ .row = 2, .column = 5 }, statement.location);
+}
+
+test "parseNestedFunction: parses a function in the body of a function as a statement" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("fn one()\n    fn two(value: u8) -> u8 = value\n    _ = two(1)");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+    const module = try parser.parse(&arena);
+
+    try std.testing.expectEqual(1, module.declarations.len);
+    const body = module.declarations[0].kind.function_definition.body;
+    const nested = body[0].kind.function.definition;
+    try std.testing.expectEqualStrings("two", nested.signature.name);
+    try std.testing.expectEqualStrings("value", nested.signature.parameters[0].name);
+    try std.testing.expectEqualStrings("value", nested.body[0].kind.value.kind.identifier.name);
+    try std.testing.expectEqual(token.Location{ .row = 2, .column = 5 }, body[0].location);
+    try std.testing.expect(body[1].kind == .discard);
+}
+
+test "parseNestedFunction: parses a function in a nested block" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("fn one()\n    if true\n        fn two()\n            noop\n        two()");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+    const module = try parser.parse(&arena);
+
+    const conditional = module.declarations[0].kind.function_definition.body[0].kind.@"if";
+    try std.testing.expectEqualStrings("two", conditional.body[0].kind.function.definition.signature.name);
+    try std.testing.expectEqualStrings("two", conditional.body[1].kind.call.kind.call.callee.identifier.name);
+}
+
+test "parseNestedFunction: parses a function inside a function inside a function" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("fn one()\n    fn two()\n        fn three() = noop\n        three()\n    two()");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+    const module = try parser.parse(&arena);
+
+    const two = module.declarations[0].kind.function_definition.body[0].kind.function.definition;
+    try std.testing.expectEqualStrings("two", two.signature.name);
+    try std.testing.expectEqualStrings("three", two.body[0].kind.function.definition.signature.name);
+    try std.testing.expectEqualStrings("three", two.body[1].kind.call.kind.call.callee.identifier.name);
+}
+
+test "parseNestedFunction: leaves a function type at the start of a line to the value" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("fn Handler -> type = fn(u8) -> void");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+    const module = try parser.parse(&arena);
+
+    const body = module.declarations[0].kind.function_definition.body;
+    try std.testing.expect(body[0].kind.value.kind == .function_type);
+}
+
+test "parseNestedFunction: rejects private before a function inside a function" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("fn one()\n    private fn two() = noop\n    two()");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+
+    try std.testing.expectError(error.PrivateNestedFunction, parser.parse(&arena));
+    try std.testing.expectEqual(token.Location{ .row = 2, .column = 5 }, parser.failure.?.location.?);
+}
+
+test "parseNestedFunction: rejects an external function inside a function" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("fn one()\n    external fn two()\n    two()");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+
+    try std.testing.expectError(error.ExternalNestedFunction, parser.parse(&arena));
+    try std.testing.expectEqual(token.Location{ .row = 2, .column = 5 }, parser.failure.?.location.?);
+}
+
+test "parseNestedFunction: rejects an inline function inside a function" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("fn one()\n    inline fn two() = noop\n    two()");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+
+    try std.testing.expectError(error.InlineNestedFunction, parser.parse(&arena));
+    try std.testing.expectEqual(token.Location{ .row = 2, .column = 5 }, parser.failure.?.location.?);
+}
+
+test "parseNestedFunction: rejects a test in the body of a function inside a function" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("fn one()\n    fn two()\n        test \"two: passes\"\n            noop\n    two()");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+
+    try std.testing.expectError(error.MisplacedTest, parser.parse(&arena));
+    try std.testing.expectEqual(token.Location{ .row = 3, .column = 9 }, parser.failure.?.location.?);
+}
+
+test "parseNestedFunction: rejects a reserved word as the name of a function inside a function" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("fn one()\n    fn match() = noop\n    noop");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+
+    try std.testing.expectError(error.ExpectedIdentifier, parser.parse(&arena));
+    try std.testing.expectEqual(token.Location{ .row = 2, .column = 8 }, parser.failure.?.location.?);
 }
 
 test "parseReturn: parses return with a value" {
@@ -7013,6 +7203,128 @@ test "parseImport: reads a group over several lines" {
     try std.testing.expectEqualStrings("main", module.declarations[2].kind.function_definition.signature.name);
 }
 
+test "parseImport: reads a group with a line break between any two of its tokens" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("import mn::codec::{\nself\n        ,\n  Decode\nas\n    Reader\n,Decoder}\nfn main() = noop");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+    const module = try parser.parse(&arena);
+
+    try std.testing.expectEqual(4, module.declarations.len);
+    try std.testing.expectEqualStrings("codec", module.declarations[0].kind.import.name);
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "mn", "codec", "Decode" }), module.declarations[1].kind.import.path);
+    try std.testing.expectEqualStrings("Reader", module.declarations[1].kind.import.name);
+    try std.testing.expectEqualStrings("Decoder", module.declarations[2].kind.import.name);
+    try std.testing.expectEqualStrings("main", module.declarations[3].kind.function_definition.signature.name);
+}
+
+test "parseImport: accepts a comma after the last item of a group" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("import mn::codec::{ self, Decode, }\nfn main() = noop");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+    const module = try parser.parse(&arena);
+
+    try std.testing.expectEqual(3, module.declarations.len);
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "mn", "codec" }), module.declarations[0].kind.import.path);
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "mn", "codec", "Decode" }), module.declarations[1].kind.import.path);
+    try std.testing.expectEqualStrings("Decode", module.declarations[1].kind.import.name);
+    try std.testing.expectEqualStrings("main", module.declarations[2].kind.function_definition.signature.name);
+}
+
+test "parseImport: accepts a comma after the last item of a group over several lines" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("import mn::codec::{\n    self,\n    Decode as Reader,\n    Decoder,\n}\nfn main() = noop");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+    const module = try parser.parse(&arena);
+
+    try std.testing.expectEqual(4, module.declarations.len);
+    try std.testing.expectEqualStrings("codec", module.declarations[0].kind.import.name);
+    try std.testing.expectEqualStrings("Reader", module.declarations[1].kind.import.name);
+    try std.testing.expectEqualStrings("Decoder", module.declarations[2].kind.import.name);
+    try std.testing.expectEqualStrings("main", module.declarations[3].kind.function_definition.signature.name);
+}
+
+test "parseImport: accepts a comma after an item with as as the last of a group" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("import mn::codec::{ Decode as Reader, }\nimport mn::text::{ self as words, }");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+    const module = try parser.parse(&arena);
+
+    try std.testing.expectEqual(2, module.declarations.len);
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "mn", "codec", "Decode" }), module.declarations[0].kind.import.path);
+    try std.testing.expectEqualStrings("Reader", module.declarations[0].kind.import.name);
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "mn", "text" }), module.declarations[1].kind.import.path);
+    try std.testing.expectEqualStrings("words", module.declarations[1].kind.import.name);
+}
+
+test "parseImport: makes the same imports from a group with a comma after the last item as from the group without it, in each form of group" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const cases = [_]struct { with: []const u8, without: []const u8 }{
+        .{ .with = "import mn::codec::{ self, Decode, }", .without = "import mn::codec::{ self, Decode }" },
+        .{ .with = "import mn::codec::{ Decode, }", .without = "import mn::codec::{ Decode }" },
+        .{ .with = "import mn::codec::{ self, }", .without = "import mn::codec::{ self }" },
+        .{ .with = "import mn::codec::{ Decode as Reader, }", .without = "import mn::codec::{ Decode as Reader }" },
+        .{ .with = "import mn::codec::{ self as coding, }", .without = "import mn::codec::{ self as coding }" },
+        .{ .with = "public import mn::codec::{ self, Decode as Reader, }", .without = "public import mn::codec::{ self, Decode as Reader }" },
+        .{ .with = "import module::shapes::{ self, circle, }", .without = "import module::shapes::{ self, circle }" },
+        .{ .with = "import parent::parent::{ self, square, }", .without = "import parent::parent::{ self, square }" },
+        .{ .with = "import mn::filesystem::private::{ build_path, read_all as read, }", .without = "import mn::filesystem::private::{ build_path, read_all as read }" },
+    };
+    for (cases) |case| {
+        var with_lexer = @import("lexer.zig").Lexer.init(case.with);
+        try with_lexer.lex(&arena);
+        var with = Parser.init(with_lexer.tokens.items);
+        var without_lexer = @import("lexer.zig").Lexer.init(case.without);
+        try without_lexer.lex(&arena);
+        var without = Parser.init(without_lexer.tokens.items);
+
+        const expected = try without.parse(&arena);
+        const actual = try with.parse(&arena);
+        try std.testing.expectEqualDeep(expected.declarations, actual.declarations);
+    }
+}
+
+test "parseImport: rejects an empty group" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("import mn::codec::{}");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+
+    try std.testing.expectError(error.ExpectedIdentifier, parser.parse(&arena));
+    try std.testing.expectEqual(token.Location{ .row = 1, .column = 20 }, parser.failure.?.location.?);
+}
+
+test "parseImport: rejects a group of only a comma" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("import mn::codec::{ , }");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+
+    try std.testing.expectError(error.ExpectedIdentifier, parser.parse(&arena));
+    try std.testing.expectEqual(token.Location{ .row = 1, .column = 21 }, parser.failure.?.location.?);
+}
+
+test "parseImport: rejects two commas in a row in a group" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("import mn::codec::{ self,, Decode }");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+
+    try std.testing.expectError(error.ExpectedIdentifier, parser.parse(&arena));
+    try std.testing.expectEqual(token.Location{ .row = 1, .column = 26 }, parser.failure.?.location.?);
+}
+
 test "parseImport: rejects a group nested in a group" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -7070,6 +7382,22 @@ test "parseImport: marks every name of a public import as public, in each form o
     }
 }
 
+test "parseImport: accepts a comma after the last item of a group of a public import" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("public import mn::text::{ self as words, Parser, }\nfn main() = noop");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+    const module = try parser.parse(&arena);
+
+    try std.testing.expectEqual(3, module.declarations.len);
+    try std.testing.expectEqualStrings("words", module.declarations[0].kind.import.name);
+    try std.testing.expect(module.declarations[0].kind.import.public);
+    try std.testing.expectEqualStrings("Parser", module.declarations[1].kind.import.name);
+    try std.testing.expect(module.declarations[1].kind.import.public);
+    try std.testing.expectEqualStrings("main", module.declarations[2].kind.function_definition.signature.name);
+}
+
 test "parseImport: rejects a group nested in a group of a public import, as for an import" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -7085,8 +7413,6 @@ test "parseImport: gives each error in the path of a public import that the same
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const cases = [_]struct { source: []const u8, expected: ParseError }{
-        .{ .source = "import module::thing", .expected = error.ReservedImport },
-        .{ .source = "import module::thing::{ self }", .expected = error.ReservedImport },
         .{ .source = "import mn::{ codec::{ Decode } }", .expected = error.ExpectedRightBrace },
         .{ .source = "import mn::{ codec::Decode }", .expected = error.ExpectedRightBrace },
         .{ .source = "import mn::filesystem::private::{ self }", .expected = error.MisplacedPrivate },
@@ -7396,19 +7722,6 @@ test "parseWithValue: gives a call and a method call the operand of with" {
     try std.testing.expectEqualStrings("b", second.with_value.?.kind.identifier.name);
 }
 
-test "parseWithStatement: binds the allocator to a name" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn f()\n    with allocator\n    _ = allocator");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-    const module = try parser.parse(&arena);
-
-    const constant = module.declarations[0].kind.function_definition.body[0].kind.constant_declaration;
-    try std.testing.expect(constant.with);
-    try std.testing.expectEqualStrings("allocator", constant.name);
-}
-
 test "parseWithStatement: sets the context from an expression" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -7419,28 +7732,26 @@ test "parseWithStatement: sets the context from an expression" {
 
     const constant = module.declarations[0].kind.function_definition.body[0].kind.constant_declaration;
     try std.testing.expect(constant.context);
-    try std.testing.expect(!constant.with);
     try std.testing.expectEqualStrings("heap", constant.value.kind.address_of.kind.identifier.name);
 }
 
-test "parseWithStatement: sets the context from a name other than allocator" {
+test "parseWithStatement: sets the context from the name allocator as from any other name" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn f(arena: *Arena)\n    with arena\n    g()");
+    var lexer = @import("lexer.zig").Lexer.init("fn f(allocator: *Type)\n    with allocator\n    g()");
     try lexer.lex(&arena);
     var parser = Parser.init(lexer.tokens.items);
     const module = try parser.parse(&arena);
 
     const constant = module.declarations[0].kind.function_definition.body[0].kind.constant_declaration;
     try std.testing.expect(constant.context);
-    try std.testing.expect(!constant.with);
-    try std.testing.expectEqualStrings("arena", constant.value.kind.identifier.name);
+    try std.testing.expectEqualStrings("allocator", constant.value.kind.identifier.name);
 }
 
 test "parseWithStatement: keeps every other form of with beside a replacement" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn f()\n    with memory::Heap\n    with clock::now = fixed_now\n    with allocator\n    with &arena\n    with memory::None\n    g() with &other");
+    var lexer = @import("lexer.zig").Lexer.init("fn f()\n    with memory::Heap\n    with clock::now = fixed_now\n    with &arena\n    with memory::None\n    g() with &other");
     try lexer.lex(&arena);
     var parser = Parser.init(lexer.tokens.items);
     const module = try parser.parse(&arena);
@@ -7449,10 +7760,9 @@ test "parseWithStatement: keeps every other form of with beside a replacement" {
     try std.testing.expectEqualStrings("Heap", body[0].kind.constant_declaration.value.kind.path_expression.path[1]);
     try std.testing.expect(body[0].kind.constant_declaration.context);
     try std.testing.expectEqualStrings("fixed_now", body[1].kind.replacement.replacement.kind.identifier.name);
-    try std.testing.expect(body[2].kind.constant_declaration.with);
-    try std.testing.expectEqualStrings("arena", body[3].kind.constant_declaration.value.kind.address_of.kind.identifier.name);
-    try std.testing.expectEqualStrings("None", body[4].kind.constant_declaration.value.kind.path_expression.path[1]);
-    try std.testing.expectEqualStrings("other", body[5].kind.call.kind.call.with_value.?.kind.address_of.kind.identifier.name);
+    try std.testing.expectEqualStrings("arena", body[2].kind.constant_declaration.value.kind.address_of.kind.identifier.name);
+    try std.testing.expectEqualStrings("None", body[3].kind.constant_declaration.value.kind.path_expression.path[1]);
+    try std.testing.expectEqualStrings("other", body[4].kind.call.kind.call.with_value.?.kind.address_of.kind.identifier.name);
 }
 
 test "parseReplacement: replaces a path by a function named by a path" {
@@ -9732,28 +10042,110 @@ test "parsePathStart: leaves module later in a path as a name" {
     try std.testing.expectEqualStrings("module", value.kind.path_expression.path[1]);
 }
 
-test "parseImport: rejects a path that starts with module" {
+test "parsePathStart: reads parent before a separator as the module above" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("import module::thing");
+    var lexer = @import("lexer.zig").Lexer.init("fn main() = parent::draw()");
     try lexer.lex(&arena);
     var parser = Parser.init(lexer.tokens.items);
+    const module = try parser.parse(&arena);
 
-    try std.testing.expectError(error.ReservedImport, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 1 }, parser.failure.?.location.?);
-    try std.testing.expectEqualStrings("an import path cannot start with module::, which names the current module; a directory named module has to be renamed", parser.failure.?.message);
+    const body = module.declarations[0].kind.function_definition.body;
+    const path = body[0].kind.call.kind.call.callee.path_expression.path;
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ ast.module_parent, "draw" }), path);
 }
 
-test "parseImport: rejects a path that starts with module under an alias" {
+test "parsePathStart: reads each parent before a separator as one module further up" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("const VALUE: i32 = 1\nimport module::thing as other");
+    var lexer = @import("lexer.zig").Lexer.init("fn main(value: parent::parent::shapes::Type) = noop");
     try lexer.lex(&arena);
     var parser = Parser.init(lexer.tokens.items);
+    const module = try parser.parse(&arena);
 
-    try std.testing.expectError(error.ReservedImport, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 2, .column = 1 }, parser.failure.?.location.?);
-    try std.testing.expectEqualStrings("an import path cannot start with module::, which names the current module; a directory named module has to be renamed", parser.failure.?.message);
+    const parameter = module.declarations[0].kind.function_definition.signature.parameters[0];
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ ast.module_parent, ast.module_parent, "shapes", "Type" }), parameter.type.kind.path_expression.path);
+}
+
+test "parsePathStart: leaves parent without a separator as a name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("fn read(parent: Data) -> i32 = return parent.field");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+    const module = try parser.parse(&arena);
+
+    const signature = module.declarations[0].kind.function_definition.signature;
+    try std.testing.expectEqualStrings("parent", signature.parameters[0].name);
+    const value = module.declarations[0].kind.function_definition.body[0].kind.@"return".?;
+    try std.testing.expectEqualStrings("parent", value.kind.field_access.value.kind.identifier.name);
+}
+
+test "parsePathStart: leaves parent after module, after a name or at the end of a path as a name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("const one = module::parent::field\nconst two = shapes::parent::field\nconst three = parent::parent");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+    const module = try parser.parse(&arena);
+
+    const declarations = module.declarations;
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ ast.module_root, "parent", "field" }), declarations[0].kind.constant_declaration.value.kind.path_expression.path);
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ "shapes", "parent", "field" }), declarations[1].kind.constant_declaration.value.kind.path_expression.path);
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ ast.module_parent, "parent" }), declarations[2].kind.constant_declaration.value.kind.path_expression.path);
+}
+
+test "parsePathStart: records a path through a module below the current one or above it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("fn main() = module::circle::draw(parent::area())");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+    const module = try parser.parse(&arena);
+
+    try std.testing.expectEqual(2, module.paths.len);
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ ast.module_root, "circle", "draw" }), module.paths[0]);
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ ast.module_parent, "area" }), module.paths[1]);
+}
+
+test "parseImport: reads module before a separator as the current module" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("import module::circle");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+    const module = try parser.parse(&arena);
+
+    const import_declaration = module.declarations[0].kind.import;
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ ast.module_root, "circle" }), import_declaration.path);
+    try std.testing.expectEqualStrings("circle", import_declaration.name);
+}
+
+test "parseImport: reads parent before a separator as the module above" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("import parent::square");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+    const module = try parser.parse(&arena);
+
+    const import_declaration = module.declarations[0].kind.import;
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ ast.module_parent, "square" }), import_declaration.path);
+    try std.testing.expectEqualStrings("square", import_declaration.name);
+}
+
+test "parseImport: reads each parent before a separator as one module further up, also before a group" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("import parent::parent::square\nimport parent::parent::{ self, circle }");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+    const module = try parser.parse(&arena);
+
+    const declarations = module.declarations;
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ ast.module_parent, ast.module_parent, "square" }), declarations[0].kind.import.path);
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ ast.module_parent, ast.module_parent }), declarations[1].kind.import.path);
+    try std.testing.expectEqualDeep(@as(ast.Path, &.{ ast.module_parent, ast.module_parent, "circle" }), declarations[2].kind.import.path);
 }
 
 test "parseImport: keeps module as the path of an import with an alias" {
