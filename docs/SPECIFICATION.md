@@ -817,7 +817,7 @@
 
 ### Functions Returning Types
 
-- A function returning `type` can define an unnamed struct with `return struct` or `return inline struct` followed by an indented block.
+- A function returning `type` can define an unnamed struct with `return struct` or `return inline struct`. The indented block is omitted when empty.
 - Repeated calls to the same function with the same arguments give the same unnamed struct type.
 
 ### Type Constructor Inference

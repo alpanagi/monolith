@@ -2244,13 +2244,17 @@ pub const Parser = struct {
         const inlined = self.match(&position, .keyword_inline) != null;
         if (inlined and self.tokens[position].kind == .keyword_external) return self.fail(position, error.InlineExternalStruct);
         const keyword = self.match(&position, .keyword_struct) orelse return null;
-        if (!self.opensBlock(position)) return self.fail(position, error.ExpectedBlock);
-        try self.expectHeaderEnd(position);
-        const receiver: ast.Expression = .{ .kind = .{ .identifier = .{ .name = "Self" } }, .location = keyword.location };
+        var fields: []ast.Field = &.{};
         var functions: std.ArrayList(ast.Declaration) = .empty;
         var nested: std.ArrayList(ast.Declaration) = .empty;
-        const outer = self.findLineIndentation(offset.*);
-        const fields = try self.parseMembers(allocator, &position, receiver, outer, .{ .list = &nested, .base = 0 }, null, &functions);
+        if (self.opensBlock(position)) {
+            try self.expectHeaderEnd(position);
+            const receiver: ast.Expression = .{ .kind = .{ .identifier = .{ .name = "Self" } }, .location = keyword.location };
+            const outer = self.findLineIndentation(offset.*);
+            fields = try self.parseMembers(allocator, &position, receiver, outer, .{ .list = &nested, .base = 0 }, null, &functions);
+        } else if (!self.endsValueLine(position)) {
+            return self.fail(position, error.ExpectedBlock);
+        }
         if (inlined) try self.expectInlineField(start, fields);
         const struct_type = try allocator.create(ast.StructType);
         struct_type.* = .{ .@"inline" = inlined, .fields = fields, .functions = functions.items, .types = nested.items };
@@ -8379,6 +8383,32 @@ test "parsePostfix: parses a field after a dereference" {
     const value = module.declarations[0].kind.function_definition.body[0].kind.@"return".?;
     try std.testing.expectEqualStrings("x", value.kind.field_access.field);
     try std.testing.expectEqualStrings("pointer", value.kind.field_access.value.kind.dereference.kind.identifier.name);
+}
+
+test "parseStructType: a type constructor can return an unnamed marker struct" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("fn Marker(type T) -> type\n    return struct\nfn main = noop");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+    const module = try parser.parse(&arena);
+
+    try std.testing.expectEqual(2, module.declarations.len);
+    const body = module.declarations[0].kind.function_definition.body;
+    const marker = body[0].kind.@"return".?.kind.struct_type;
+    try std.testing.expectEqual(0, marker.fields.len);
+    try std.testing.expectEqual(0, marker.functions.len);
+    try std.testing.expectEqual(0, marker.types.len);
+}
+
+test "parseStructType: an unnamed inline struct still requires a field" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init("fn Marker(type T) -> type\n    return inline struct");
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+
+    try std.testing.expectError(error.InlineStructFieldCount, parser.parse(&arena));
 }
 
 test "parseStructType: parses the fields and functions of a struct without a name" {
