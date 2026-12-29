@@ -1826,7 +1826,7 @@ pub const TypeChecker = struct {
                 const value = &variable.value;
                 const written = if (variable.type) |*written| written else null;
                 const value_type = try self.checkInitialValue(parameters, written, value);
-                if (types.isCompileTimeOnly(value_type)) return self.fail(value.location, error.TypeVariable);
+                if (!self.compile_time_function and types.isCompileTimeOnly(value_type)) return self.fail(value.location, error.TypeVariable);
             },
             .assignment => |*assignment| {
                 const target = &assignment.target;
@@ -2902,7 +2902,10 @@ pub const TypeChecker = struct {
         if (binary.operator != .equal and binary.operator != .not_equal) return;
         const operand_type = binary.left.type orelse return;
         if (!types.isCompileTimeOnly(operand_type)) return;
-        if (!self.evaluator.isKnown(expression.*)) return self.fail(expression.location, error.CannotEvaluate);
+        if (!self.evaluator.isKnown(expression.*)) {
+            if (self.compile_time_function) return;
+            return self.fail(expression.location, error.CannotEvaluate);
+        }
         const value = try self.evaluateValue(expression);
         expression.kind = .{ .boolean_literal = value.boolean };
     }
@@ -14566,6 +14569,33 @@ test "checkStatement: rejects a variable of an unsuffixed literal without a writ
 
     try std.testing.expectError(error.UnknownValueType, type_checker.check());
     try std.testing.expectEqual(token.Location{ .row = 2, .column = 17 }, type_checker.failure.?.location.?);
+}
+
+test "checkStatement: a compile-time function can compare and return a mutable type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &directory.sub_path });
+    var loader = @import("loader.zig").Loader.init(path, path);
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data =
+        \\fn Choose(enabled: bool) -> type
+        \\    var result: type = []
+        \\    if (enabled) result = u8
+        \\    if (result == u8) result = bool
+        \\    return result
+        \\const Empty = Choose(false)
+        \\const Selected = Choose(true)
+    });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &registry);
+    _ = try analyzer.analyze();
+
+    const declarations = loader.modules.items[0].declarations;
+    const empty = declarations[1].kind.constant_declaration.known.?.type;
+    try std.testing.expect(empty == .tuple and empty.tuple.elements.len == 0);
+    try std.testing.expectEqual(types.Type.boolean, declarations[2].kind.constant_declaration.known.?.type);
 }
 
 test "checkStatement: rejects a variable that holds a type" {
