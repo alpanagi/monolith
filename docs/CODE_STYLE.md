@@ -23,6 +23,7 @@
 - Give domain operations their own names, such as `open` and `close` for files, regardless of which lifecycle functions they call.
 - Use `Self` for the enclosing struct or enum. In an instance, write each type explicitly.
 - A parameter that takes any type with an instance has the typeclass as its type, e.g. `encoder: *Encoder`. A type parameter is named only when the type is written a second time, e.g. `fn decode(self: *D, type T: Decode(T, D)) -> !T`.
+- Declare unused parameters with `_`. Never name a parameter just to discard it in the function body.
 - A declaration can shadow an earlier one, which is useful when the new value replaces the old, e.g. `const home = process::environment::variable("HOME")` followed by `const home = home orelse return Error::MissingHome`. This avoids a name made up only to tell the two apart, e.g. `maybe_home`.
 - A field can end with `_` when a function of its type has the name it would otherwise take, e.g. the field `length_` beside `fn length(self: const(*Self)) -> usize = self.length_`.
 
