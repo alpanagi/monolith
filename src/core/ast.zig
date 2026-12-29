@@ -515,6 +515,7 @@ pub const InferredType = struct {
 
 pub const Call = struct {
     callee: Name,
+    deferred: bool = false,
     pointer_signature: ?*const types.Function = null,
     arguments: []Argument,
     typeclass_arguments: []const types.Argument = &.{},
@@ -732,6 +733,7 @@ pub const OptionalType = struct {
 pub const TupleType = struct {
     elements: []Expression,
     value: ?types.Type = null,
+    deferred: bool = false,
 };
 
 pub const FunctionType = struct {
@@ -2282,7 +2284,8 @@ pub fn isAlias(constant: ConstantDeclaration) bool {
     if (constant.context or constant.tuple != null) return false;
     return switch (constant.value.kind) {
         inline .identifier, .path_expression => |name| name.resolution == null,
-        .array_type, .slice_type, .pointer_type, .optional_type, .tuple_type, .function_type => {
+        .tuple_type => |tuple| constant.type == null and !tuple.deferred,
+        .array_type, .slice_type, .pointer_type, .optional_type, .function_type => {
             return constant.type == null;
         },
         else => false,

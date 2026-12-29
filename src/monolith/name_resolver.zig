@@ -3006,7 +3006,7 @@ pub const NameResolver = struct {
             .slice_type => |slice_type| return slice_type.value.?,
             .pointer_type => |pointer_type| return pointer_type.value.?,
             .optional_type => |optional_type| return optional_type.value.?,
-            .tuple_type => |tuple_type| return tuple_type.value.?,
+            .tuple_type => |tuple_type| return tuple_type.value orelse self.fail(expression.location, error.TypeMismatch),
             .function_type => |function_type| return function_type.value.?,
             .call => unreachable,
             .method_call, .index, .field_access, .dereference, .struct_type => {
@@ -3128,11 +3128,13 @@ pub const NameResolver = struct {
     ) ResolveError!void {
         const allocator = self.arena.allocator();
         const parameters = function.signature.parameters;
+        const return_type = function.signature.return_type;
         const parameter_uses = try allocator.alloc(ast.Use, parameters.len);
         @memset(parameter_uses, .{});
         var locals: std.ArrayList(Local) = .empty;
         var loops: std.ArrayList(Loop) = .empty;
         const block: Block = .{
+            .compile_time_function = return_type.kind != .inferred_type and types.isCompileTimeOnly(ast.extractType(return_type)),
             .parameters = parameters,
             .parameter_uses = parameter_uses,
             .locals = &locals,
@@ -3188,6 +3190,7 @@ pub const NameResolver = struct {
         try self.resolveStatementJumps(block, statement);
         try self.resolveBranchings(block, statement);
         const scope: Scope = .{
+            .compile_time_function = block.compile_time_function,
             .parameters = block.parameters,
             .parameter_uses = block.parameter_uses,
             .locals = block.locals.items,
@@ -3627,6 +3630,7 @@ pub const NameResolver = struct {
         const matching = &statement.kind.match;
         for (matching.branches) |*branch| {
             const scope: Scope = .{
+                .compile_time_function = block.compile_time_function,
                 .parameters = block.parameters,
                 .parameter_uses = block.parameter_uses,
                 .locals = block.locals.items,
@@ -3730,6 +3734,10 @@ pub const NameResolver = struct {
         }
         if (constant.type) |*written| {
             try self.resolveWrittenType(scope, written, value.*);
+        } else if (value.kind == .tuple_type) {
+            try self.resolveTupleType(scope, &value.kind.tuple_type);
+            const tuple = value.kind.tuple_type.value orelse return .{ .local = statement };
+            return .{ .type = tuple };
         } else if (try self.findAlias(scope, value)) |target| {
             return target;
         }
@@ -3784,7 +3792,7 @@ pub const NameResolver = struct {
                 try scope.expectKnownConstructorValue(path_expression.path[0]);
                 break :target try self.resolvePath(scope, value.location, buildRoute(path_expression));
             },
-            .array_type, .slice_type, .pointer_type, .optional_type, .tuple_type, .function_type => target: {
+            .array_type, .slice_type, .pointer_type, .optional_type, .function_type => target: {
                 try self.resolveNamesInExpression(scope, value);
                 break :target .{ .type = ast.extractType(value.*) };
             },
@@ -4270,10 +4278,17 @@ pub const NameResolver = struct {
         scope: Scope,
         tuple_type: *ast.TupleType,
     ) ResolveError!void {
+        const element_scope = if (scope.compile_time_function) scope else scope.restrictToTypes();
+        for (tuple_type.elements) |*written| {
+            try self.resolveNamesInExpression(element_scope, written);
+            if (scope.compile_time_function and self.type_checker != null and !self.type_checker.?.isKnown(self.loader.modules.items, written.*)) {
+                tuple_type.deferred = true;
+            }
+        }
+        if (tuple_type.deferred) return;
         const allocator = self.arena.allocator();
         const elements = try allocator.alloc(types.Type, tuple_type.elements.len);
         for (tuple_type.elements, elements) |*written, *element| {
-            try self.resolveNamesInExpression(scope.restrictToTypes(), written);
             element.* = try self.expectType(written);
         }
         const tuple = try self.types.addTuple(allocator, elements);
@@ -5612,6 +5627,7 @@ const PendingMethod = struct {
 };
 
 const Block = struct {
+    compile_time_function: bool = false,
     parameters: []const ast.TypedName,
     parameter_uses: []ast.Use,
     locals: *std.ArrayList(Local),
@@ -5619,6 +5635,7 @@ const Block = struct {
 };
 
 const Scope = struct {
+    compile_time_function: bool = false,
     parameters: []const ast.TypedName = &.{},
     parameter_uses: []ast.Use = &.{},
     locals: []Local = &.{},
@@ -5628,7 +5645,11 @@ const Scope = struct {
     constructor_pattern: bool = false,
 
     fn restrictToTypes(self: Scope) Scope {
-        if (self.parameters.len == 0) return self;
+        if (self.parameters.len == 0) {
+            var restricted = self;
+            restricted.compile_time_function = false;
+            return restricted;
+        }
         return .{ .locals = self.locals, .measurable = self.parameters, .measurable_uses = self.parameter_uses, .constructor_values = self.constructor_values, .constructor_pattern = self.constructor_pattern };
     }
 

@@ -203,7 +203,7 @@ pub const Evaluator = struct {
             },
             .field_access => |access| self.isKnownWith(access.value.*, calls),
             .call => |call| {
-                if (!calls) return false;
+                if (!calls or call.deferred) return false;
                 const callee_resolution = switch (call.callee) {
                     inline else => |name| name.resolution,
                 };
@@ -212,7 +212,8 @@ pub const Evaluator = struct {
                 return self.areKnown(call.arguments, calls);
             },
             .method_call => |call| calls and self.isKnownWith(call.receiver.*, calls) and self.areKnown(call.arguments, calls),
-            .array_type, .slice_type, .pointer_type, .optional_type, .tuple_type, .function_type, .struct_type => true,
+            .tuple_type => |tuple| !tuple.deferred,
+            .array_type, .slice_type, .pointer_type, .optional_type, .function_type, .struct_type => true,
             .jump => |statement| statement.kind == .@"unreachable",
             .undefined, .branching => false,
             .unwrap => unreachable,
@@ -275,7 +276,8 @@ pub const Evaluator = struct {
             .@"try" => |operand| self.evaluateTry(operand.*),
             .range => |range| self.evaluateRange(range),
             .address_of => |operand| self.evaluateAddress(operand.*),
-            .array_type, .slice_type, .pointer_type, .optional_type, .tuple_type, .function_type => .{
+            .tuple_type => |tuple| self.evaluateTupleType(tuple),
+            .array_type, .slice_type, .pointer_type, .optional_type, .function_type => .{
                 .type = ast.extractType(expression.*),
             },
             .call => |*call| self.evaluateCallExpression(location, call, expression.type),
@@ -316,6 +318,16 @@ pub const Evaluator = struct {
             fields[1] = .{ .optional = cell };
         }
         return .{ .aggregate = fields };
+    }
+
+    fn evaluateTupleType(self: *Evaluator, tuple: ast.TupleType) EvaluateError!Value {
+        if (tuple.value) |value| return .{ .type = value };
+        const allocator = self.arena.allocator();
+        const elements = try allocator.alloc(types.Type, tuple.elements.len);
+        for (tuple.elements, elements) |*expression, *element| {
+            element.* = (try self.evaluateExpression(expression)).type;
+        }
+        return .{ .type = .{ .tuple = try self.program.types.addTuple(allocator, elements) } };
     }
 
     fn evaluateIndex(self: *Evaluator, expression: ast.Expression) EvaluateError!Value {
@@ -1019,6 +1031,21 @@ pub const Evaluator = struct {
     }
 
     fn prepareFrame(self: *Evaluator, frame: *Frame, location: token.Location, call: *const ast.Call) EvaluateError!void {
+        if (call.deferred) {
+            const preparer = self.preparer orelse return self.fail(location, error.CannotEvaluate);
+            const template = ast.extractResolution(call.callee).function;
+            const signature = ast.extractFunctionSignature(ast.findDeclaration(self.program.modules[template.module], template.declaration).*);
+            var concrete = call.*;
+            concrete.deferred = false;
+            concrete.arguments = try self.arena.allocator().dupe(ast.Argument, call.arguments);
+            for (signature.parameters, concrete.arguments) |parameter, *argument| {
+                if (parameter.kind != .type) continue;
+                const supplied = (try self.evaluateExpression(&argument.value)).type;
+                argument.value.kind = .{ .identifier = .{ .name = parameter.name, .resolution = .{ .type = supplied } } };
+            }
+            const specialized = try preparer.specialize(preparer.context, location, concrete);
+            return self.prepareFrame(frame, location, &specialized);
+        }
         const function = try self.findCalledFunction(location, call);
         const definition = try self.findCalledDefinition(location, function);
         frame.* = .{
@@ -1623,6 +1650,7 @@ pub const Evaluator = struct {
 
 pub const Preparer = struct {
     context: *anyopaque,
+    specialize: *const fn (context: *anyopaque, location: token.Location, call: ast.Call) AnalyzeError!ast.Call,
     prepare: *const fn (context: *anyopaque, function: ast.Resolution.Function) AnalyzeError!void,
     beginStruct: *const fn (context: *anyopaque, struct_type: *const ast.StructType) AnalyzeError!types.Type,
     findOrigin: *const fn (context: *anyopaque, function: ast.Resolution.Function, parameters: []const Value) AnalyzeError!types.Origin,

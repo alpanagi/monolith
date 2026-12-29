@@ -2772,7 +2772,8 @@ pub const TypeChecker = struct {
             .case_literal => unreachable,
             .lambda => try self.checkLambda(expression, expected),
             .inferred_type => return self.fail(expression.location, error.InferredTypeOutOfPlace),
-            .array_type, .slice_type, .pointer_type, .optional_type, .tuple_type, .function_type, .struct_type => value_type: {
+            .tuple_type => try self.inferType(parameters, expression),
+            .array_type, .slice_type, .pointer_type, .optional_type, .function_type, .struct_type => value_type: {
                 if (expected != .type) return self.fail(expression.location, error.TypeMismatch);
                 break :value_type expected;
             },
@@ -2995,6 +2996,7 @@ pub const TypeChecker = struct {
         self.evaluator.preparer = .{
             .context = self,
             .prepare = prepareForEvaluator,
+            .specialize = specializeForEvaluator,
             .beginStruct = beginStructForEvaluator,
             .findOrigin = findOriginForEvaluator,
             .finishStruct = finishStructForEvaluator,
@@ -3016,6 +3018,24 @@ pub const TypeChecker = struct {
             self.need_reason = null;
             return check_error;
         };
+    }
+
+    fn specializeForEvaluator(context: *anyopaque, location: token.Location, call: ast.Call) AnalyzeError!ast.Call {
+        const self: *TypeChecker = @ptrCast(@alignCast(context));
+        const caller_module = self.module_index;
+        const caller_function = self.current_function;
+        defer self.module_index = caller_module;
+        defer self.current_function = caller_function;
+        self.module_index = self.evaluator.module_index;
+        self.current_function = self.evaluator.findCurrentFunction();
+        var expression: ast.Expression = .{ .location = location, .kind = .{ .call = call } };
+        try self.instantiateCall(&.{}, &expression, ast.extractResolution(call.callee).function, null);
+        const specialized = expression.kind.call;
+        const signature = self.extractSignature(ast.extractResolution(specialized.callee));
+        for (specialized.arguments, signature.parameters) |argument, parameter| {
+            if (!isConvertible(argument.value.type.?, ast.extractType(parameter.type))) return self.fail(argument.location, error.TypeMismatch);
+        }
+        return specialized;
     }
 
     fn beginStructForEvaluator(context: *anyopaque, struct_type: *const ast.StructType) AnalyzeError!types.Type {
@@ -4092,7 +4112,12 @@ pub const TypeChecker = struct {
     ) TypeError!types.Type {
         const resolution = ast.extractResolution(expression.kind.call.callee);
         if (isNoneAllocatorOperation(self.program.modules, resolution.function)) return self.fail(expression.location, error.ForbiddenAllocatorOperation);
-        if (self.isGenericFunction(resolution)) try self.instantiateCall(parameters, expression, resolution.function, expected);
+        if (self.isGenericFunction(resolution)) {
+            if (self.compile_time_function) {
+                if (try self.deferTypeArguments(parameters, expression, resolution.function)) |result| return result;
+            }
+            try self.instantiateCall(parameters, expression, resolution.function, expected);
+        }
         if (self.early_check != null and self.current_function == null) {
             switch (self.early_check.?) {
                 .constant => |constant| constant.called_early = true,
@@ -4232,6 +4257,53 @@ pub const TypeChecker = struct {
         return types.substitute(allocator, self.program.types, value_type, arguments, .declared) catch |failure| {
             return self.fail(location, failure);
         };
+    }
+
+    fn deferTypeArguments(
+        self: *TypeChecker,
+        parameters: []const ast.TypedName,
+        expression: *ast.Expression,
+        template: ast.Resolution.Function,
+    ) TypeError!?types.Type {
+        const call = &expression.kind.call;
+        const signature = self.extractSignature(.{ .function = template });
+        if (signature.parameters.len != call.arguments.len or signature.declared.len != 0 or signature.inferred_error_set != null) return null;
+        var deferred: ?token.Location = null;
+        for (signature.parameters, call.arguments) |parameter, argument| {
+            if (parameter.kind == .run_time or parameter.kind == .compile_time) continue;
+            if (parameter.kind != .type or argument.value.kind == .inferred_type) return null;
+            if (!self.evaluator.isKnown(argument.value)) deferred = argument.location;
+        }
+        const location = deferred orelse return null;
+        const resolver = &self.resolver.?;
+        var bounds: std.ArrayList(Bound) = .empty;
+        for (signature.parameters, call.arguments, 0..) |parameter, *argument, position| {
+            if (argument.name != null) return self.fail(argument.location, error.NamedArgument);
+            if (parameter.kind == .run_time) continue;
+            if (parameter.kind == .compile_time) {
+                const target = try resolver.resolveParameterType(resolver.context, template, position, bounds.items);
+                if (!isConcreteType(target)) return self.fail(location, error.RuntimeArgument);
+                try bounds.append(self.arena.allocator(), try self.checkKnownArgument(parameters, argument, parameter, target));
+                continue;
+            }
+            const supplied = try self.checkTypeArgumentIfKnown(parameters, &argument.value) orelse types.Type{
+                .variable = .{ .scope = .function, .index = position },
+            };
+            try bounds.append(self.arena.allocator(), .{ .type = .type, .value = .{ .type = supplied } });
+        }
+        const result = try resolver.resolveDeclaredPattern(resolver.context, template, null, bounds.items);
+        if (!isConcreteType(result)) return self.fail(location, error.RuntimeArgument);
+        for (signature.parameters, call.arguments, 0..) |parameter, *argument, position| {
+            if (parameter.kind != .run_time) continue;
+            const target = try resolver.resolveDeclaredPattern(resolver.context, template, position, bounds.items);
+            if (isConcreteType(target)) {
+                try self.checkExpression(parameters, &argument.value, target);
+            } else {
+                _ = try self.inferType(parameters, &argument.value);
+            }
+        }
+        call.deferred = true;
+        return result;
     }
 
     fn instantiateCall(
@@ -4882,7 +4954,15 @@ pub const TypeChecker = struct {
             .case_literal => return self.inferCaseLiteral(parameters, expression),
             .lambda => return self.fail(expression.location, error.UnknownValueType),
             .inferred_type => return self.fail(expression.location, error.InferredTypeOutOfPlace),
-            .array_type, .slice_type, .pointer_type, .optional_type, .tuple_type, .function_type, .struct_type => {
+            .tuple_type => |tuple| {
+                if (tuple.deferred) {
+                    if (!self.compile_time_function) return self.fail(expression.location, error.TypeMismatch);
+                    for (tuple.elements) |*element| try self.checkExpression(parameters, element, .type);
+                }
+                expression.type = .type;
+                return .type;
+            },
+            .array_type, .slice_type, .pointer_type, .optional_type, .function_type, .struct_type => {
                 expression.type = .type;
                 return .type;
             },
@@ -25533,6 +25613,138 @@ test "checkBuiltinCall: name reads the current element of an array of types" {
         \\        index += 1
         \\    return u8
     , "const selected: Selected() = true", null);
+}
+
+test "deferred type argument: a constrained call checks the selected type" {
+    const definitions =
+        \\typeclass Component(type T)
+        \\    fn rank -> usize
+        \\
+        \\instance Component(bool)
+        \\    fn rank -> usize = 2
+        \\
+        \\fn Identity(type T: Component) -> type = T
+        \\
+        \\fn Selected(type Components) -> type
+        \\    var index: usize = 0
+        \\    index += 1
+        \\    return Identity(Components[index])
+    ;
+    try expectTypeBinding(definitions, "const selected: Selected([u8, bool]) = true", null);
+    try expectTypeBinding(definitions, "const Invalid = Selected([bool, u8])", error.NoInstance);
+}
+
+test "deferred type argument: fixed result calls follow the type at each iteration" {
+    try expectTypeBinding(
+        \\typeclass Component(type T)
+        \\    fn rank -> usize
+        \\
+        \\instance Component(u8)
+        \\    fn rank -> usize = 1
+        \\
+        \\instance Component(bool)
+        \\    fn rank -> usize = 2
+        \\
+        \\fn Rank(type T: Component, base: usize) -> usize = base + Component(T)::rank()
+        \\
+        \\fn is_boolean(type T) -> bool = T == bool
+        \\
+        \\fn Selected(type Components) -> type
+        \\    var index: usize = 0
+        \\    while (index < 3)
+        \\        if (Rank(Components[index], index) != index + 1 + index % 2) return u8
+        \\        if (is_boolean(Components[index]) != (index == 1)) return u8
+        \\        index += 1
+        \\    return bool
+    , "const selected: Selected([u8, bool, u8]) = true", null);
+}
+
+test "deferred type argument: check typed values against the selected parameter" {
+    const definitions =
+        \\fn Accept(type T, value: T) -> bool
+        \\    _ = value
+        \\    return true
+        \\
+        \\fn Selected(type Components, index: usize) -> type
+        \\    if (Accept(Components[index], 1u8)) return bool
+        \\    return u8
+    ;
+    try expectTypeBinding(definitions, "const selected: Selected([u8, bool], 0) = true", null);
+    try expectTypeBinding(definitions, "const Invalid = Selected([u8, bool], 1)", error.TypeMismatch);
+}
+
+test "deferred type argument: a fixed comptime argument remains available" {
+    try expectTypeBinding(
+        \\fn Rank(type T, comptime offset: usize) -> usize
+        \\    if (T == bool) return offset + 1
+        \\    return offset
+        \\
+        \\fn Selected(type Components, index: usize) -> type
+        \\    if (Rank(Components[index], 3) == 4) return bool
+        \\    return u8
+    , "const selected: Selected([u8, bool], 1) = true", null);
+}
+
+test "deferred type argument: a result depending on the selected type requires a known argument" {
+    try expectTypeBinding(
+        \\fn Create(type T) -> T = unreachable
+        \\
+        \\fn Selected(type Components) -> type
+        \\    var index: usize = 0
+        \\    index += 1
+        \\    _ = Create(Components[index])
+        \\    return bool
+    , "const Invalid = Selected([u8, bool])", error.RuntimeArgument);
+}
+
+test "tuple type construction: a mutable index selects the element type" {
+    try expectTypeBinding(
+        \\fn Selected -> type
+        \\    const types = [2]type{ u8, bool }
+        \\    var index: usize = 0
+        \\    index += 1
+        \\    return [types[index]]
+    , "const selected: Selected() = { true }", null);
+}
+
+test "tuple type construction: the current call supplies the tuple type index" {
+    try expectTypeBinding(
+        \\fn Select(type Components, index: usize) -> type = [Components[index]]
+    , "const selected: Select([u8, bool], 1) = { true }", null);
+}
+
+test "tuple type construction: join appends the current type on each iteration" {
+    try expectTypeBinding(
+        \\import mn::reflection
+        \\
+        \\fn Build -> type
+        \\    const types = [2]type{ u8, bool }
+        \\    var result: type = []
+        \\    var index: usize = 0
+        \\    while (index < 2)
+        \\        result = reflection::join(result, [types[index]])
+        \\        index += 1
+        \\    return result
+    , "const pair: Build() = { 1u8, true }", null);
+}
+
+test "tuple type construction: a local tuple type retains the values at construction" {
+    try expectTypeBinding(
+        \\fn Build -> type
+        \\    var item: type = bool
+        \\    const pair = [item, u8]
+        \\    item = i32
+        \\    return [pair, item]
+    , "const value: Build() = { { true, 1u8 }, 2i32 }", null);
+}
+
+test "tuple type construction: a mutable element must have type type" {
+    try expectTypeBinding(
+        \\fn Invalid -> type
+        \\    var index: usize = 0
+        \\    index += 1
+        \\    return [index]
+    , "const T = Invalid()", error.TypeMismatch);
 }
 
 test "checkBuiltinCall: join reads both mutable tuple types on each iteration" {
