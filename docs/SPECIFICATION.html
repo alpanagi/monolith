@@ -191,7 +191,7 @@ footer .back { color: #86e3cf }
 
 <header>
 <div class="identity"><p>Language specification</p><h1>Monolith <span>0.1.0 review</span></h1></div>
-<div class="totals"><div><b>18</b> chapters</div><div><b>457</b> rules</div></div>
+<div class="totals"><div><b>18</b> chapters</div><div><b>456</b> rules</div></div>
 <svg aria-hidden="true" viewBox="-145 -42 290 156" preserveAspectRatio="xMidYMid slice">
 
 <path d="M-424 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
@@ -261,7 +261,7 @@ footer .back { color: #86e3cf }
 <a href="#chapter-15" class="purple"><b>15</b><span>Privacy</span><i style="--share: 7.22%"></i><strong>7</strong></a>
 <a href="#chapter-16" class="orange"><b>16</b><span>Typeclasses</span><i style="--share: 42.27%"></i><strong>41</strong></a>
 <a href="#chapter-17" class="cyan"><b>17</b><span>Allocators</span><i style="--share: 10.31%"></i><strong>10</strong></a>
-<a href="#chapter-18" class="rose"><b>18</b><span>Compile-Time Evaluation</span><i style="--share: 31.96%"></i><strong>31</strong></a>
+<a href="#chapter-18" class="rose"><b>18</b><span>Compile-Time Evaluation</span><i style="--share: 30.93%"></i><strong>30</strong></a>
 </div>
 </nav>
 <main>
@@ -361,7 +361,7 @@ footer .back { color: #86e3cf }
     struct Entry
         next: ?*Self = null</code></pre></figure>
 </div></article>
-<article class="rule illustrated medium" id="rule-6-7" data-line="84"><a class="number" href="#rule-6-7" title="06/07 · Structs · Source line 84" aria-label="Rule 06/07">07</a><div class="content"><p>A function can return an unnamed struct with <code>return struct</code> or <code>return inline struct</code>. The same arguments give the same type (see <a class="reference" href="#section-18-24"><b>18/24–25</b> Functions Returning Types</a>).</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-6-7" data-line="84"><a class="number" href="#rule-6-7" title="06/07 · Structs · Source line 84" aria-label="Rule 06/07">07</a><div class="content"><p>A function can return an unnamed struct with <code>return struct</code> or <code>return inline struct</code>. The same arguments give the same type (see <a class="reference" href="#section-18-23"><b>18/23–24</b> Functions Returning Types</a>).</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>fn Box(type T) -&gt; type
     return struct
         value: T</code></pre></figure>
@@ -783,7 +783,7 @@ const present: ??u8 = some(null)</code></pre></figure>
 <article class="rule" id="rule-10-74" data-line="360"><a class="number" href="#rule-10-74" title="10/74 · Expressions · Source line 360" aria-label="Rule 10/74">74</a><div class="content"><p>A literal in braces can take its array, tuple, struct or slice type from the surrounding code.</p></div></article>
 <article class="rule medium" id="rule-10-75" data-line="361"><a class="number" href="#rule-10-75" title="10/75 · Expressions · Source line 361" aria-label="Rule 10/75">75</a><div class="content"><p>A leading <code>::</code> looks up the name in the inferred struct or enum. It cannot name an error. For optionals and results, lookup uses the underlying value type.</p></div></article>
 <article class="rule medium" id="rule-10-76" data-line="362"><a class="number" href="#rule-10-76" title="10/76 · Expressions · Source line 362" aria-label="Rule 10/76">76</a><div class="content"><p>When <code>::name(arguments)</code> resolves to <code>T::name</code>, the function must return <code>T</code> or <code>?T</code>. Either can be wrapped in a result (<code>E!T</code> or <code>E!?T</code>).</p></div></article>
-<article class="rule illustrated medium" id="rule-10-77" style="--example-width: 48ch" data-line="363"><a class="number" href="#rule-10-77" title="10/77 · Expressions · Source line 363" aria-label="Rule 10/77">77</a><div class="content"><p>If a type variable is already bound, <code>_</code> uses that type.</p><p>Otherwise, the compiler infers <code>_</code> by matching the function's return type against the type required by the surrounding code. In <code>F(_)::name(...)</code>, inference uses the arguments to <code>name</code> instead (see <a class="reference" href="#section-18-26"><b>18/26–27</b> Type Constructor Inference</a>).</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-10-77" style="--example-width: 48ch" data-line="363"><a class="number" href="#rule-10-77" title="10/77 · Expressions · Source line 363" aria-label="Rule 10/77">77</a><div class="content"><p>If a type variable is already bound, <code>_</code> uses that type.</p><p>Otherwise, the compiler infers <code>_</code> by matching the function's return type against the type required by the surrounding code. In <code>F(_)::name(...)</code>, inference uses the arguments to <code>name</code> instead (see <a class="reference" href="#section-18-25"><b>18/25–26</b> Type Constructor Inference</a>).</p></div><div class="example">
 <figure><figcaption>Declaration</figcaption><pre><code>fn Slot(type T) -&gt; type
     return struct
         value: ?T
@@ -962,7 +962,7 @@ const present: ??u8 = some(null)</code></pre></figure>
 <article class="rule medium" id="rule-12-4" data-line="518"><a class="number" href="#rule-12-4" title="12/04 · Functions · Source line 518" aria-label="Rule 12/04">04</a><div class="content"><p><code>name: T</code> declares a parameter of type <code>T</code>.</p><p>Parameter names must be unique.</p><p>A trailing comma is allowed after the last parameter in a function declaration or function type.</p></div></article>
 <article class="rule" id="rule-12-5" data-line="519"><a class="number" href="#rule-12-5" title="12/05 · Functions · Source line 519" aria-label="Rule 12/05">05</a><div class="content"><p><code>_: T</code> declares an unnamed parameter.</p><p>The function body cannot refer to it.</p></div></article>
 <article class="rule medium" id="rule-12-6" data-line="520"><a class="number" href="#rule-12-6" title="12/06 · Functions · Source line 520" aria-label="Rule 12/06">06</a><div class="content"><p>Parameters, their fields and their elements cannot be modified.</p><p>Values reached through a writable pointer or slice can still be modified.</p></div></article>
-<article class="rule medium" id="rule-12-7" data-line="521"><a class="number" href="#rule-12-7" title="12/07 · Functions · Source line 521" aria-label="Rule 12/07">07</a><div class="content"><p>In a function with a body, named parameters must be used or explicitly discarded.</p><p>A <code>type</code> parameter may be unused.</p></div></article>
+<article class="rule medium" id="rule-12-7" data-line="521"><a class="number" href="#rule-12-7" title="12/07 · Functions · Source line 521" aria-label="Rule 12/07">07</a><div class="content"><p>In a function with a body, named parameters must be used or explicitly discarded.</p><p><code>type</code> and <code>comptime</code> parameters may be unused.</p></div></article>
 </div>
 <h3 id="section-12-8"><a href="#section-12-8">Arguments and Calls</a><a class="back" href="#chapter-12">Functions ↑</a></h3>
 <div class="rules">
@@ -1564,7 +1564,7 @@ _ = try memory::allocate(u8, 8)</code></pre></figure>
 </div>
 </section>
 <section class="chapter rose" id="chapter-18" aria-labelledby="title-18">
-<div class="heading"><span class="badge">18</span><h2 id="title-18">Compile-Time Evaluation</h2><p>31 rules</p><a class="back" href="#chapters">Chapters ↑</a></div>
+<div class="heading"><span class="badge">18</span><h2 id="title-18">Compile-Time Evaluation</h2><p>30 rules</p><a class="back" href="#chapters">Chapters ↑</a></div>
 <h3 id="section-18-1"><a href="#section-18-1">Compile-Time Values</a><a class="back" href="#chapter-18">Compile-Time Evaluation ↑</a></h3>
 <div class="rules">
 <article class="rule medium" id="rule-18-1" data-line="776"><a class="number" href="#rule-18-1" title="18/01 · Compile-Time Evaluation · Source line 776" aria-label="Rule 18/01">01</a><div class="content"><p>Literals, types and <code>comptime</code> arguments are known at compile time. Expressions computed entirely from known values are also known at compile time.</p></div></article>
@@ -1659,28 +1659,20 @@ const number = first(&amp;pair)</code></pre></figure>
 </div></article>
 <article class="rule" id="rule-18-19" data-line="806"><a class="number" href="#rule-18-19" title="18/19 · Compile-Time Evaluation · Source line 806" aria-label="Rule 18/19">19</a><div class="content"><p>All inferences for the same declared type must agree.</p><p>Implicit conversions apply to values after type inference.</p></div></article>
 <article class="rule" id="rule-18-20" data-line="807"><a class="number" href="#rule-18-20" title="18/20 · Compile-Time Evaluation · Source line 807" aria-label="Rule 18/20">20</a><div class="content"><p>A declared type that remains unknown or ambiguous at the call site is a compile-time error.</p></div></article>
-<article class="rule illustrated medium" id="rule-18-21" style="--example-width: 67ch" data-line="808"><a class="number" href="#rule-18-21" title="18/21 · Compile-Time Evaluation · Source line 808" aria-label="Rule 18/21">21</a><div class="content"><p>A <code>comptime</code> parameter can use a declared type. The compiler must infer that type before checking the <code>comptime</code> argument.</p></div><div class="example">
-<figure><figcaption>Example</figcaption><pre><code>fn(type T) apply(comptime function: *fn(T) -&gt; T, value: T) -&gt; T
-    return function(value)
-
-fn double(value: u32) -&gt; u32 = value * 2
-
-const answer = apply(&amp;double, 21u32)</code></pre></figure>
-</div></article>
 </div>
-<h3 id="section-18-22"><a href="#section-18-22">Function Instances</a><a class="back" href="#chapter-18">Compile-Time Evaluation ↑</a></h3>
+<h3 id="section-18-21"><a href="#section-18-21">Function Instances</a><a class="back" href="#chapter-18">Compile-Time Evaluation ↑</a></h3>
 <div class="rules">
-<article class="rule wide" id="rule-18-22" data-line="812"><a class="number" href="#rule-18-22" title="18/22 · Compile-Time Evaluation · Source line 812" aria-label="Rule 18/22">22</a><div class="content"><p>Each distinct combination of these arguments and types selects a separate function instance.</p><ul><li>The arguments to <code>type</code> and <code>comptime</code> parameters.</li><li>The types of arguments to <code>any</code> or typeclass parameters.</li><li>The function's declared types after inference.</li></ul></div></article>
-<article class="rule medium" id="rule-18-23" data-line="816"><a class="number" href="#rule-18-23" title="18/23 · Compile-Time Evaluation · Source line 816" aria-label="Rule 18/23">23</a><div class="content"><p>The compiler checks each instance separately. It checks code independent of the arguments and types even if the function is never called.</p></div></article>
+<article class="rule wide" id="rule-18-21" data-line="811"><a class="number" href="#rule-18-21" title="18/21 · Compile-Time Evaluation · Source line 811" aria-label="Rule 18/21">21</a><div class="content"><p>Each distinct combination of these arguments and types selects a separate function instance.</p><ul><li>The arguments to <code>type</code> and <code>comptime</code> parameters.</li><li>The types of arguments to <code>any</code> or typeclass parameters.</li><li>The function's declared types after inference.</li></ul></div></article>
+<article class="rule medium" id="rule-18-22" data-line="815"><a class="number" href="#rule-18-22" title="18/22 · Compile-Time Evaluation · Source line 815" aria-label="Rule 18/22">22</a><div class="content"><p>The compiler checks each instance separately. It checks code independent of the arguments and types even if the function is never called.</p></div></article>
 </div>
-<h3 id="section-18-24"><a href="#section-18-24">Functions Returning Types</a><a class="back" href="#chapter-18">Compile-Time Evaluation ↑</a></h3>
+<h3 id="section-18-23"><a href="#section-18-23">Functions Returning Types</a><a class="back" href="#chapter-18">Compile-Time Evaluation ↑</a></h3>
 <div class="rules">
-<article class="rule medium" id="rule-18-24" data-line="820"><a class="number" href="#rule-18-24" title="18/24 · Compile-Time Evaluation · Source line 820" aria-label="Rule 18/24">24</a><div class="content"><p>A function returning <code>type</code> can define an unnamed struct with <code>return struct</code> or <code>return inline struct</code>.</p><p>The indented block is omitted when empty.</p></div></article>
-<article class="rule" id="rule-18-25" data-line="821"><a class="number" href="#rule-18-25" title="18/25 · Compile-Time Evaluation · Source line 821" aria-label="Rule 18/25">25</a><div class="content"><p>Repeated calls to the same function with the same arguments give the same unnamed struct type.</p></div></article>
+<article class="rule medium" id="rule-18-23" data-line="819"><a class="number" href="#rule-18-23" title="18/23 · Compile-Time Evaluation · Source line 819" aria-label="Rule 18/23">23</a><div class="content"><p>A function returning <code>type</code> can define an unnamed struct with <code>return struct</code> or <code>return inline struct</code>.</p><p>The indented block is omitted when empty.</p></div></article>
+<article class="rule" id="rule-18-24" data-line="820"><a class="number" href="#rule-18-24" title="18/24 · Compile-Time Evaluation · Source line 820" aria-label="Rule 18/24">24</a><div class="content"><p>Repeated calls to the same function with the same arguments give the same unnamed struct type.</p></div></article>
 </div>
-<h3 id="section-18-26"><a href="#section-18-26">Type Constructor Inference</a><a class="back" href="#chapter-18">Compile-Time Evaluation ↑</a></h3>
+<h3 id="section-18-25"><a href="#section-18-25">Type Constructor Inference</a><a class="back" href="#chapter-18">Compile-Time Evaluation ↑</a></h3>
 <div class="rules">
-<article class="rule illustrated medium" id="rule-18-26" style="--example-width: 53ch" data-line="825"><a class="number" href="#rule-18-26" title="18/26 · Compile-Time Evaluation · Source line 825" aria-label="Rule 18/26">26</a><div class="content"><p>In <code>F(_)::name(...)</code>, the arguments to <code>name</code> determine each <code>_</code> in <code>F(_)</code>.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-18-25" style="--example-width: 53ch" data-line="824"><a class="number" href="#rule-18-25" title="18/25 · Compile-Time Evaluation · Source line 824" aria-label="Rule 18/25">25</a><div class="content"><p>In <code>F(_)::name(...)</code>, the arguments to <code>name</code> determine each <code>_</code> in <code>F(_)</code>.</p></div><div class="example">
 <figure><figcaption>Declaration</figcaption><pre><code>fn Pair(type A, type B) -&gt; type
     return struct
         first: A
@@ -1694,7 +1686,7 @@ Pair(_, u16)::make(5u8, 8u16)
 Pair(_, _)::make(5u8, 8u16)</code></pre></figure>
 <figure><figcaption class="invalid">Invalid</figcaption><pre><code>Pair::make(5u8, 8u16)</code></pre></figure>
 </div></article>
-<article class="rule illustrated medium" id="rule-18-27" style="--example-width: 53ch" data-line="826"><a class="number" href="#rule-18-27" title="18/27 · Compile-Time Evaluation · Source line 826" aria-label="Rule 18/27">27</a><div class="content"><p>Type arguments must be explicit when choosing which struct to return depends on a type argument being inferred.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-18-26" style="--example-width: 53ch" data-line="825"><a class="number" href="#rule-18-26" title="18/26 · Compile-Time Evaluation · Source line 825" aria-label="Rule 18/26">26</a><div class="content"><p>Type arguments must be explicit when choosing which struct to return depends on a type argument being inferred.</p></div><div class="example">
 <figure><figcaption>Declaration</figcaption><pre><code>fn Box(type T, type Tag) -&gt; type
     if Tag == void
         return struct
@@ -1712,18 +1704,18 @@ Box(_, bool)::make(5u8, true)</code></pre></figure>
 <figure><figcaption class="invalid">Invalid</figcaption><pre><code>Box(u8, _)::make(5u8, true)</code></pre></figure>
 </div></article>
 </div>
-<h3 id="section-18-28"><a href="#section-18-28">Reflection</a><a class="back" href="#chapter-18">Compile-Time Evaluation ↑</a></h3>
+<h3 id="section-18-27"><a href="#section-18-27">Reflection</a><a class="back" href="#chapter-18">Compile-Time Evaluation ↑</a></h3>
 <div class="rules">
-<article class="rule" id="rule-18-28" data-line="830"><a class="number" href="#rule-18-28" title="18/28 · Compile-Time Evaluation · Source line 830" aria-label="Rule 18/28">28</a><div class="content"><p><code>mn::size(T)</code> and <code>mn::alignment(T)</code> return the size and alignment of <code>T</code> in bytes as <code>usize</code> values.</p></div></article>
-<article class="rule illustrated" id="rule-18-29" style="--example-width: 40ch" data-line="831"><a class="number" href="#rule-18-29" title="18/29 · Compile-Time Evaluation · Source line 831" aria-label="Rule 18/29">29</a><div class="content"><p><code>mn::reflection::length(T)</code> returns the number of elements in tuple type <code>T</code> as a <code>usize</code>.</p></div><div class="example">
+<article class="rule" id="rule-18-27" data-line="829"><a class="number" href="#rule-18-27" title="18/27 · Compile-Time Evaluation · Source line 829" aria-label="Rule 18/27">27</a><div class="content"><p><code>mn::size(T)</code> and <code>mn::alignment(T)</code> return the size and alignment of <code>T</code> in bytes as <code>usize</code> values.</p></div></article>
+<article class="rule illustrated" id="rule-18-28" style="--example-width: 40ch" data-line="830"><a class="number" href="#rule-18-28" title="18/28 · Compile-Time Evaluation · Source line 830" aria-label="Rule 18/28">28</a><div class="content"><p><code>mn::reflection::length(T)</code> returns the number of elements in tuple type <code>T</code> as a <code>usize</code>.</p></div><div class="example">
 <figure><figcaption>Expression</figcaption><pre><code>mn::reflection::length([i32, bool])</code></pre></figure>
 <figure><figcaption>Result</figcaption><pre><code>2</code></pre></figure>
 </div></article>
-<article class="rule illustrated" id="rule-18-30" style="--example-width: 39ch" data-line="832"><a class="number" href="#rule-18-30" title="18/30 · Compile-Time Evaluation · Source line 832" aria-label="Rule 18/30">30</a><div class="content"><p><code>mn::reflection::join(A, B)</code> returns the tuple type containing the elements of <code>A</code> followed by those of <code>B</code>.</p></div><div class="example">
+<article class="rule illustrated" id="rule-18-29" style="--example-width: 39ch" data-line="831"><a class="number" href="#rule-18-29" title="18/29 · Compile-Time Evaluation · Source line 831" aria-label="Rule 18/29">29</a><div class="content"><p><code>mn::reflection::join(A, B)</code> returns the tuple type containing the elements of <code>A</code> followed by those of <code>B</code>.</p></div><div class="example">
 <figure><figcaption>Expression</figcaption><pre><code>mn::reflection::join([u8], [bool])</code></pre></figure>
 <figure><figcaption>Result</figcaption><pre><code>[u8, bool]</code></pre></figure>
 </div></article>
-<article class="rule illustrated" id="rule-18-31" style="--example-width: 39ch" data-line="833"><a class="number" href="#rule-18-31" title="18/31 · Compile-Time Evaluation · Source line 833" aria-label="Rule 18/31">31</a><div class="content"><p><code>mn::reflection::name(T)</code> returns the fully qualified name of <code>T</code> as a <code>const(*[]u8)</code> known at compile time. For an unnamed struct, the name includes the constructor and its arguments.</p></div><div class="example">
+<article class="rule illustrated" id="rule-18-30" style="--example-width: 39ch" data-line="832"><a class="number" href="#rule-18-30" title="18/30 · Compile-Time Evaluation · Source line 832" aria-label="Rule 18/30">30</a><div class="content"><p><code>mn::reflection::name(T)</code> returns the fully qualified name of <code>T</code> as a <code>const(*[]u8)</code> known at compile time. For an unnamed struct, the name includes the constructor and its arguments.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>import geometry::Point as Position
 
 mn::reflection::name(*Position)</code></pre></figure>

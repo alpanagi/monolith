@@ -1412,7 +1412,7 @@ pub const TypeChecker = struct {
             }
         }
         for (signature.parameters) |parameter| {
-            if (types.isCompileTimeOnly(ast.extractType(parameter.type))) {
+            if (!parameter.was_comptime and types.isCompileTimeOnly(ast.extractType(parameter.type))) {
                 return self.fail(parameter.location, error.TypeParameter);
             }
         }
@@ -4492,8 +4492,11 @@ pub const TypeChecker = struct {
         @memset(decided, null);
         const found = try allocator.alloc(?types.Argument, signature.declared.len);
         for (expression.kind.call.arguments, signature.parameters, 0..) |*argument, parameter, position| {
-            if (parameter.kind != .run_time) continue;
+            if (parameter.kind != .run_time and parameter.kind != .compile_time) continue;
             const pattern = try resolver.resolveDeclaredPattern(resolver.context, template, position, bounds.items);
+            const caller_compile_time = self.compile_time;
+            defer self.compile_time = caller_compile_time;
+            if (parameter.kind == .compile_time) self.compile_time = true;
             try self.matchDeclaredArgument(parameters, argument, pattern, decided, found);
         }
         for (signature.declared, decided) |declared, *argument| {
@@ -4658,11 +4661,17 @@ pub const TypeChecker = struct {
         if (!types.containsVariable(pattern, .declared)) return;
         switch (argument.value.kind) {
             .null, .lambda => return,
-            .integer_literal, .float_literal, .negation => {
+            .case_literal => |literal| if (literal.expected == null) return,
+            .integer_literal, .float_literal, .negation, .binary, .unary, .call => {
                 if (!hasOwnType(argument.value)) return;
             },
             .composite_literal => |literal| {
-                if (literal.type == null and hasNames(literal.elements)) return;
+                if (literal.type == null) {
+                    if (pattern == .array or pattern == .slice or hasNames(literal.elements)) return;
+                    for (literal.elements) |element| {
+                        if (!hasOwnType(element.value)) return;
+                    }
+                }
             },
             else => {},
         }
@@ -4749,7 +4758,7 @@ pub const TypeChecker = struct {
             if (instance.template.module == template.module and std.mem.eql(u8, findFunctionName(self.program.modules, instance.template), name)) number += 1;
             if (!std.meta.eql(instance.template, template)) continue;
             const same = for (instance.arguments, arguments) |one, two| {
-                if (!self.evaluator.isSameKey(one.value, two.value)) break false;
+                if (!one.same(two)) break false;
             } else true;
             if (same) return instance.function;
         }
@@ -24836,6 +24845,127 @@ test "instantiateCall: checks a compile-time argument against an earlier type pa
     try std.testing.expectEqual(token.Location{ .row = 2, .column = 25 }, analyzer.failure.?.location.?);
 }
 
+test "comptime parameter: a declared type can be inferred from its argument alone" {
+    try expectTypeBinding(
+        \\fn(type T) identity(comptime value: T) -> T = value
+    , "const selected = identity(1u8)", null);
+}
+
+test "comptime parameter: type-producing arguments are inferred at compile time in a runtime caller" {
+    try expectTypeBinding(
+        \\fn Marker(type T) -> type
+        \\    return struct
+        \\
+        \\fn(type T) accept(comptime value: T) -> bool = true
+    , "fn main = _ = accept(Marker(u8))", null);
+}
+
+test "comptime parameter: unused values distinguish function instances" {
+    try expectTypeBinding(
+        \\fn Tag(comptime enabled: bool) -> type
+        \\    return struct
+        \\
+        \\const Enabled = Tag(true)
+        \\const Disabled = Tag(false)
+    , "const value: Enabled = Disabled {}", error.TypeMismatch);
+}
+
+test "comptime parameter: an unused concrete array of types selects a marker" {
+    try expectTypeBinding(
+        \\fn Ordered(comptime components: [2]type) -> type
+        \\    return struct
+    , "const Marker = Ordered([2]type{ u8, bool })", null);
+}
+
+test "comptime parameter: an array of types selects an ordered marker" {
+    try expectTypeBinding(
+        \\struct Position
+        \\struct Velocity
+        \\
+        \\fn(type Types) Ordered(comptime components: Types) -> type
+        \\    return struct
+        \\
+        \\const Movement = Ordered([2]type{ Position, Velocity })
+        \\const Repeated = Ordered([2]type{ Position, Velocity })
+        \\const Reversed = Ordered([2]type{ Velocity, Position })
+        \\
+        \\fn Check -> type
+        \\    if (Movement != Repeated or Movement == Reversed) return u8
+        \\    return bool
+    , "const valid: Check() = true", null);
+}
+
+test "comptime parameter: compare inferred enum types before their case values" {
+    try expectTypeBinding(
+        \\enum First
+        \\    Item: u8
+        \\
+        \\enum Second
+        \\    Item
+        \\
+        \\fn(type T) Tag(comptime item: T) -> type
+        \\    return struct
+        \\
+        \\const WithValue = Tag(First::Item { 1u8 })
+    , "const WithoutValue = Tag(Second::Item)", null);
+}
+
+test "comptime parameter: inference agrees with other arguments and keeps contextual literals" {
+    const definition = "fn(type T) choose(comptime first: T, second: T) -> T = first + second";
+    try expectTypeBinding(definition, "const selected = choose(1u8, 2u16)", error.ConflictingDeclaredType);
+    try expectTypeBinding(definition, "const selected = choose(1, 2u16)", null);
+    try expectTypeBinding(definition, "const selected = choose(1u16, 2)", null);
+    try expectTypeBinding(definition, "const selected: u16 = choose(1, 2)", null);
+}
+
+test "comptime parameter: an inferred type still requires a known value" {
+    try expectTypeBinding(
+        \\fn(type T) identity(comptime value: T) -> T = value
+    , "fn read(value: u8) -> u8 = identity(value)", error.RuntimeArgument);
+}
+
+test "comptime parameter: array literals can take their element type from another argument" {
+    const definition = "fn(type T) choose(comptime values: [2]T, fallback: T) -> T\n    if (values[0] == values[1]) return fallback\n    return values[0]";
+    try expectTypeBinding(definition, "const selected = choose({1, 2}, 3u8)", null);
+    try expectTypeBinding(definition, "const selected = choose({1u8, 2u8}, 3u8)", null);
+}
+
+test "comptime parameter: expressions can take their type from another argument" {
+    const definition =
+        \\enum Color
+        \\    Red
+        \\    Blue
+        \\
+        \\fn(type T) choose(comptime first: T, second: T, select: bool) -> T
+        \\    if (select) return first
+        \\    return second
+    ;
+    try expectTypeBinding(definition, "const selected = choose(1 + 2, 2u8, false)", null);
+    try expectTypeBinding(definition, "const selected = choose(::Red, Color::Blue, true)", null);
+    try expectTypeBinding(definition, "const selected = choose(some(1), some(2u8), false)", null);
+    try expectTypeBinding(definition, "const selected = choose({1, true}, {2u8, false}, true)", null);
+}
+
+test "comptime parameter: a tuple literal with typed elements infers a declared type" {
+    try expectTypeBinding(
+        \\fn(type T) identity(comptime value: T) -> T = value
+    , "const selected = identity({1u8, true})", null);
+}
+
+test "comptime parameter: independently typed branches and enum cases infer their type" {
+    const definitions =
+        \\enum Color
+        \\    Red
+        \\    Blue
+        \\
+        \\fn(type T) identity(value: T) -> T = value
+        \\fn(type T) known(comptime value: T) -> T = value
+    ;
+    try expectTypeBinding(definitions, "const selected = identity(if (true) 1u8 else 2u8)", null);
+    try expectTypeBinding(definitions, "const selected = identity(Color::Red)", null);
+    try expectTypeBinding(definitions, "const selected = known(Color::Blue)", null);
+}
+
 test "instantiateCall: takes the type of a compile-time parameter from a declared type" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -24890,8 +25020,8 @@ test "instantiateCall: rejects a thread function whose parameter is not the type
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
 
-    try std.testing.expectError(error.TypeMismatch, analyzer.analyze());
-    try std.testing.expectEqual(token.Location{ .row = 11, .column = 38 }, analyzer.failure.?.location.?);
+    try std.testing.expectError(error.ConflictingDeclaredType, analyzer.analyze());
+    try std.testing.expectEqual(token.Location{ .row = 11, .column = 44 }, analyzer.failure.?.location.?);
 }
 
 test "instantiateCall: rejects a thread function that returns an error" {

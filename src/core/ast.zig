@@ -780,6 +780,7 @@ pub const TypedName = struct {
     unknown_position: usize = 0,
     measured: bool = false,
     hidden: bool = false,
+    was_comptime: bool = false,
 };
 
 pub fn fillConstraintArguments(

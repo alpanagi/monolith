@@ -927,7 +927,7 @@ pub const NameResolver = struct {
         const allocator = self.arena.allocator();
         var names: std.ArrayList([]const u8) = .empty;
         for (signature.parameters) |parameter| {
-            if (parameter.kind == .run_time or parameter.kind == .implicit) try collectExpressionNames(allocator, &names, parameter.type);
+            if (parameter.kind == .run_time or parameter.kind == .compile_time or parameter.kind == .implicit) try collectExpressionNames(allocator, &names, parameter.type);
             if (parameter.kind != .type) continue;
             for (parameter.requirements) |requirement| try collectExpressionNames(allocator, &names, requirement);
         }
@@ -2524,6 +2524,7 @@ pub const NameResolver = struct {
                     var kept = parameter;
                     if (parameter.kind == .compile_time) {
                         kept.kind = .run_time;
+                        kept.was_comptime = true;
                         try dependency.values.append(allocator, parameter.name);
                     }
                     try parameters.append(allocator, kept);
@@ -3143,6 +3144,7 @@ pub const NameResolver = struct {
         try self.resolveNamesInBlock(block, function.body);
         for (parameters, parameter_uses) |parameter, use| {
             if (ast.isDiscardedName(parameter.name) or self.isDroppedName(parameter.name) or parameter.hidden) continue;
+            if (parameter.was_comptime and !use.used) continue;
             try self.expectUsed(use, parameter.location, error.UnusedParameter);
         }
     }

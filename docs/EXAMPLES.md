@@ -1417,18 +1417,7 @@ const pair: [2]u16 = { 3, 7 }
 const number = first(&pair)
 ```
 
-### 18/21 Checking a function pointer
-
-```mn
-fn(type T) apply(comptime function: *fn(T) -> T, value: T) -> T
-    return function(value)
-
-fn double(value: u32) -> u32 = value * 2
-
-const answer = apply(&double, 21u32)
-```
-
-### 18/26 Type constructor inference
+### 18/25 Type constructor inference
 
 ```mn
 fn Pair(type A, type B) -> type
@@ -1455,7 +1444,7 @@ The following call is invalid because `Pair` itself has no `make` function.
 Pair::make(5u8, 8u16)
 ```
 
-### 18/27 Choosing the returned struct
+### 18/26 Choosing the returned struct
 
 ```mn
 fn Box(type T, type Tag) -> type
@@ -1485,7 +1474,7 @@ The following call is invalid because `Tag` determines which declaration of `mak
 Box(u8, _)::make(5u8, true)
 ```
 
-### 18/29 Tuple length
+### 18/28 Tuple length
 
 Expression
 
@@ -1499,7 +1488,7 @@ Result
 2
 ```
 
-### 18/30 Joining tuple types
+### 18/29 Joining tuple types
 
 Expression
 
@@ -1513,7 +1502,7 @@ Result
 [u8, bool]
 ```
 
-### 18/31 Fully qualified type names
+### 18/30 Fully qualified type names
 
 Example
 

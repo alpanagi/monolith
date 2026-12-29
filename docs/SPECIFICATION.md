@@ -81,7 +81,7 @@
 - Each struct declaration defines a distinct type, even when the fields match.
 - Fields, enum cases, functions and nested types in the same block must have distinct names.
 - `Self` names the innermost enclosing struct or enum.
-- A function can return an unnamed struct with `return struct` or `return inline struct`. The same arguments give the same type (see 18/24–25 Functions Returning Types).
+- A function can return an unnamed struct with `return struct` or `return inline struct`. The same arguments give the same type (see 18/23–24 Functions Returning Types).
 
 ### Nested Types
 
@@ -360,7 +360,7 @@
 - A literal in braces can take its array, tuple, struct or slice type from the surrounding code.
 - A leading `::` looks up the name in the inferred struct or enum. It cannot name an error. For optionals and results, lookup uses the underlying value type.
 - When `::name(arguments)` resolves to `T::name`, the function must return `T` or `?T`. Either can be wrapped in a result (`E!T` or `E!?T`).
-- If a type variable is already bound, `_` uses that type. Otherwise, the compiler infers `_` by matching the function's return type against the type required by the surrounding code. In `F(_)::name(...)`, inference uses the arguments to `name` instead (see 18/26–27 Type Constructor Inference).
+- If a type variable is already bound, `_` uses that type. Otherwise, the compiler infers `_` by matching the function's return type against the type required by the surrounding code. In `F(_)::name(...)`, inference uses the arguments to `name` instead (see 18/25–26 Type Constructor Inference).
 - For a leading `::`, a type argument written as `_` or a declared type, inference continues through `try` and the left operand of `catch` or `orelse`.
 
 ## Statements
@@ -518,7 +518,7 @@
 - `name: T` declares a parameter of type `T`. Parameter names must be unique. A trailing comma is allowed after the last parameter in a function declaration or function type.
 - `_: T` declares an unnamed parameter. The function body cannot refer to it.
 - Parameters, their fields and their elements cannot be modified. Values reached through a writable pointer or slice can still be modified.
-- In a function with a body, named parameters must be used or explicitly discarded. A `type` parameter may be unused.
+- In a function with a body, named parameters must be used or explicitly discarded. `type` and `comptime` parameters may be unused.
 
 ### Arguments and Calls
 
@@ -805,7 +805,6 @@
 - When a parameter is a slice, its element type can be inferred from a pointer to an array.
 - All inferences for the same declared type must agree. Implicit conversions apply to values after type inference.
 - A declared type that remains unknown or ambiguous at the call site is a compile-time error.
-- A `comptime` parameter can use a declared type. The compiler must infer that type before checking the `comptime` argument.
 
 ### Function Instances
 
