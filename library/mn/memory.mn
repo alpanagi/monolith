@@ -209,6 +209,39 @@ instance(type T) Deinit(T)
     inline fn deinit(_: *T) = noop
 
 
+struct Box
+    value: *void
+    private cleanup: *fn(*void, *void)
+
+    fn init(value: Deinit) -> Error!Self
+        return Self::init_with(value, mn::memory::allocator())
+
+
+    private fn(type T: Deinit, type A: Allocator) init_with(value: T, allocator: *A) -> Error!Self
+        fn release_value(data: *void, current: *void)
+            with mn::cast(*A, current)
+            const pointer = mn::cast(*T, data)
+            Deinit::deinit(pointer)
+            destroy(pointer)
+
+        const pointer = try allocator.create(T)
+        pointer.* = value
+        return {
+            value = pointer,
+            cleanup = &release_value,
+        }
+
+
+    private fn(type A: Allocator) release(self: *Self, allocator: *A)
+        if (A == None) mn::comptime::error("cannot free a box through None")
+        self.cleanup(self.value, allocator)
+
+
+instance Deinit(Box)
+
+    fn deinit(box: *Box) = box.release(mn::memory::allocator())
+
+
 typeclass Clone(type T)
 
     fn clone(value: const(*T)) -> Error!T

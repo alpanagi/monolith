@@ -11549,6 +11549,7 @@ test "checkPreparedCall: rejects allocator operations on None through the contex
         "const items: *[]u8 = {}\n    _ = memory::resize(items, 1)",
         "const items: *[]u8 = {}\n    memory::free(items)",
         "_ = try memory::create(u8)",
+        "_ = try memory::Box::init(7u8)",
         "const items: *[]u8 = {}\n    memory::destroy(&items[0])",
         "_ = try none.allocate(u8, 1)",
         "const items: *[]u8 = {}\n    _ = none.resize(items, 1)",
@@ -11575,6 +11576,32 @@ test "checkPreparedCall: rejects allocator operations on None through the contex
         var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
         try std.testing.expectError(error.ForbiddenAllocatorOperation, analyzer.analyze());
     }
+}
+
+test "checkPreparedCall: rejects Box deinit through None" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &program_directory.sub_path });
+    var loader = @import("loader.zig").Loader.init(program_path, "library");
+    const source =
+        \\import mn::memory::{ self, Box, Deinit }
+        \\
+        \\fn main -> !void
+        \\    var heap = memory::Heap::init()
+        \\    with &heap
+        \\    var box = try Box::init(7u8)
+        \\    var none = memory::None {}
+        \\    with &none
+        \\    box.deinit()
+    ;
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = source });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    try std.testing.expectError(error.ComptimeError, analyzer.analyze());
+    try std.testing.expectEqualStrings("cannot free a box through None", analyzer.failure.?.message);
 }
 
 test "checkPreparedCall: reports the chain of calls that tries to resize through None" {
