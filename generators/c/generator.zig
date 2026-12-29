@@ -1989,9 +1989,9 @@ pub const Generator = struct {
         reached: *Reached,
         writer: *std.Io.Writer,
         block: []const ast.Statement,
-        loop: ?*const ast.Statement,
+        loop: ?LoopScope,
     ) WriteError!void {
-        const named = if (loop) |statement| self.declaresElements(statement) else false;
+        const named = if (loop) |scope| self.declaresElements(scope.statement) else false;
         const empty = !named and for (block) |*statement| {
             if (self.hasOutput(statement)) break false;
         } else true;
@@ -1999,12 +1999,14 @@ pub const Generator = struct {
 
         try writer.writeAll("{\n");
         self.depth += 1;
-        if (named) try self.generateElementDeclarations(allocator, reached, writer, loop.?);
+        if (named) try self.generateElementDeclarations(allocator, reached, writer, loop.?.statement);
         try self.generateStatements(allocator, reached, writer, block, loop);
-        if (loop) |statement| {
+        if (loop) |scope| {
+            const statement = scope.statement;
             if (try containsGoto(allocator, block, statement, .@"continue", statement)) {
                 try self.generateIndentation(writer);
-                try writer.print("mn_continue_{d}:;\n", .{self.findLoopNumber(statement)});
+                try self.generateContinueTarget(writer, scope);
+                try writer.writeAll(":;\n");
             }
         }
         self.depth -= 1;
@@ -2018,7 +2020,7 @@ pub const Generator = struct {
         reached: *Reached,
         writer: *std.Io.Writer,
         block: []const ast.Statement,
-        loop: ?*const ast.Statement,
+        loop: ?LoopScope,
     ) WriteError!void {
         try self.frames.append(allocator, .{ .loop = loop });
         const frame = self.frames.items.len - 1;
@@ -2097,7 +2099,9 @@ pub const Generator = struct {
         while (frame > 0) {
             frame -= 1;
             try self.generateFrameDeferred(allocator, reached, writer, frame, errors);
-            if (loop != null and self.frames.items[frame].loop == loop) return;
+            if (self.frames.items[frame].loop) |scope| {
+                if (loop == scope.statement) return;
+            }
         }
     }
 
@@ -3188,6 +3192,18 @@ pub const Generator = struct {
         writer: *std.Io.Writer,
         statement: *const ast.Statement,
     ) WriteError!void {
+        const loop = &statement.kind.@"for";
+        if (loop.compile_time) {
+            const enclosing_loop = self.innermost_loop;
+            self.innermost_loop = statement;
+            for (0..loop.bodyCount()) |position| {
+                try self.generateIndentation(writer);
+                try self.generateBlock(allocator, reached, writer, loop.bodyAt(position), .{ .statement = statement, .position = position });
+                try writer.writeByte('\n');
+            }
+            self.innermost_loop = enclosing_loop;
+            return self.generateLoopEnd(allocator, reached, writer, statement);
+        }
         if (statement.kind.@"for".iterator != null) return self.generateIteration(allocator, reached, writer, statement);
         for (try collectParts(allocator, &statement.kind.@"for")) |part| {
             try self.generatePart(allocator, reached, writer, statement, part);
@@ -3502,7 +3518,7 @@ pub const Generator = struct {
     ) WriteError!void {
         const enclosing_loop = self.innermost_loop;
         self.innermost_loop = statement;
-        try self.generateBlock(allocator, reached, writer, ast.extractBlocks(statement.*)[0], statement);
+        try self.generateBlock(allocator, reached, writer, ast.extractBlocks(statement.*)[0], .{ .statement = statement });
         self.innermost_loop = enclosing_loop;
         try writer.writeByte('\n');
     }
@@ -3533,7 +3549,22 @@ pub const Generator = struct {
         try self.generateIndentation(writer);
         const name = @tagName(tag);
         if (!isGoto(loop, tag, self.innermost_loop)) return writer.print("{s};\n", .{name});
+        if (tag == .@"continue") {
+            for (self.frames.items) |frame| {
+                const scope = frame.loop orelse continue;
+                if (scope.statement != loop) continue;
+                try writer.writeAll("goto ");
+                try self.generateContinueTarget(writer, scope);
+                return writer.writeAll(";\n");
+            }
+            unreachable;
+        }
         try writer.print("goto mn_{s}_{d};\n", .{ name, self.findLoopNumber(loop) });
+    }
+
+    fn generateContinueTarget(self: *const Generator, writer: *std.Io.Writer, scope: LoopScope) WriteError!void {
+        try writer.print("mn_continue_{d}", .{self.findLoopNumber(scope.statement)});
+        if (scope.position) |position| try writer.print("_{d}", .{position});
     }
 
     fn generateUnreachable(self: *Generator, writer: *std.Io.Writer) WriteError!void {
@@ -5686,9 +5717,14 @@ const Operation = struct {
     right: *const ast.Expression,
 };
 
+const LoopScope = struct {
+    statement: *const ast.Statement,
+    position: ?usize = null,
+};
+
 const Frame = struct {
     deferred: std.ArrayList(ast.Defer) = .empty,
-    loop: ?*const ast.Statement = null,
+    loop: ?LoopScope = null,
 };
 
 const Errors = union(enum) {
@@ -6507,8 +6543,10 @@ fn hasLength(loop: ast.For) bool {
 }
 
 fn isEmptyLoop(statement: ast.Statement) bool {
-    if (statement.kind != .@"for" or statement.kind.@"for".sequence != .value) return false;
-    const sequence_type = followPointer(statement.kind.@"for".sequence.value.type.?);
+    if (statement.kind != .@"for") return false;
+    const sequence = statement.kind.@"for".sequence;
+    if (sequence == .range) return sequence.range.known_empty;
+    const sequence_type = followPointer(sequence.value.type.?);
     return sequence_type == .array and sequence_type.array.length == 0;
 }
 
@@ -6936,7 +6974,8 @@ fn buildLocalNames(
 
 fn declaresNames(statement: ast.Statement) bool {
     return switch (statement.kind) {
-        .@"for", .tuple_declaration, .match, .@"if", .@"while" => true,
+        .@"for" => |loop| !loop.compile_time,
+        .tuple_declaration, .match, .@"if", .@"while" => true,
         .noop, .@"return", .discard, .call, .constant_declaration, .variable_declaration, .assignment, .@"defer", .@"break", .@"continue", .@"unreachable", .value, .replacement, .function => false,
     };
 }
@@ -7073,6 +7112,7 @@ fn isGoto(
     tag: std.meta.Tag(ast.StatementKind),
     innermost_loop: ?*const ast.Statement,
 ) bool {
+    if (loop.kind == .@"for" and loop.kind.@"for".compile_time) return true;
     if (loop != innermost_loop) return true;
     return tag == .@"break" and ast.extractBlocks(loop.*)[1].len != 0;
 }
@@ -12530,7 +12570,7 @@ test "Generator.generate: builds an executable with loops that fit their arrays 
     try std.testing.expectEqual(0, result.term.exited);
 }
 
-test "Generator.generate: stops before a build at a range with no values" {
+test "Generator.generate: runs else once for each empty range" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -12540,13 +12580,31 @@ test "Generator.generate: stops before a build at a range with no values" {
     const allocator = arena.allocator();
     const program_path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &program_directory.sub_path });
     var loader = @import("monolith").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::process::stdout\nimport mn::stream::Writer\nimport mn::text\n\nfn main -> !void\n    for index in 2..2\n        try text::print(&stdout, \"{}\\n\", { index })\n" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data =
+        \\fn main -> !void
+        \\    var count: usize = 0
+        \\    for index in 2..2
+        \\        count += index
+        \\    else
+        \\        count += 1
+        \\    comptime for index in 0..0
+        \\        count += index + 1
+        \\    else
+        \\        count += 2
+        \\    if (count != 3) unreachable
+    });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("monolith").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    const program = try analyzer.analyze();
+    var generator = Generator.init(program);
+    const output_path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &output_directory.sub_path, "build" });
+    try generator.generate(allocator, std.testing.io, "generators/c", output_path);
 
-    try std.testing.expectError(error.EmptyRange, analyzer.analyze());
-    try std.testing.expectEqual(token.Location{ .row = 6, .column = 18 }, analyzer.failure.?.location.?);
+    const build_directory = try output_directory.dir.openDir(std.testing.io, "build", .{});
+    defer build_directory.close(std.testing.io);
+    const result = try std.process.run(allocator, std.testing.io, .{ .argv = &.{"./main"}, .cwd = .{ .dir = build_directory } });
+    try std.testing.expectEqual(0, result.term.exited);
 }
 
 test "Generator.generate: stops before a build at a range longer than its array" {
@@ -21739,6 +21797,29 @@ test "generateFor: reads a variable array in place" {
         "#include \"main.h\"\n\n#ifndef mn_array_2_i32_defined\n#define mn_array_2_i32_defined\ntypedef struct mn_array_2_i32 {\n    int32_t items[2];\n} mn_array_2_i32;\n#endif\n\nint main() {\n    mn_array_2_i32 items = (mn_array_2_i32){ .items = { 1, 2 } };\n    for (size_t mn_index_1 = 0; mn_index_1 < 2; mn_index_1 += 1) {\n        const int32_t item = items.items[mn_index_1];\n        items.items[1u] = item;\n        take(item);\n    }\n}\n",
         files[1].contents,
     );
+}
+
+test "generateFor: comptime for expands runtime calls without generating a loop" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &directory.sub_path });
+    var loader = @import("monolith").Loader.init(path, "library");
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data =
+        \\external fn take(value: usize)
+        \\fn run(offset: usize)
+        \\    comptime for index in 2..5
+        \\        take(index + offset)
+    });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("monolith").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    var generator = Generator.init(try analyzer.analyze());
+    const files = try generator.generateFiles(arena.allocator());
+    const source = files[1].contents;
+    try std.testing.expectEqual(3, std.mem.count(u8, source, "take("));
+    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "for ("));
 }
 
 test "generateFor: counts over a range from its start to its end" {

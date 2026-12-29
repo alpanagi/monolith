@@ -3140,7 +3140,9 @@ pub const NameResolver = struct {
         @memset(parameter_uses, .{});
         var locals: std.ArrayList(Local) = .empty;
         var loops: std.ArrayList(Loop) = .empty;
+        var expansion_steps: usize = 0;
         const block: Block = .{
+            .expansion_steps = &expansion_steps,
             .compile_time_function = return_type.kind != .inferred_type and types.isCompileTimeOnly(ast.extractType(return_type)),
             .parameters = parameters,
             .parameter_uses = parameter_uses,
@@ -3353,6 +3355,7 @@ pub const NameResolver = struct {
             .type => |value_type| .{ .type = value_type },
             .function => |function| .{ .function = function },
             .typeclass => |typeclass| .{ .typeclass = typeclass },
+            .constant => |constant| .{ .constant = constant },
             .local => |statement| target: {
                 if (statement.kind != .constant_declaration) break :target .{ .enclosing_run_time = .local };
                 const constant = &statement.kind.constant_declaration;
@@ -3363,7 +3366,7 @@ pub const NameResolver = struct {
                 break :target .{ .captured = captured };
             },
             .element => .{ .enclosing_run_time = .local },
-            .method, .namespace, .constant, .typeclass_method, .constructor, .case, .builtin => return,
+            .method, .namespace, .typeclass_method, .constructor, .case, .builtin => return,
         };
         try bindings.append(allocator, .{ .name = local.name, .target = target });
         if (target != .enclosing_run_time) try captures.append(allocator, .{ .name = local.name, .use = &local.use });
@@ -3533,7 +3536,8 @@ pub const NameResolver = struct {
         try self.resolved_branchings.put(self.arena.allocator(), statement, {});
         var locals: std.ArrayList(Local) = .empty;
         var loops: std.ArrayList(Loop) = .empty;
-        const block: Block = .{ .parameters = &.{}, .parameter_uses = &.{}, .locals = &locals, .loops = &loops };
+        var expansion_steps: usize = 0;
+        const block: Block = .{ .parameters = &.{}, .parameter_uses = &.{}, .locals = &locals, .loops = &loops, .expansion_steps = &expansion_steps };
         _ = try self.resolveNamesInStatement(block, statement);
     }
 
@@ -3547,12 +3551,8 @@ pub const NameResolver = struct {
             self.adoptCheckerFailure(type_checker);
             return type_error;
         } orelse return;
-        const allocator = self.arena.allocator();
         const dropped = if (chosen) conditional.else_body orelse &.{} else conditional.body;
-        var names: std.ArrayList([]const u8) = .empty;
-        try names.appendSlice(allocator, self.dropped_names);
-        for (dropped) |statement| try collectStatementNames(allocator, &names, statement);
-        self.dropped_names = names.items;
+        try self.recordDroppedNames(dropped);
         condition.kind = .{ .boolean_literal = chosen };
         conditional.known = chosen;
         const module = self.loader.modules.items[self.module_index];
@@ -3563,6 +3563,14 @@ pub const NameResolver = struct {
             conditional.dropped_ends = ast.isEndingBlock(module, conditional.body);
             conditional.body = &.{};
         }
+    }
+
+    fn recordDroppedNames(self: *NameResolver, dropped: []const ast.Statement) std.mem.Allocator.Error!void {
+        const allocator = self.arena.allocator();
+        var names: std.ArrayList([]const u8) = .empty;
+        try names.appendSlice(allocator, self.dropped_names);
+        for (dropped) |statement| try collectStatementNames(allocator, &names, statement);
+        self.dropped_names = names.items;
     }
 
     fn resolveNamedBody(self: *NameResolver, block: Block, statement: *ast.Statement) ResolveError!void {
@@ -3599,12 +3607,14 @@ pub const NameResolver = struct {
         try block.loops.append(self.arena.allocator(), .{ .statement = statement });
         const start = block.locals.items.len;
         try self.declareElements(block, statement);
-        const body = switch (statement.kind) {
-            .@"while" => |loop| loop.body,
-            .@"for" => |loop| loop.body,
+        switch (statement.kind) {
+            .@"while" => |loop| try self.resolveNamesInBlock(block, loop.body),
+            .@"for" => |*loop| if (loop.compile_time)
+                try self.expandRange(block, loop, start)
+            else
+                try self.resolveNamesInBlock(block, loop.body),
             else => unreachable,
-        };
-        try self.resolveNamesInBlock(block, body);
+        }
         try self.expectModifiedGroup(block.locals.items[start..]);
         for (block.locals.items[start..]) |local| {
             if (self.isDroppedName(local.name)) continue;
@@ -3615,6 +3625,77 @@ pub const NameResolver = struct {
         if (label != null and !resolved.label_used) {
             return self.fail(statement.location, error.UnusedLabel);
         }
+    }
+
+    fn expandRange(self: *NameResolver, block: Block, loop: *ast.For, local_index: usize) ResolveError!void {
+        const element = loop.names[0];
+        if (loop.sequence != .range or loop.sequence.range.end == null) return self.fail(element.location, error.ExpectedComptimeRange);
+        const range = &loop.sequence.range;
+        const first = try self.evaluateBound(block, &range.start);
+        const last = try self.evaluateBound(block, &range.end.?);
+        if (last < first) return self.fail(range.start.location, error.ReversedRange);
+        if (last == first) {
+            try self.recordDroppedNames(loop.body);
+            try self.recordDroppedLabels(block.loops.items, loop.body);
+        }
+        const template = loop.body;
+        const count = last - first;
+        const remaining = @import("evaluator.zig").step_limit - block.expansion_steps.*;
+        if (count > remaining / (template.len + 1)) return self.fail(range.start.location, error.StepLimit);
+        block.expansion_steps.* += count * (template.len + 1);
+        const allocator = self.arena.allocator();
+        loop.iteration_size = template.len;
+        loop.body = try allocator.alloc(ast.Statement, template.len * count);
+        const parameter: ast.TypedName = .{
+            .name = element.name,
+            .location = element.location,
+            .type = .{ .kind = .undefined, .location = element.location },
+        };
+        for (first..last, 0..) |index, position| {
+            if (!ast.isDiscardedName(element.name)) {
+                const argument: Bound = .{ .type = .{ .number = .usize }, .value = .{ .integer = .{ .unsigned = index } } };
+                const constant = try addBoundConstant(allocator, &self.loader.modules.items[self.module_index], self.module_index, "mn_index", parameter, argument);
+                block.locals.items[local_index].target = .{ .constant = constant };
+            }
+            const body = loop.bodyAt(position);
+            for (body, template) |*copy, original| copy.* = try ast.cloneStatement(allocator, original);
+            try self.resolveNamesInBlock(block, body);
+        }
+    }
+
+    fn recordDroppedLabels(self: *NameResolver, loops: []Loop, body: []const ast.Statement) std.mem.Allocator.Error!void {
+        const allocator = self.arena.allocator();
+        for (body) |*statement| {
+            var jumps: std.ArrayList(*ast.Statement) = .empty;
+            try ast.collectStatementJumps(allocator, &jumps, statement);
+            for (jumps.items) |jump| recordLabelUse(loops, jump);
+            recordLabelUse(loops, statement);
+            if (ast.findBranching(statement)) |branching| try self.recordDroppedLabels(loops, branching[0..1]);
+            var blocks = ast.iterateBlocks(statement.*);
+            while (blocks.next()) |inner| try self.recordDroppedLabels(loops, inner);
+        }
+    }
+
+    fn recordLabelUse(loops: []Loop, statement: *const ast.Statement) void {
+        const label = switch (statement.kind) {
+            .@"break", .@"continue" => |jump| jump.label orelse return,
+            else => return,
+        };
+        if (findLoop(loops, label)) |loop| loop.label_used = true;
+    }
+
+    fn evaluateBound(self: *NameResolver, block: Block, expression: *ast.Expression) ResolveError!usize {
+        const checker = try self.prepareChecker();
+        const modules = self.loader.modules.items;
+        checker.checkKnown(modules, self.module_index, block.parameters, expression, .{ .number = .usize }) catch |failure| {
+            self.adoptCheckerFailure(checker);
+            return failure;
+        };
+        const value = checker.evaluateChecked(self.module_index, expression) catch |failure| {
+            self.adoptCheckerFailure(checker);
+            return failure;
+        };
+        return @intCast(value.integer.unsigned);
     }
 
     fn declareElements(self: *NameResolver, block: Block, statement: *ast.Statement) ResolveError!void {
@@ -5509,6 +5590,9 @@ pub const NameResolver = struct {
 pub const ResolveError = AnalyzeError;
 
 pub const NameError = error{
+    ExpectedComptimeRange,
+    ReversedRange,
+    StepLimit,
     PrivateExposure,
     InvalidExposure,
     MisplacedInferredErrorSet,
@@ -5662,6 +5746,7 @@ const PendingMethod = struct {
 };
 
 const Block = struct {
+    expansion_steps: *usize,
     compile_time_function: bool = false,
     parameters: []const ast.TypedName,
     parameter_uses: []ast.Use,
@@ -5898,6 +5983,9 @@ const Route = struct {
 
 fn describeError(name_error: NameError) []const u8 {
     return switch (name_error) {
+        error.ExpectedComptimeRange => "comptime for requires a range with a start and an end",
+        error.ReversedRange => "range starts after its end",
+        error.StepLimit => "comptime for exceeds the compile-time evaluation step limit",
         error.PrivateExposure => "a library cannot expose a private function",
         error.InvalidExposure => "a library cannot expose main, an inline function or a generic function",
         error.DuplicateFunction => "function is already defined",
@@ -6316,7 +6404,7 @@ fn isDependentStatement(names: Names, statement: ast.Statement) bool {
         .@"if" => |conditional| isDependentExpression(names, conditional.condition, false) or
             (conditional.names.len == 0 and mentionsAny(names.values, conditional.condition)),
         .@"while" => |loop| isDependentExpression(names, loop.condition, false),
-        .@"for" => |loop| switch (loop.sequence) {
+        .@"for" => |loop| loop.compile_time or switch (loop.sequence) {
             .value => |value| isDependentExpression(names, value, false),
             .range => |range| isDependentExpression(names, range.start, false) or
                 (if (range.end) |end| isDependentExpression(names, end, false) else false),
@@ -7107,6 +7195,7 @@ fn findLocal(locals: []Local, name: []const u8) ?*Local {
 }
 
 fn extractLocalResolution(local: Local) ast.Resolution {
+    if (local.target == .constant) return .{ .constant = local.target.constant };
     if (local.target == .element) return .{ .element = local.target.element };
     return .{ .local = local.statement };
 }

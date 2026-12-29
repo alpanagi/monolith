@@ -284,7 +284,7 @@ pub const Parser = struct {
         defer self.same_line_block = caller_same_line_block;
         self.same_line_block = null;
         const owner = switch (self.tokens[offset.*].kind) {
-            .keyword_while, .keyword_for, .at_sign => false,
+            .keyword_while, .keyword_for, .keyword_comptime, .at_sign => false,
             else => true,
         };
         const statement = try self.parseBlockLine(allocator, offset, depth, owner);
@@ -877,6 +877,7 @@ pub const Parser = struct {
         var position = offset.*;
         const location = self.tokens[position].location;
         const label = self.parseLabel(&position);
+        const compile_time = self.match(&position, .keyword_comptime) != null;
         const keyword = position;
         if (self.match(&position, .keyword_for) == null) return null;
         const block = owner and self.opensBlock(position);
@@ -898,6 +899,7 @@ pub const Parser = struct {
         offset.* = position;
         const loop: ast.For = .{
             .label = label,
+            .compile_time = compile_time,
             .names = names,
             .tuple = tuple,
             .sequence = sequence,

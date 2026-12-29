@@ -301,7 +301,7 @@ pub const TypeChecker = struct {
                     },
                 }
                 if (loop.iterator) |*iteration| try self.replaceInIteration(active.items, iteration);
-                try self.replaceInBlock(active, loop.body);
+                for (0..loop.bodyCount()) |position| try self.replaceInBlock(active, loop.bodyAt(position));
                 if (loop.else_body) |else_body| try self.replaceInBlock(active, else_body);
             },
             .match => |*matching| {
@@ -1734,7 +1734,10 @@ pub const TypeChecker = struct {
     ) TypeError!Flow {
         const body, const else_body = ast.extractBlocks(statement.*);
         try trace.exits.append(self.arena.allocator(), .{ .loop = statement });
-        _ = try self.traceBlock(trace, body, flow);
+        if (statement.kind == .@"for") {
+            const loop = &statement.kind.@"for";
+            for (0..loop.bodyCount()) |position| _ = try self.traceBlock(trace, loop.bodyAt(position), flow);
+        } else _ = try self.traceBlock(trace, body, flow);
         const exit = trace.exits.pop().?.flow;
         const finished: Flow = if (isEndless(statement.*)) .ended else flow;
         return mergeFlows(try self.traceBlock(trace, else_body, finished), exit);
@@ -1885,7 +1888,7 @@ pub const TypeChecker = struct {
                         try self.checkElementNames(loop.names, loop.tuple, element_type, null, range.start.location);
                     },
                 }
-                try self.checkBlock(signature, loop.body);
+                for (0..loop.bodyCount()) |position| try self.checkBlock(signature, loop.bodyAt(position));
                 if (loop.else_body) |else_body| try self.checkBlock(signature, else_body);
             },
             .match => |*matching| try self.checkMatch(signature, statement.location, matching),
@@ -2670,7 +2673,7 @@ pub const TypeChecker = struct {
                 if (!self.evaluator.isKnownWithoutCalls(range.start)) return null;
                 const first = (try self.evaluateValue(&range.start)).integer.unsigned;
                 if (first > last) return self.fail(range.start.location, error.ReversedRange);
-                if (first == last) return self.fail(range.start.location, error.EmptyRange);
+                range.known_empty = first == last;
             },
             .value => |*value| {
                 const value_type = try self.inferType(parameters, value);
@@ -5752,8 +5755,10 @@ pub const TypeChecker = struct {
     ) TypeError!types.Type {
         const index = expression.kind.index.index;
         try self.checkExpression(parameters, index, .{ .number = .usize });
+        const range = indexRange(index);
+        if (range != null and range.?.known_empty) return array.element;
         if (array.length == 0) return self.fail(index.location, error.IndexOutOfRange);
-        try self.expectLoopFits(index, array);
+        if (range) |bounds| try self.expectLoopFits(index, array, bounds);
         if (!self.evaluator.isKnownWithoutCalls(index.*)) return array.element;
         const position = (try self.evaluateValue(index)).integer.unsigned;
         if (position >= array.length) return self.fail(index.location, error.IndexOutOfRange);
@@ -5761,13 +5766,16 @@ pub const TypeChecker = struct {
         return array.element;
     }
 
-    fn expectLoopFits(self: *TypeChecker, index: *const ast.Expression, array: *const types.Array) TypeError!void {
-        if (index.kind != .identifier) return;
-        const resolution = index.kind.identifier.resolution orelse return;
-        if (resolution != .element or resolution.element.statement.kind != .@"for") return;
-        const sequence = resolution.element.statement.kind.@"for".sequence;
-        if (sequence != .range) return;
-        const end = sequence.range.known_end orelse return;
+    fn indexRange(index: *const ast.Expression) ?*const ast.Range {
+        if (index.kind != .identifier) return null;
+        const resolution = index.kind.identifier.resolution orelse return null;
+        if (resolution != .element or resolution.element.statement.kind != .@"for") return null;
+        const sequence = &resolution.element.statement.kind.@"for".sequence;
+        return if (sequence.* == .range) &sequence.range else null;
+    }
+
+    fn expectLoopFits(self: *TypeChecker, index: *const ast.Expression, array: *const types.Array, range: *const ast.Range) TypeError!void {
+        const end = range.known_end orelse return;
         if (end <= array.length) return;
         const failure = self.fail(index.location, error.RangeOutsideArray);
         const format = "the range of this loop ends at {d}, past the length {d} of the array";
@@ -25771,6 +25779,75 @@ test "checkBuiltinCall: gives the size and the alignment of types as C lays them
     }
 }
 
+test "comptime for: resolves heterogeneous tuple elements independently" {
+    try expectTypeBinding(
+        \\import mn
+        \\fn fill(type Items, items: *Items, first: u8, second: bool)
+        \\    comptime for index in 0..mn::reflection::length(Items)
+        \\        const Item = Items[index]
+        \\        if Item == u8
+        \\            items.*[index] = first
+        \\        else
+        \\            items.*[index] = second
+        \\fn main
+        \\    var items: [u8, bool] = undefined
+        \\    fill([u8, bool], &items, 1, true)
+        \\    if (!items[1]) mn::panic("expected the boolean element")
+    , "", null);
+}
+
+test "comptime for: checks the second iteration" {
+    try expectTypeBinding(
+        \\fn fill(items: *[u8, bool])
+        \\    comptime for index in 0..2
+        \\        items.*[index] = 1u8
+    , "", error.TypeMismatch);
+}
+
+test "comptime for: preserves continue break and else" {
+    try std.testing.expectEqual(112, try evaluateInstanceResult(
+        \\fn total(stop: usize) -> usize
+        \\    var result: usize = 0
+        \\    comptime for index in 1..5
+        \\        if (index == stop) break
+        \\        if (index == 2) continue
+        \\        const add = index
+        \\        result += add
+        \\    else
+        \\        result += 100
+        \\    return result
+        \\const RESULT = total(4) + total(5)
+    ));
+}
+
+test "comptime for: an empty range skips the body and runs else" {
+    try std.testing.expectEqual(1, try evaluateInstanceResult(
+        \\fn count(values: [0]u8) -> usize
+        \\    var result: usize = 0
+        \\    comptime for index in 0..0
+        \\        result += values[index]
+        \\    else
+        \\        result += 1
+        \\    return result
+        \\const RESULT = count({})
+    ));
+}
+
+test "comptime for: an empty range can contain the only use of an enclosing label" {
+    try expectTypeBinding(
+        \\fn run
+        \\    @outer comptime for _ in 0..2
+        \\        comptime for index in 0..0
+        \\            if (index == 0) continue @outer
+    , "", null);
+}
+
+test "comptime for: requires known bounds in order" {
+    try expectTypeBinding("fn run(count: usize) = comptime for (_ in 0..count) noop", "", error.CannotEvaluate);
+    try expectTypeBinding("fn run = comptime for (_ in 0..0) noop", "", null);
+    try expectTypeBinding("fn run = comptime for (_ in 2..1) noop", "", error.ReversedRange);
+}
+
 test "returned struct: a field and method use a local type alias" {
     try expectTypeBinding(
         \\fn Holder(type T) -> type
@@ -36947,100 +37024,69 @@ test "checkCompositeLiteral: rejects private before an element of a tuple litera
     try std.testing.expectEqualStrings("type is not a struct", analyzer.failure.?.message);
 }
 
-test "checkArrayIndex: rejects an index into an array of an instance when the length is zero" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Same(type T)\n\n    fn same(value: T) -> u8\ninstance(comptime N: usize) Same([N]u8)\n\n    fn same(value: [N]u8) -> u8\n        var total: u8 = 0\n        for index in 0..N\n            total += value[index]\n        return total\nconst EMPTY: [0]u8 = {}\nconst RESULT = Same::same(EMPTY)\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.EmptyRange, analyzer.analyze());
-    try std.testing.expectEqual(token.Location{ .row = 8, .column = 22 }, analyzer.failure.?.location.?);
+test "checkArrayIndex: skips an empty range over an instance array of length zero" {
+    try std.testing.expectEqual(0, try evaluateInstanceResult(
+        \\typeclass Same(type T)
+        \\
+        \\    fn same(value: T) -> u8
+        \\instance(comptime N: usize) Same([N]u8)
+        \\
+        \\    fn same(value: [N]u8) -> u8
+        \\        var total: u8 = 0
+        \\        for index in 0..N
+        \\            total += value[index]
+        \\        return total
+        \\const EMPTY: [0]u8 = {}
+        \\const RESULT = Same::same(EMPTY)
+    ));
 }
 
-test "checkSequence: rejects a range with literal bounds at zero" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn give() -> usize\n    var sum: usize = 0\n    for index in 0..0\n        sum += index\n    return sum\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.EmptyRange, analyzer.analyze());
-    try std.testing.expectEqual(token.Location{ .row = 3, .column = 18 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("range has no values", analyzer.failure.?.message);
+test "checkSequence: accepts a range with literal bounds at zero" {
+    try std.testing.expectEqual(0, try evaluateInstanceResult(
+        \\fn give() -> usize
+        \\    var sum: usize = 0
+        \\    for index in 0..0
+        \\        sum += index
+        \\    return sum
+        \\const RESULT = give()
+    ));
 }
 
-test "checkSequence: rejects a range with equal literal bounds" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn give() -> usize\n    var sum: usize = 0\n    for index in 2..2\n        sum += index\n    return sum\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.EmptyRange, analyzer.analyze());
-    try std.testing.expectEqual(token.Location{ .row = 3, .column = 18 }, analyzer.failure.?.location.?);
+test "checkSequence: accepts a range with equal literal bounds" {
+    try std.testing.expectEqual(1, try evaluateInstanceResult(
+        \\fn give() -> usize
+        \\    var sum: usize = 0
+        \\    for index in 2..2
+        \\        sum += index
+        \\    else
+        \\        sum += 1
+        \\    return sum
+        \\const RESULT = give()
+    ));
 }
 
-test "checkSequence: rejects a range with a named constant that makes it empty" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "const LIMIT: usize = 0\nfn give() -> usize\n    var sum: usize = 0\n    for index in 0..LIMIT\n        sum += index\n    return sum\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.EmptyRange, analyzer.analyze());
-    try std.testing.expectEqual(token.Location{ .row = 4, .column = 18 }, analyzer.failure.?.location.?);
+test "checkSequence: accepts a range with a named constant that makes it empty" {
+    try std.testing.expectEqual(0, try evaluateInstanceResult(
+        \\const LIMIT: usize = 0
+        \\fn give() -> usize
+        \\    var sum: usize = 0
+        \\    for index in 0..LIMIT
+        \\        sum += index
+        \\    return sum
+        \\const RESULT = give()
+    ));
 }
 
-test "checkSequence: rejects a range with a local constant that makes it empty" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn give() -> usize\n    const count: usize = 4\n    var sum: usize = 0\n    for index in 4..count\n        sum += index\n    return sum\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.EmptyRange, analyzer.analyze());
-    try std.testing.expectEqual(token.Location{ .row = 4, .column = 18 }, analyzer.failure.?.location.?);
+test "checkSequence: accepts a range with a local constant that makes it empty" {
+    try std.testing.expectEqual(0, try evaluateInstanceResult(
+        \\fn give() -> usize
+        \\    const count: usize = 4
+        \\    var sum: usize = 0
+        \\    for index in 4..count
+        \\        sum += index
+        \\    return sum
+        \\const RESULT = give()
+    ));
 }
 
 test "checkSequence: rejects a range with its start after its end" {
@@ -37081,23 +37127,15 @@ test "checkSequence: rejects a range with a named start after its end" {
     try std.testing.expectEqual(token.Location{ .row = 4, .column = 18 }, analyzer.failure.?.location.?);
 }
 
-test "checkSequence: rejects an empty range of a compile-time parameter" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn give(comptime count: usize) -> usize\n    var sum: usize = 0\n    for index in 0..count\n        sum += index\n    return sum\nconst VALUE = give(0)\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.EmptyRange, analyzer.analyze());
-    try std.testing.expectEqual(token.Location{ .row = 3, .column = 18 }, analyzer.failure.?.location.?);
+test "checkSequence: accepts an empty range of a compile-time parameter" {
+    try std.testing.expectEqual(0, try evaluateInstanceResult(
+        \\fn give(comptime count: usize) -> usize
+        \\    var sum: usize = 0
+        \\    for index in 0..count
+        \\        sum += index
+        \\    return sum
+        \\const RESULT = give(0)
+    ));
 }
 
 test "expectLoopFits: rejects a range longer than the array" {

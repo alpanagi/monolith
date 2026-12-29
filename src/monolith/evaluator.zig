@@ -11,7 +11,7 @@ const Value = core.Value;
 
 const followPointer = types.followPointer;
 
-const step_limit = 1_000_000;
+pub const step_limit = 1_000_000;
 const depth_limit = 512;
 
 const detached_definition: ast.FunctionDefinition = .{
@@ -1467,8 +1467,9 @@ pub const Evaluator = struct {
                 var index = start;
                 while (end == null or index < end.?) : (index += 1) {
                     try self.step(statement.location);
-                    try self.bindNames(statement, .{ .integer = .{ .unsigned = index } }, null);
-                    switch (try self.executeBlock(loop.body)) {
+                    if (!loop.compile_time) try self.bindNames(statement, .{ .integer = .{ .unsigned = index } }, null);
+                    const body = loop.bodyAt(@intCast(index - start));
+                    switch (try self.executeBlock(body)) {
                         .next => {},
                         .broke => |target| {
                             if (target == statement) return .next;

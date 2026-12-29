@@ -438,6 +438,22 @@ if found as { name, score }
     show(name, score)
 ```
 
+### 11/50 Expanding a range at compile time
+
+```mn
+fn clear(values: *[u8, u32])
+    comptime for index in 0..2
+        values.*[index] = 0
+```
+
+After expansion
+
+```mn
+fn clear(values: *[u8, u32])
+    values.*[0] = 0
+    values.*[1] = 0
+```
+
 ### 11/57 Destructuring a cursor element
 
 ```mn

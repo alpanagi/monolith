@@ -359,12 +359,23 @@ pub const While = struct {
 
 pub const For = struct {
     label: ?[]const u8 = null,
+    compile_time: bool = false,
+    iteration_size: usize = 0,
     names: []ElementName,
     tuple: bool = false,
     sequence: Sequence,
     body: []Statement,
     else_body: ?[]Statement = null,
     iterator: ?Iteration = null,
+
+    pub fn bodyCount(self: For) usize {
+        return if (self.compile_time) self.body.len / self.iteration_size else 1;
+    }
+
+    pub fn bodyAt(self: For, position: usize) []Statement {
+        if (!self.compile_time) return self.body;
+        return self.body[position * self.iteration_size ..][0..self.iteration_size];
+    }
 };
 
 pub const Iteration = struct {
@@ -433,6 +444,7 @@ pub const Range = struct {
     start: Expression,
     end: ?Expression = null,
     known_end: ?u64 = null,
+    known_empty: bool = false,
     type: ?types.Type = null,
 };
 
@@ -2539,7 +2551,7 @@ fn cloneOptionalStatements(
     return try cloneStatements(allocator, present);
 }
 
-fn cloneStatement(allocator: std.mem.Allocator, statement: Statement) std.mem.Allocator.Error!Statement {
+pub fn cloneStatement(allocator: std.mem.Allocator, statement: Statement) std.mem.Allocator.Error!Statement {
     const kind: StatementKind = switch (statement.kind) {
         .noop => .noop,
         .@"return" => |value| .{ .@"return" = try cloneOptionalExpression(allocator, value) },
@@ -2583,6 +2595,7 @@ fn cloneStatement(allocator: std.mem.Allocator, statement: Statement) std.mem.Al
         } },
         .@"for" => |loop| .{ .@"for" = .{
             .label = loop.label,
+            .compile_time = loop.compile_time,
             .names = try allocator.dupe(ElementName, loop.names),
             .tuple = loop.tuple,
             .sequence = switch (loop.sequence) {
