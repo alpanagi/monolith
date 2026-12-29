@@ -2284,9 +2284,13 @@ pub const NameResolver = struct {
             if (parameter.kind != .type) continue;
             try bindings.append(allocator, .{ .name = parameter.name, .target = .{ .type = argument.value.type } });
         }
+        const inferred = arguments[argument_index..];
         for (signature.declared, 0..) |declared, index| {
-            const variable: types.Type = .{ .variable = .{ .scope = .declared, .index = index } };
-            try bindings.append(allocator, .{ .name = declared.name, .target = .{ .type = variable } });
+            const value_type: types.Type = if (inferred.len == 0)
+                .{ .variable = .{ .scope = .declared, .index = index } }
+            else
+                inferred[index].value.type;
+            try bindings.append(allocator, .{ .name = declared.name, .target = .{ .type = value_type } });
         }
         const caller_module_index = self.module_index;
         const caller_self_type = self.self_type;
@@ -2655,6 +2659,7 @@ pub const NameResolver = struct {
             .resolve = resolveForChecker,
             .resolveParameterType = resolveParameterTypeForChecker,
             .resolveDeclaredPattern = resolveDeclaredPatternForChecker,
+            .signatureDependsOnValue = signatureDependsOnValue,
             .resolveReturnPattern = resolveReturnPatternForChecker,
             .resolveConstructorPatterns = resolveConstructorPatternsForChecker,
             .resolveConstructorMember = resolveConstructorMemberForChecker,
@@ -6453,6 +6458,15 @@ fn areDependentExpressions(names: Names, expressions: []const ast.Expression) bo
 fn areDependentArguments(names: Names, arguments: []const ast.Argument, in_type: bool) bool {
     for (arguments) |argument| {
         if (isDependentExpression(names, argument.value, in_type)) return true;
+    }
+    return false;
+}
+
+fn signatureDependsOnValue(signature: ast.FunctionSignature, position: usize) bool {
+    const name = signature.parameters[position].name;
+    if (mentionsAny(&.{name}, signature.return_type)) return true;
+    for (signature.parameters[position + 1 ..]) |parameter| {
+        if (mentionsAny(&.{name}, parameter.type)) return true;
     }
     return false;
 }

@@ -203,7 +203,7 @@ pub const Evaluator = struct {
             },
             .field_access => |access| self.isKnownWith(access.value.*, calls),
             .call => |call| {
-                if (!calls or call.deferred) return false;
+                if (!calls or call.deferred_bindings != null) return false;
                 const callee_resolution = switch (call.callee) {
                     inline else => |name| name.resolution,
                 };
@@ -1031,19 +1031,19 @@ pub const Evaluator = struct {
     }
 
     fn prepareFrame(self: *Evaluator, frame: *Frame, location: token.Location, call: *const ast.Call) EvaluateError!void {
-        if (call.deferred) {
+        if (call.deferred_bindings) |bindings| {
             const preparer = self.preparer orelse return self.fail(location, error.CannotEvaluate);
             const template = ast.extractResolution(call.callee).function;
             const signature = ast.extractFunctionSignature(ast.findDeclaration(self.program.modules[template.module], template.declaration).*);
-            var concrete = call.*;
-            concrete.deferred = false;
-            concrete.arguments = try self.arena.allocator().dupe(ast.Argument, call.arguments);
-            for (signature.parameters, concrete.arguments) |parameter, *argument| {
-                if (parameter.kind != .type) continue;
-                const supplied = (try self.evaluateExpression(&argument.value)).type;
-                argument.value.kind = .{ .identifier = .{ .name = parameter.name, .resolution = .{ .type = supplied } } };
+            const bounds = try self.arena.allocator().dupe(types.Bound, bindings);
+            var index: usize = 0;
+            for (signature.parameters, call.arguments) |parameter, *argument| {
+                if (parameter.kind == .run_time) continue;
+                const bound = &bounds[index];
+                bound.value = try self.copy(try self.evaluateConverted(&argument.value, bound.type));
+                index += 1;
             }
-            const specialized = try preparer.specialize(preparer.context, location, concrete);
+            const specialized = try preparer.specialize(preparer.context, location, call.*, bounds);
             return self.prepareFrame(frame, location, &specialized);
         }
         const function = try self.findCalledFunction(location, call);
@@ -1650,7 +1650,7 @@ pub const Evaluator = struct {
 
 pub const Preparer = struct {
     context: *anyopaque,
-    specialize: *const fn (context: *anyopaque, location: token.Location, call: ast.Call) AnalyzeError!ast.Call,
+    specialize: *const fn (context: *anyopaque, location: token.Location, call: ast.Call, bounds: []const types.Bound) AnalyzeError!ast.Call,
     prepare: *const fn (context: *anyopaque, function: ast.Resolution.Function) AnalyzeError!void,
     beginStruct: *const fn (context: *anyopaque, struct_type: *const ast.StructType) AnalyzeError!types.Type,
     findOrigin: *const fn (context: *anyopaque, function: ast.Resolution.Function, parameters: []const Value) AnalyzeError!types.Origin,

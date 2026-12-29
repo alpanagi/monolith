@@ -3020,7 +3020,7 @@ pub const TypeChecker = struct {
         };
     }
 
-    fn specializeForEvaluator(context: *anyopaque, location: token.Location, call: ast.Call) AnalyzeError!ast.Call {
+    fn specializeForEvaluator(context: *anyopaque, location: token.Location, call: ast.Call, bounds: []const Bound) AnalyzeError!ast.Call {
         const self: *TypeChecker = @ptrCast(@alignCast(context));
         const caller_module = self.module_index;
         const caller_function = self.current_function;
@@ -3029,7 +3029,20 @@ pub const TypeChecker = struct {
         self.module_index = self.evaluator.module_index;
         self.current_function = self.evaluator.findCurrentFunction();
         var expression: ast.Expression = .{ .location = location, .kind = .{ .call = call } };
-        try self.instantiateCall(&.{}, &expression, ast.extractResolution(call.callee).function, null);
+        const template = ast.extractResolution(call.callee).function;
+        const parameters = self.extractSignature(.{ .function = template }).parameters;
+        var index: usize = 0;
+        var arguments: std.ArrayList(ast.Argument) = .empty;
+        for (parameters, call.arguments) |parameter, argument| {
+            if (parameter.kind == .run_time) {
+                try arguments.append(self.arena.allocator(), argument);
+                continue;
+            }
+            try self.expectBoundValue(argument.location, parameter, bounds[index].value);
+            index += 1;
+        }
+        try self.expectArgumentRequirements(&expression, template, bounds);
+        try self.specializeCall(&expression, template, bounds, arguments.items);
         const specialized = expression.kind.call;
         const signature = self.extractSignature(ast.extractResolution(specialized.callee));
         for (specialized.arguments, signature.parameters) |argument, parameter| {
@@ -4114,7 +4127,7 @@ pub const TypeChecker = struct {
         if (isNoneAllocatorOperation(self.program.modules, resolution.function)) return self.fail(expression.location, error.ForbiddenAllocatorOperation);
         if (self.isGenericFunction(resolution)) {
             if (self.compile_time_function) {
-                if (try self.deferTypeArguments(parameters, expression, resolution.function)) |result| return result;
+                if (try self.deferArguments(parameters, expression, resolution.function, expected)) |result| return result;
             }
             try self.instantiateCall(parameters, expression, resolution.function, expected);
         }
@@ -4259,31 +4272,35 @@ pub const TypeChecker = struct {
         };
     }
 
-    fn deferTypeArguments(
+    fn deferArguments(
         self: *TypeChecker,
         parameters: []const ast.TypedName,
         expression: *ast.Expression,
         template: ast.Resolution.Function,
+        expected: ?ResultExpectation,
     ) TypeError!?types.Type {
         const call = &expression.kind.call;
         const signature = self.extractSignature(.{ .function = template });
-        if (signature.parameters.len != call.arguments.len or signature.declared.len != 0 or signature.inferred_error_set != null) return null;
+        if (signature.parameters.len != call.arguments.len or signature.inferred_error_set != null) return null;
+        const resolver = &self.resolver.?;
         var deferred: ?token.Location = null;
-        for (signature.parameters, call.arguments) |parameter, argument| {
-            if (parameter.kind == .run_time or parameter.kind == .compile_time) continue;
-            if (parameter.kind != .type or argument.value.kind == .inferred_type) return null;
-            if (!self.evaluator.isKnown(argument.value)) deferred = argument.location;
+        for (signature.parameters, call.arguments, 0..) |parameter, argument, position| {
+            if (parameter.kind == .run_time) continue;
+            if (parameter.kind != .type and parameter.kind != .compile_time) return null;
+            if (argument.value.kind == .inferred_type) return null;
+            if (self.evaluator.isKnown(argument.value)) continue;
+            if (parameter.kind == .compile_time and resolver.signatureDependsOnValue(signature, position)) {
+                return self.fail(argument.location, error.RuntimeArgument);
+            }
+            deferred = argument.location;
         }
         const location = deferred orelse return null;
-        const resolver = &self.resolver.?;
         var bounds: std.ArrayList(Bound) = .empty;
         for (signature.parameters, call.arguments, 0..) |parameter, *argument, position| {
             if (argument.name != null) return self.fail(argument.location, error.NamedArgument);
             if (parameter.kind == .run_time) continue;
             if (parameter.kind == .compile_time) {
-                const target = try resolver.resolveParameterType(resolver.context, template, position, bounds.items);
-                if (!isConcreteType(target)) return self.fail(location, error.RuntimeArgument);
-                try bounds.append(self.arena.allocator(), try self.checkKnownArgument(parameters, argument, parameter, target));
+                try bounds.append(self.arena.allocator(), .{ .type = .void, .value = .undefined });
                 continue;
             }
             const supplied = try self.checkTypeArgumentIfKnown(parameters, &argument.value) orelse types.Type{
@@ -4291,10 +4308,21 @@ pub const TypeChecker = struct {
             };
             try bounds.append(self.arena.allocator(), .{ .type = .type, .value = .{ .type = supplied } });
         }
+        try self.inferDeclaredTypes(parameters, expression, template, &bounds, expected);
         const result = try resolver.resolveDeclaredPattern(resolver.context, template, null, bounds.items);
         if (!isConcreteType(result)) return self.fail(location, error.RuntimeArgument);
+        var index: usize = 0;
         for (signature.parameters, call.arguments, 0..) |parameter, *argument, position| {
-            if (parameter.kind != .run_time) continue;
+            if (parameter.kind != .run_time) {
+                if (parameter.kind == .compile_time) {
+                    const target = try resolver.resolveParameterType(resolver.context, template, position, bounds.items);
+                    if (!isConcreteType(target)) return self.fail(location, error.RuntimeArgument);
+                    try self.checkExpression(parameters, &argument.value, target);
+                    bounds.items[index].type = target;
+                }
+                index += 1;
+                continue;
+            }
             const target = try resolver.resolveDeclaredPattern(resolver.context, template, position, bounds.items);
             if (isConcreteType(target)) {
                 try self.checkExpression(parameters, &argument.value, target);
@@ -4302,7 +4330,7 @@ pub const TypeChecker = struct {
                 _ = try self.inferType(parameters, &argument.value);
             }
         }
-        call.deferred = true;
+        call.deferred_bindings = bounds.items;
         return result;
     }
 
@@ -4316,12 +4344,23 @@ pub const TypeChecker = struct {
         var bounds: std.ArrayList(Bound) = .empty;
         var arguments: std.ArrayList(ast.Argument) = .empty;
         try self.bindCallArguments(parameters, expression, template, &bounds, &arguments, expected);
-        const instance = try self.findInstance(expression.location, template, bounds.items);
+        try self.specializeCall(expression, template, bounds.items, arguments.items);
+    }
+
+    fn specializeCall(
+        self: *TypeChecker,
+        expression: *ast.Expression,
+        template: ast.Resolution.Function,
+        bounds: []const Bound,
+        arguments: []ast.Argument,
+    ) TypeError!void {
+        const instance = try self.findInstance(expression.location, template, bounds);
         const call = &expression.kind.call;
         switch (call.callee) {
             inline else => |*name| name.resolution = .{ .function = instance },
         }
-        call.arguments = arguments.items;
+        call.arguments = arguments;
+        call.deferred_bindings = null;
     }
 
     fn bindCallArguments(
@@ -4416,11 +4455,15 @@ pub const TypeChecker = struct {
         try self.checkExpression(parameters, &argument.value, parameter_type);
         if (!self.evaluator.isKnown(argument.value)) return self.fail(argument.location, error.RuntimeArgument);
         const value = try self.evaluateKnownArgument(&argument.value, parameter_type);
-        if (parameter.bound_type) |known| try self.expectBoundType(argument.location, known, value.type);
-        for (parameter.resolved_requirements) |requirement| {
-            if (requirement.arguments.len == 0) try self.expectInstance(argument.location, requirement.typeclass, value.type);
-        }
+        try self.expectBoundValue(argument.location, parameter, value);
         return .{ .type = parameter_type, .value = value };
+    }
+
+    fn expectBoundValue(self: *TypeChecker, location: token.Location, parameter: ast.TypedName, value: Value) TypeError!void {
+        if (parameter.bound_type) |known| try self.expectBoundType(location, known, value.type);
+        for (parameter.resolved_requirements) |requirement| {
+            if (requirement.arguments.len == 0) try self.expectInstance(location, requirement.typeclass, value.type);
+        }
     }
 
     fn expectArgumentRequirements(
@@ -6509,6 +6552,7 @@ const Crossing = struct {
 
 pub const Resolver = struct {
     context: *anyopaque,
+    signatureDependsOnValue: *const fn (signature: ast.FunctionSignature, position: usize) bool,
     resolve: *const fn (context: *anyopaque, function: ast.Resolution.Function) AnalyzeError!void,
     resolveParameterType: *const fn (
         context: *anyopaque,
@@ -25743,6 +25787,113 @@ test "checkBuiltinCall: name reads the current element of an array of types" {
         \\        index += 1
         \\    return u8
     , "const selected: Selected() = true", null);
+}
+
+test "deferred comptime argument: infer the type of an array built by the caller" {
+    try expectTypeBinding(
+        \\fn(type Types) Archetype(comptime components: Types) -> type
+        \\    return struct
+        \\
+        \\fn Selected(type Components) -> type
+        \\    var types: [1]type = undefined
+        \\    types[0] = Components[0]
+        \\    return Archetype(types)
+        \\
+        \\const Expected = Archetype([1]type{ bool })
+    , "const selected: Selected([bool]) = Expected {}", null);
+}
+
+test "deferred comptime argument: later array writes preserve earlier specializations" {
+    try expectTypeBinding(
+        \\fn Archetype(comptime components: [1]type) -> type
+        \\    return struct
+        \\
+        \\fn Check -> type
+        \\    var types: [1]type = undefined
+        \\    types[0] = u8
+        \\    const first = Archetype(types)
+        \\    types[0] = bool
+        \\    const second = Archetype(types)
+        \\    if (first == second) return u8
+        \\    types[0] = u8
+        \\    const repeated = Archetype(types)
+        \\    if (first != repeated) return u8
+        \\    return bool
+    , "const valid: Check() = true", null);
+}
+
+test "deferred comptime argument: specialize scalar values at every call" {
+    try expectTypeBinding(
+        \\fn doubled(comptime number: usize) -> usize = number * 2
+        \\
+        \\fn Check -> type
+        \\    var index: usize = 0
+        \\    while (index < 3)
+        \\        if (doubled(index) != index * 2) return u8
+        \\        index += 1
+        \\    return bool
+    , "const valid: Check() = true", null);
+}
+
+test "deferred comptime argument: a mutable value has a fixed inferred result type" {
+    try expectTypeBinding(
+        \\fn(type T) identity(comptime value: T) -> T = value
+        \\
+        \\fn Check -> type
+        \\    var index: usize = 0
+        \\    index += 1
+        \\    if (identity(index) == 1) return bool
+        \\    return u8
+    , "const valid: Check() = true", null);
+}
+
+test "deferred comptime argument: specialize changing types and values together" {
+    try expectTypeBinding(
+        \\fn rank(type T, comptime position: usize, offset: usize) -> usize
+        \\    if (T == bool) return position + offset
+        \\    return offset
+        \\
+        \\fn Check(type Components) -> type
+        \\    var index: usize = 0
+        \\    while (index < 2)
+        \\        if (rank(Components[index], index, 1) != index + 1) return u8
+        \\        index += 1
+        \\    return bool
+    , "const valid: Check([u8, bool]) = true", null);
+}
+
+test "deferred comptime argument: reject a result type that depends on a mutable value" {
+    try expectTypeBinding(
+        \\fn Make(comptime count: usize) -> [count]bool
+        \\    var values: [count]bool = undefined
+        \\    values[0] = true
+        \\    return values
+        \\
+        \\fn Check -> type
+        \\    var index: usize = 0
+        \\    index += 1
+        \\    const values = Make(index)
+        \\    _ = values
+        \\    return bool
+    , "const T = Check()", error.RuntimeArgument);
+}
+
+test "deferred comptime argument: reject a parameter type that depends on a mutable value" {
+    try expectTypeBinding(
+        \\fn first(comptime count: usize, values: [count]bool) -> bool = values[0]
+        \\
+        \\fn Check -> type
+        \\    var index: usize = 0
+        \\    index += 1
+        \\    if (first(index, [1]bool{ true })) return bool
+        \\    return u8
+    , "const T = Check()", error.RuntimeArgument);
+}
+
+test "deferred comptime argument: reject runtime calls and incorrect argument types" {
+    const definitions = "fn doubled(comptime number: usize) -> usize = number * 2";
+    try expectTypeBinding(definitions, "fn run(number: usize) -> usize = doubled(number)", error.RuntimeArgument);
+    try expectTypeBinding(definitions, "fn Check(value: bool) -> type\n    _ = doubled(value)\n    return bool\nconst T = Check(true)", error.TypeMismatch);
 }
 
 test "deferred type argument: a constrained call checks the selected type" {

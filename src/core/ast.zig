@@ -515,7 +515,7 @@ pub const InferredType = struct {
 
 pub const Call = struct {
     callee: Name,
-    deferred: bool = false,
+    deferred_bindings: ?[]const types.Bound = null,
     pointer_signature: ?*const types.Function = null,
     arguments: []Argument,
     typeclass_arguments: []const types.Argument = &.{},
