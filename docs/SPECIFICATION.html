@@ -1667,7 +1667,7 @@ const number = first(&amp;pair)</code></pre></figure>
 </div>
 <h3 id="section-18-23"><a href="#section-18-23">Functions Returning Types</a><a class="back" href="#chapter-18">Compile-Time Evaluation ↑</a></h3>
 <div class="rules">
-<article class="rule medium" id="rule-18-23" data-line="819"><a class="number" href="#rule-18-23" title="18/23 · Compile-Time Evaluation · Source line 819" aria-label="Rule 18/23">23</a><div class="content"><p>A function returning <code>type</code> can define an unnamed struct with <code>return struct</code> or <code>return inline struct</code>.</p><p>The indented block is omitted when empty.</p></div></article>
+<article class="rule medium" id="rule-18-23" data-line="819"><a class="number" href="#rule-18-23" title="18/23 · Compile-Time Evaluation · Source line 819" aria-label="Rule 18/23">23</a><div class="content"><p>A function returning <code>type</code> can define an unnamed struct with <code>return struct</code> or <code>return inline struct</code>.</p><p>The indented block is omitted when empty.</p><p>The struct can use local types in scope at the return statement.</p></div></article>
 <article class="rule" id="rule-18-24" data-line="820"><a class="number" href="#rule-18-24" title="18/24 · Compile-Time Evaluation · Source line 820" aria-label="Rule 18/24">24</a><div class="content"><p>Repeated calls to the same function with the same arguments give the same unnamed struct type.</p></div></article>
 </div>
 <h3 id="section-18-25"><a href="#section-18-25">Type Constructor Inference</a><a class="back" href="#chapter-18">Compile-Time Evaluation ↑</a></h3>

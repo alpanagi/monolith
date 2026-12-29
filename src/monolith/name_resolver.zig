@@ -4061,6 +4061,7 @@ pub const NameResolver = struct {
             .struct_type => |struct_type| {
                 struct_type.module = self.module_index;
                 struct_type.bindings = self.bindings;
+                try self.captureStructTypes(scope, struct_type);
                 struct_type.prefix = self.owner_name;
             },
             .jump => |statement| {
@@ -4070,6 +4071,25 @@ pub const NameResolver = struct {
             },
             .branching => |statement| try self.resolveDetachedBranching(statement),
         }
+    }
+
+    fn captureStructTypes(self: *NameResolver, scope: Scope, struct_type: *ast.StructType) ResolveError!void {
+        if (scope.locals.len == 0) return;
+        const allocator = self.arena.allocator();
+        var names: std.ArrayList([]const u8) = .empty;
+        try collectStructNames(allocator, &names, struct_type);
+        var local_types: std.ArrayList(ast.StructType.LocalType) = .empty;
+        for (scope.locals) |*local| {
+            if (!containsName(names.items, local.name) or findLocal(scope.locals, local.name) != local) continue;
+            const resolution: ast.Resolution = switch (local.target) {
+                .type => |value_type| .{ .type = value_type },
+                .local, .element => extractLocalResolution(local.*),
+                else => continue,
+            };
+            local.use.used = true;
+            try local_types.append(allocator, .{ .name = local.name, .resolution = resolution });
+        }
+        struct_type.local_types = local_types.items;
     }
 
     fn findLiteralCase(self: *NameResolver, scope: Scope, literal: ast.CompositeLiteral) ResolveError!?ast.PathExpression {
@@ -6584,6 +6604,54 @@ fn collectStatementNames(
     }
 }
 
+fn collectStructNames(allocator: std.mem.Allocator, names: *std.ArrayList([]const u8), struct_type: *const ast.StructType) std.mem.Allocator.Error!void {
+    try collectFieldNames(allocator, names, struct_type.fields);
+    for (struct_type.functions) |function| try collectMethodNames(allocator, names, function.kind.function_definition);
+    for (struct_type.types) |declaration| {
+        switch (declaration.kind) {
+            .struct_definition => |definition| try collectFieldNames(allocator, names, definition.fields),
+            .enum_definition => |definition| for (definition.cases) |case| {
+                if (case.type) |payload| try collectExpressionNames(allocator, names, payload);
+            },
+            .function_definition => |function| try collectMethodNames(allocator, names, function),
+            else => unreachable,
+        }
+    }
+}
+
+fn collectFieldNames(allocator: std.mem.Allocator, names: *std.ArrayList([]const u8), fields: []const ast.Field) std.mem.Allocator.Error!void {
+    for (fields) |field| {
+        try collectExpressionNames(allocator, names, field.type);
+        if (field.default) |value| try collectExpressionNames(allocator, names, value);
+    }
+}
+
+fn collectMethodNames(allocator: std.mem.Allocator, names: *std.ArrayList([]const u8), method: ast.FunctionDefinition) std.mem.Allocator.Error!void {
+    var bound: std.ArrayList([]const u8) = .empty;
+    for (method.signature.parameters) |parameter| {
+        try collectExpressionNames(allocator, names, parameter.type);
+        try bound.append(allocator, parameter.name);
+    }
+    try collectExpressionNames(allocator, names, method.signature.return_type);
+    for (method.body) |statement| {
+        const start = names.items.len;
+        try collectStatementNames(allocator, names, statement);
+        var end = start;
+        for (names.items[start..]) |name| {
+            if (containsName(bound.items, name)) continue;
+            names.items[end] = name;
+            end += 1;
+        }
+        names.shrinkRetainingCapacity(end);
+        switch (statement.kind) {
+            .constant_declaration => |constant| try bound.append(allocator, constant.name),
+            .variable_declaration => |variable| try bound.append(allocator, variable.name),
+            .tuple_declaration => |tuple| for (tuple.names) |element| try bound.append(allocator, element.name),
+            else => {},
+        }
+    }
+}
+
 fn collectFunctionNames(
     allocator: std.mem.Allocator,
     names: *std.ArrayList([]const u8),
@@ -6628,6 +6696,7 @@ fn collectExpressionNames(
             try collectExpressionNames(allocator, names, binary.right.*);
         },
         .composite_literal => |literal| {
+            if (literal.type) |written| try collectExpressionNames(allocator, names, written.*);
             for (literal.elements) |element| try collectExpressionNames(allocator, names, element.value);
         },
         .case_literal => |literal| {
@@ -6659,9 +6728,7 @@ fn collectExpressionNames(
             for (function_type.parameters) |parameter| try collectExpressionNames(allocator, names, parameter);
             try collectExpressionNames(allocator, names, function_type.return_type.*);
         },
-        .struct_type => |struct_type| {
-            for (struct_type.fields) |field| try collectExpressionNames(allocator, names, field.type);
-        },
+        .struct_type => |struct_type| try collectStructNames(allocator, names, struct_type),
         .jump => |statement| switch (statement.kind) {
             .@"return" => |value| if (value) |returned| try collectExpressionNames(allocator, names, returned),
             else => {},

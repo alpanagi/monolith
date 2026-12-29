@@ -765,7 +765,13 @@ pub const StructType = struct {
     types: []Declaration = &.{},
     module: usize = 0,
     bindings: []const Binding = &.{},
+    local_types: []const LocalType = &.{},
     prefix: []const u8 = "",
+
+    pub const LocalType = struct {
+        name: []const u8,
+        resolution: Resolution,
+    };
 };
 
 pub const TypedName = struct {

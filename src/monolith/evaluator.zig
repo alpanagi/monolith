@@ -345,8 +345,20 @@ pub const Evaluator = struct {
     }
 
     fn evaluateStructType(self: *Evaluator, location: token.Location, struct_type: *const ast.StructType) EvaluateError!Value {
-        const created = try self.beginStructType(location, struct_type);
-        try self.preparer.?.finishStruct(self.preparer.?.context, struct_type, created, location);
+        var resolved = struct_type.*;
+        if (struct_type.local_types.len != 0) {
+            const allocator = self.arena.allocator();
+            var bindings: std.ArrayList(ast.Binding) = .empty;
+            try bindings.appendSlice(allocator, struct_type.bindings);
+            for (struct_type.local_types) |local| {
+                const value = try self.readResolution(location, local.resolution);
+                if (value != .type) continue;
+                try bindings.append(allocator, .{ .name = local.name, .target = .{ .type = value.type } });
+            }
+            resolved.bindings = bindings.items;
+        }
+        const created = try self.beginStructType(location, &resolved);
+        try self.preparer.?.finishStruct(self.preparer.?.context, &resolved, created, location);
         return .{ .type = created };
     }
 

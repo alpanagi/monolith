@@ -25771,6 +25771,105 @@ test "checkBuiltinCall: gives the size and the alignment of types as C lays them
     }
 }
 
+test "returned struct: a field and method use a local type alias" {
+    try expectTypeBinding(
+        \\fn Holder(type T) -> type
+        \\    const Pair = [T, bool]
+        \\    return struct
+        \\        items: Pair
+        \\        fn get(self: Self) -> Pair = self.items
+        \\const holder: Holder(u8) = { items = { 1, true } }
+    , "const pair: [u8, bool] = holder.get()", null);
+}
+
+test "returned struct: a method uses a local type in a literal" {
+    try expectTypeBinding(
+        \\fn Holder(type T) -> type
+        \\    const Pair = [T, bool]
+        \\    return struct
+        \\        fn get() -> bool
+        \\            const pair = Pair{ 1, true }
+        \\            return pair[1]
+    , "const flag = Holder(u8)::get()", null);
+    try expectTypeBinding(
+        \\fn Holder(type T) -> type
+        \\    const Pair = [bool, bool]
+        \\    return struct
+        \\        item: T
+        \\        fn get() -> Pair = { true, false }
+    , "const flags = Holder(u8)::get()", null);
+}
+
+test "returned struct: a method parameter does not use a local with the same name" {
+    try expectTypeBinding(
+        \\fn Holder -> type
+        \\    const value = 5u8
+        \\    return struct
+        \\        item: u8
+        \\        fn init(value: u8) -> Self = { item = value }
+    , "const holder = Holder()::init(2)", error.UnusedLocalConstant);
+    try expectTypeBinding(
+        \\fn Holder -> type
+        \\    const Item = bool
+        \\    return struct
+        \\        fn get() -> u8
+        \\            const Item = u8
+        \\            const value: Item = 2
+        \\            return value
+    , "const value = Holder()::get()", error.UnusedLocalConstant);
+}
+
+test "returned struct: an inline struct uses the current local type" {
+    try expectTypeBinding(
+        \\fn Holder(type T) -> type
+        \\    var Item: type = bool
+        \\    Item = T
+        \\    return inline struct
+        \\        item: Item
+    , "const holder: Holder(u8) = { item = 1u8 }", null);
+}
+
+test "returned struct: a nested type uses a local type without capturing values" {
+    try expectTypeBinding(
+        \\fn Holder(type T) -> type
+        \\    const Item = T
+        \\    return struct
+        \\        struct Entry
+        \\            item: Item
+        \\        entry: Entry
+    , "const holder: Holder(u8) = { entry = { item = 1u8 } }", null);
+    try expectTypeBinding(
+        \\fn Holder -> type
+        \\    const count: usize = 2
+        \\    return struct
+        \\        items: [count]u8
+    , "const holder: Holder() = { items = { 1, 2 } }", error.UnknownName);
+}
+
+test "returned struct: fields use the tuple type computed in each call" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &directory.sub_path });
+    var loader = @import("loader.zig").Loader.init(path, "library");
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data =
+        \\import mn
+        \\fn ComponentLists(type T) -> type
+        \\    var types: [2]type = undefined
+        \\    types[0] = T
+        \\    const Lists = mn::reflection::tuple(types[..1])
+        \\    return struct
+        \\        lists: Lists
+        \\const numbers: ComponentLists(u8) = { lists = { 1u8 } }
+        \\const flags: ComponentLists(bool) = { lists = { true } }
+    });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+}
+
 test "integration: reflection::tuple builds a tuple type from a computed slice through the standard library" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
