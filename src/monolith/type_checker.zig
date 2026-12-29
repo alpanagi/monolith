@@ -3838,9 +3838,10 @@ pub const TypeChecker = struct {
             const caller_compile_time = self.compile_time;
             self.compile_time = true;
             defer self.compile_time = caller_compile_time;
-            const target = try self.checkTypeArgument(parameters, type_argument);
             const allocator = self.arena.allocator();
-            expression.kind = .{ .string_literal = try ast.renderQualifiedTypeName(allocator, self.program, target) };
+            if (try self.checkTypeArgumentIfKnown(parameters, type_argument)) |target| {
+                expression.kind = .{ .string_literal = try ast.renderQualifiedTypeName(allocator, self.program, target) };
+            } else if (!self.compile_time_function) return self.fail(type_argument.location, error.CannotEvaluate);
             return self.program.types.readOnlyBytes(allocator);
         }
         const target = try self.checkTypeArgument(parameters, type_argument);
@@ -5548,7 +5549,7 @@ pub const TypeChecker = struct {
         const element_type = switch (try self.inferType(parameters, indexing.value)) {
             .array => |array| try self.checkArrayIndex(parameters, expression, array),
             .tuple => |tuple| element: {
-                const position = try self.checkTupleIndex(parameters, index, tuple);
+                const position = try self.checkTupleIndex(parameters, index, tuple) orelse return self.fail(index.location, error.UnknownTupleIndex);
                 expression.kind.index.position = position;
                 break :element tuple.elements[position];
             },
@@ -5568,11 +5569,16 @@ pub const TypeChecker = struct {
             },
             .type => element: {
                 const value = indexing.value;
-                if (!self.evaluator.isKnown(value.*)) return self.fail(value.location, error.CannotEvaluate);
-                const indexed = (try self.evaluateValue(value)).type;
-                if (indexed != .tuple) return self.fail(value.location, error.NotTupleType);
-                const position = try self.checkTupleIndex(parameters, index, indexed.tuple);
-                expression.kind.index.position = position;
+                if (self.evaluator.isKnown(value.*)) {
+                    const indexed = (try self.evaluateValue(value)).type;
+                    if (indexed != .tuple) return self.fail(value.location, error.NotTupleType);
+                    const position = try self.checkTupleIndex(parameters, index, indexed.tuple);
+                    if (position == null and !self.compile_time_function) return self.fail(index.location, error.UnknownTupleIndex);
+                    expression.kind.index.position = position;
+                } else {
+                    if (!self.compile_time_function) return self.fail(value.location, error.CannotEvaluate);
+                    try self.checkExpression(parameters, index, index_type);
+                }
                 break :element .type;
             },
             .number, .boolean, .void, .@"struct", .@"enum", .optional, .result, .function, .variable, .application => {
@@ -5619,9 +5625,9 @@ pub const TypeChecker = struct {
         parameters: []const ast.TypedName,
         index: *ast.Expression,
         tuple: *const types.Tuple,
-    ) TypeError!u64 {
+    ) TypeError!?u64 {
         try self.checkExpression(parameters, index, .{ .number = .usize });
-        if (!self.evaluator.isKnown(index.*)) return self.fail(index.location, error.UnknownTupleIndex);
+        if (!self.evaluator.isKnown(index.*)) return null;
         const position = (try self.evaluateValue(index)).integer.unsigned;
         if (position >= tuple.elements.len) return self.fail(index.location, error.IndexOutOfRange);
         return @intCast(position);
@@ -25514,6 +25520,21 @@ test "checkBuiltinCall: gives the length of a tuple type and joins tuple types" 
     try std.testing.expectEqual(Value{ .integer = .{ .signed = 9 } }, declarations[4].kind.constant_declaration.known.?.*);
 }
 
+test "checkBuiltinCall: name reads the current element of an array of types" {
+    try expectTypeBinding(
+        \\import mn::reflection
+        \\
+        \\fn Selected -> type
+        \\    const types = [2]type{ u8, bool }
+        \\    var index: usize = 0
+        \\    while (index < 2)
+        \\        const name = reflection::name(types[index])
+        \\        if (name.length == 4) return types[index]
+        \\        index += 1
+        \\    return u8
+    , "const selected: Selected() = true", null);
+}
+
 test "checkBuiltinCall: join reads both mutable tuple types on each iteration" {
     try expectTypeBinding(
         \\import mn
@@ -31672,6 +31693,43 @@ test "checkIndex: gives the type of an element of a tuple type" {
     try std.testing.expectEqual(types.Type.boolean, declarations[1].kind.constant_declaration.known.?.type);
     try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 7 } }, declarations[4].kind.constant_declaration.known.?.*);
     try std.testing.expectEqual(Value{ .boolean = true }, declarations[5].kind.constant_declaration.known.?.*);
+}
+
+test "checkIndex: a mutable index selects a tuple type element during evaluation" {
+    try expectTypeBinding(
+        \\import mn::reflection
+        \\
+        \\fn Selected(type Components) -> type
+        \\    var index: usize = 0
+        \\    index += 1
+        \\    const name = reflection::name(Components[index])
+        \\    if (name.length == 4) return Components[index]
+        \\    return u8
+    , "const selected: Selected([u8, bool]) = true", null);
+}
+
+test "checkIndex: validates the tuple type and bounds during evaluation" {
+    const declarations =
+        \\fn Selected(type Components, offset: usize) -> type
+        \\    var current: type = []
+        \\    current = Components
+        \\    var index: usize = 0
+        \\    index += offset
+        \\    return current[index]
+    ;
+    try expectTypeBinding(declarations, "const selected: Selected([u8, bool], 1) = true", null);
+    try expectTypeBinding(declarations, "const Invalid = Selected([u8, bool], 2)", error.IndexOutOfRange);
+    try expectTypeBinding(declarations, "const Invalid = Selected(bool, 0)", error.NotTupleType);
+}
+
+test "checkIndex: a mutable index cannot select a tuple value in a compile-time function" {
+    try expectTypeBinding(
+        \\fn Selected -> type
+        \\    const values: [type, type] = { u8, bool }
+        \\    var index: usize = 0
+        \\    index += 1
+        \\    return values[index]
+    , "const Result = Selected()", error.UnknownTupleIndex);
 }
 
 test "checkIndex: rejects indexing a type that is not a tuple" {

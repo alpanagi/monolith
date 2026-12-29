@@ -326,7 +326,9 @@ pub const Evaluator = struct {
 
     fn evaluateTypeIndex(self: *Evaluator, indexing: ast.Index) EvaluateError!Value {
         const indexed = (try self.evaluateExpression(indexing.value)).type;
+        if (indexed != .tuple) return self.fail(indexing.value.location, error.NotTupleType);
         const position = try self.expectIndex(indexing.index.location, try self.evaluateExpression(indexing.index));
+        if (position >= indexed.tuple.elements.len) return self.fail(indexing.index.location, error.IndexOutOfRange);
         return .{ .type = indexed.tuple.elements[@intCast(position)] };
     }
 
@@ -603,6 +605,11 @@ pub const Evaluator = struct {
         switch (builtin) {
             .size => return .{ .integer = .{ .unsigned = types.findLayout(target).size } },
             .alignment => return .{ .integer = .{ .unsigned = types.findLayout(target).alignment } },
+            .name => {
+                const allocator = self.arena.allocator();
+                const text = try ast.renderQualifiedTypeName(allocator, self.program, target);
+                return self.makeString(try self.program.types.readOnlyBytes(allocator), text);
+            },
             .length => return .{ .integer = .{ .unsigned = target.tuple.elements.len } },
             .join => {
                 if (target != .tuple) return self.fail(call.arguments[0].value.location, error.NotTupleType);
@@ -619,7 +626,7 @@ pub const Evaluator = struct {
             },
             .cast => return self.castPointer(location, target.pointer, &call.arguments[1].value),
             .is_supported => return .{ .boolean = types.isAtomicType(target) },
-            .some, .panic, .name, .@"align", .@"error", .add_wrapping, .subtract_wrapping, .multiply_wrapping, .allocator => unreachable,
+            .some, .panic, .@"align", .@"error", .add_wrapping, .subtract_wrapping, .multiply_wrapping, .allocator => unreachable,
             .load, .store, .exchange, .exchange_if_equal, .exchange_if_equal_weak, .add, .subtract, .bit_and, .bit_or, .bit_xor => unreachable,
         }
     }
