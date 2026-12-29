@@ -4421,7 +4421,7 @@ pub const Generator = struct {
             .size => try self.generateKnownInteger(writer, .usize, .{ .unsigned = types.findLayout(target).size }),
             .alignment => try self.generateKnownInteger(writer, .usize, .{ .unsigned = types.findLayout(target).alignment }),
             .length => try self.generateKnownInteger(writer, .usize, .{ .unsigned = target.tuple.elements.len }),
-            .join => unreachable,
+            .name, .join => unreachable,
             .convert, .truncate, .cast => {
                 try self.recordType(allocator, reached, target);
                 const value = &call.arguments[1].value;
@@ -6598,7 +6598,7 @@ fn findAtomicFunctionName(builtin: ast.Builtin) []const u8 {
         .bit_and => "atomic_fetch_and_explicit",
         .bit_or => "atomic_fetch_or_explicit",
         .bit_xor => "atomic_fetch_xor_explicit",
-        .some, .panic, .size, .alignment, .convert, .truncate, .cast, .@"align", .length, .join, .@"error" => unreachable,
+        .some, .panic, .size, .alignment, .convert, .truncate, .cast, .@"align", .name, .length, .join, .@"error" => unreachable,
         .add_wrapping, .subtract_wrapping, .multiply_wrapping, .is_supported, .allocator => unreachable,
     };
 }
@@ -26724,6 +26724,88 @@ test "generateConstant: writes the value of a constant with operators at each us
         "#include \"main.h\"\n\nint32_t mn_main_sum() {\n    return (20 + 30);\n}\n\nuint32_t mn_main_bits() {\n    return 16u;\n}\n\nbool mn_main_check() {\n    return true;\n}\n",
         files[1].contents,
     );
+}
+
+test "generateBuiltinCall: reflection names use defining modules and constructor arguments at compile time and run time" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &directory.sub_path });
+    try directory.dir.writeFile(io, .{ .sub_path = "geometry.mn", .data =
+        \\struct Point
+        \\    x: i32
+        \\    enum Axis
+        \\        Horizontal
+        \\        Vertical
+        \\
+    });
+    try directory.dir.writeFile(io, .{ .sub_path = "tags.mn", .data =
+        \\fn Marker(type T) -> type
+        \\    return struct
+        \\
+        \\struct Common
+        \\
+        \\fn Shared(type Components) -> type = Common
+        \\
+        \\fn Choice(type T, number: usize) -> type
+        \\    if (number == 0) return T
+        \\    return struct
+        \\
+        \\fn Buffer(type T, comptime capacity: usize) -> type
+        \\    return struct
+        \\        storage: [capacity]T
+        \\        struct Index
+        \\
+    });
+    try directory.dir.writeFile(io, .{ .sub_path = "main.mn", .data =
+        \\import mn
+        \\import mn::container::ArrayList
+        \\import mn::memory
+        \\import mn::reflection
+        \\import geometry::Point as Position
+        \\import tags::{ Marker, Buffer, Shared, Choice }
+        \\
+        \\const position_name = mn::reflection::name(Position)
+        \\
+        \\fn check(actual: const(*[]u8), expected: const(*[]u8))
+        \\    if (!memory::equal(actual, expected)) mn::panic(actual)
+        \\
+        \\fn describe(type T) -> const(*[]u8) = reflection::name(T)
+        \\
+        \\fn main
+        \\    check(position_name, "geometry::Point")
+        \\    check(reflection::name(u8), "u8")
+        \\    check(reflection::name(*Position), "*geometry::Point")
+        \\    check(reflection::name(Position::Axis), "geometry::Point::Axis")
+        \\    check(describe(Marker(u8)), "tags::Marker(u8)")
+        \\    check(describe(Marker(u16)), "tags::Marker(u16)")
+        \\    check(describe(Marker([Position, u8])), "tags::Marker([geometry::Point, u8])")
+        \\    check(describe(Marker([u8, Position])), "tags::Marker([u8, geometry::Point])")
+        \\    check(describe(Shared([Position, u8])), "tags::Common")
+        \\    check(describe(Shared([u8, Position])), "tags::Common")
+        \\    check(describe(Choice(Position, 0)), "geometry::Point")
+        \\    check(describe(Choice(Position, 2)), "tags::Choice(geometry::Point, 2)")
+        \\    check(reflection::name(ArrayList(Position)), "mn::container::ArrayList(geometry::Point)")
+        \\    check(reflection::name(Buffer(Position, 4)), "tags::Buffer(geometry::Point, 4)")
+        \\    check(reflection::name(Buffer(Position, 4)::Index), "tags::Buffer(geometry::Point, 4)::Index")
+        \\    check(reflection::name([?const(*[]Position), [3]bool]), "[?const(*[]geometry::Point), [3]bool]")
+        \\    check(reflection::name(*fn(Position) -> u8), "*fn(geometry::Point) -> u8")
+        \\
+    });
+    var loader = @import("monolith").Loader.init(path, "library");
+    try loader.loadMainModule(&arena, io, "main");
+    var registry: types.Registry = .{};
+    var analyzer = @import("monolith").Analyzer.init(&arena, io, &loader, &registry);
+    var generator = Generator.init(try analyzer.analyze());
+    const output = try std.fs.path.join(allocator, &.{ path, "build" });
+    try generator.generate(allocator, io, "generators/c", output);
+    const executable = try std.fs.path.join(allocator, &.{ output, "main" });
+    const result = try std.process.run(allocator, io, .{ .argv = &.{executable} });
+    try std.testing.expectEqualStrings("", result.stderr);
+    try std.testing.expectEqual(0, result.term.exited);
 }
 
 test "generateBuiltinCall: writes sizes and alignments as constants and conversions as casts" {

@@ -1512,3 +1512,19 @@ Result
 ```mn
 [u8, bool]
 ```
+
+### 18/31 Fully qualified type names
+
+Example
+
+```mn
+import geometry::Point as Position
+
+mn::reflection::name(*Position)
+```
+
+Result
+
+```mn
+"*geometry::Point"
+```

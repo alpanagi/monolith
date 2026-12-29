@@ -617,7 +617,7 @@ pub const Evaluator = struct {
             },
             .cast => return self.castPointer(location, target.pointer, &call.arguments[1].value),
             .is_supported => return .{ .boolean = types.isAtomicType(target) },
-            .some, .panic, .@"align", .@"error", .add_wrapping, .subtract_wrapping, .multiply_wrapping, .allocator => unreachable,
+            .some, .panic, .name, .@"align", .@"error", .add_wrapping, .subtract_wrapping, .multiply_wrapping, .allocator => unreachable,
             .load, .store, .exchange, .exchange_if_equal, .exchange_if_equal_weak, .add, .subtract, .bit_and, .bit_or, .bit_xor => unreachable,
         }
     }
@@ -1126,7 +1126,7 @@ pub const Evaluator = struct {
         const origin = result.type.@"struct".origin orelse return;
         if (std.mem.findScalar(*types.Origin, created, origin) == null) return;
         const preparer = self.preparer orelse return;
-        origin.* = (try preparer.findOrigin(preparer.context, function)) orelse return;
+        origin.* = try preparer.findOrigin(preparer.context, function, self.frame.?.parameters);
     }
 
     fn findPending(self: *const Evaluator, function: ast.Resolution.Function, arguments: []const Value) ?types.Type {
@@ -1616,7 +1616,7 @@ pub const Preparer = struct {
     context: *anyopaque,
     prepare: *const fn (context: *anyopaque, function: ast.Resolution.Function) AnalyzeError!void,
     beginStruct: *const fn (context: *anyopaque, struct_type: *const ast.StructType) AnalyzeError!types.Type,
-    findOrigin: *const fn (context: *anyopaque, function: ast.Resolution.Function) AnalyzeError!?types.Origin,
+    findOrigin: *const fn (context: *anyopaque, function: ast.Resolution.Function, parameters: []const Value) AnalyzeError!types.Origin,
     finishStruct: *const fn (
         context: *anyopaque,
         struct_type: *const ast.StructType,

@@ -74,6 +74,11 @@ pub const Case = struct {
 };
 
 pub const Origin = struct {
+    call: ?struct {
+        function: ast.Resolution.Function,
+        bindings: []const Bound = &.{},
+        parameters: []const Value,
+    } = null,
     function: ?ast.Resolution.Function = null,
     arguments: []const Type = &.{},
     mixed_application: ?*const Application = null,

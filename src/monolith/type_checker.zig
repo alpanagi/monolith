@@ -3025,13 +3025,18 @@ pub const TypeChecker = struct {
         return created;
     }
 
-    fn findOriginForEvaluator(context: *anyopaque, function: ast.Resolution.Function) AnalyzeError!?types.Origin {
+    fn findOriginForEvaluator(context: *anyopaque, function: ast.Resolution.Function, parameters: []const Value) AnalyzeError!types.Origin {
         const self: *TypeChecker = @ptrCast(@alignCast(context));
         const instance = for (self.instances.items) |instance| {
             if (std.meta.eql(instance.function, function)) break instance;
-        } else return null;
+        } else return .{ .call = .{ .function = function, .parameters = parameters } };
         const allocator = self.arena.allocator();
         const signature = self.extractSignature(.{ .function = instance.template });
+        var origin: types.Origin = .{ .call = .{
+            .function = instance.template,
+            .bindings = instance.arguments,
+            .parameters = parameters,
+        } };
         const positional = signature.declared.len == 0 and signature.parameters.len == instance.arguments.len;
         const arguments = try allocator.alloc(types.Type, instance.arguments.len);
         var values: std.ArrayList(types.ValuePattern) = .empty;
@@ -3041,15 +3046,17 @@ pub const TypeChecker = struct {
                 try values.append(allocator, .{ .known = argument });
                 continue;
             }
-            if (argument.value != .type) return null;
+            if (argument.value != .type) return origin;
             arguments[count] = argument.value.type;
             count += 1;
         }
         if (count != arguments.len) {
-            const application = try self.program.types.addMixedApplication(allocator, .{ .function = instance.template }, arguments[0..count], values.items);
-            return .{ .mixed_application = application };
+            origin.mixed_application = try self.program.types.addMixedApplication(allocator, .{ .function = instance.template }, arguments[0..count], values.items);
+        } else {
+            origin.function = instance.template;
+            origin.arguments = arguments;
         }
-        return .{ .function = instance.template, .arguments = arguments };
+        return origin;
     }
 
     fn finishStructForEvaluator(
@@ -3777,7 +3784,7 @@ pub const TypeChecker = struct {
         const arguments = expression.kind.call.arguments;
         const count: usize = switch (builtin) {
             .allocator => 0,
-            .some, .panic, .size, .alignment, .length, .@"error", .is_supported => 1,
+            .some, .panic, .size, .alignment, .name, .length, .@"error", .is_supported => 1,
             .convert, .truncate, .cast, .@"align", .join, .add_wrapping, .subtract_wrapping, .multiply_wrapping, .load => 2,
             .store, .exchange, .add, .subtract, .bit_and, .bit_or, .bit_xor => 3,
             .exchange_if_equal, .exchange_if_equal_weak => 5,
@@ -3809,6 +3816,15 @@ pub const TypeChecker = struct {
         if (ast.isAtomicOperation(builtin)) return self.checkAtomicOperation(parameters, expression, builtin);
         const type_argument = &arguments[0].value;
         if (type_argument.kind == .inferred_type) try self.fillBuiltinTypeArgument(type_argument, builtin);
+        if (builtin == .name) {
+            const caller_compile_time = self.compile_time;
+            self.compile_time = true;
+            defer self.compile_time = caller_compile_time;
+            const target = try self.checkTypeArgument(parameters, type_argument);
+            const allocator = self.arena.allocator();
+            expression.kind = .{ .string_literal = try ast.renderQualifiedTypeName(allocator, self.program, target) };
+            return self.program.types.readOnlyBytes(allocator);
+        }
         const target = try self.checkTypeArgument(parameters, type_argument);
         switch (builtin) {
             .length => {
@@ -3852,7 +3868,7 @@ pub const TypeChecker = struct {
                 return target;
             },
             .is_supported => return .boolean,
-            .some, .panic, .@"align", .@"error", .add_wrapping, .subtract_wrapping, .multiply_wrapping, .allocator => unreachable,
+            .some, .panic, .name, .@"align", .@"error", .add_wrapping, .subtract_wrapping, .multiply_wrapping, .allocator => unreachable,
             .load, .store, .exchange, .exchange_if_equal, .exchange_if_equal_weak, .add, .subtract, .bit_and, .bit_or, .bit_xor => unreachable,
         }
     }

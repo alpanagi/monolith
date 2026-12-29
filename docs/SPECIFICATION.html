@@ -191,7 +191,7 @@ footer .back { color: #86e3cf }
 
 <header>
 <div class="identity"><p>Language specification</p><h1>Monolith <span>0.1.0 review</span></h1></div>
-<div class="totals"><div><b>18</b> chapters</div><div><b>456</b> rules</div></div>
+<div class="totals"><div><b>18</b> chapters</div><div><b>457</b> rules</div></div>
 <svg aria-hidden="true" viewBox="-145 -42 290 156" preserveAspectRatio="xMidYMid slice">
 
 <path d="M-424 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
@@ -261,7 +261,7 @@ footer .back { color: #86e3cf }
 <a href="#chapter-15" class="purple"><b>15</b><span>Privacy</span><i style="--share: 7.22%"></i><strong>7</strong></a>
 <a href="#chapter-16" class="orange"><b>16</b><span>Typeclasses</span><i style="--share: 42.27%"></i><strong>41</strong></a>
 <a href="#chapter-17" class="cyan"><b>17</b><span>Allocators</span><i style="--share: 10.31%"></i><strong>10</strong></a>
-<a href="#chapter-18" class="rose"><b>18</b><span>Compile-Time Evaluation</span><i style="--share: 30.93%"></i><strong>30</strong></a>
+<a href="#chapter-18" class="rose"><b>18</b><span>Compile-Time Evaluation</span><i style="--share: 31.96%"></i><strong>31</strong></a>
 </div>
 </nav>
 <main>
@@ -1564,7 +1564,7 @@ _ = try memory::allocate(u8, 8)</code></pre></figure>
 </div>
 </section>
 <section class="chapter rose" id="chapter-18" aria-labelledby="title-18">
-<div class="heading"><span class="badge">18</span><h2 id="title-18">Compile-Time Evaluation</h2><p>30 rules</p><a class="back" href="#chapters">Chapters ↑</a></div>
+<div class="heading"><span class="badge">18</span><h2 id="title-18">Compile-Time Evaluation</h2><p>31 rules</p><a class="back" href="#chapters">Chapters ↑</a></div>
 <h3 id="section-18-1"><a href="#section-18-1">Compile-Time Values</a><a class="back" href="#chapter-18">Compile-Time Evaluation ↑</a></h3>
 <div class="rules">
 <article class="rule medium" id="rule-18-1" data-line="776"><a class="number" href="#rule-18-1" title="18/01 · Compile-Time Evaluation · Source line 776" aria-label="Rule 18/01">01</a><div class="content"><p>Literals, types and <code>comptime</code> arguments are known at compile time. Expressions computed entirely from known values are also known at compile time.</p></div></article>
@@ -1722,6 +1722,12 @@ Box(_, bool)::make(5u8, true)</code></pre></figure>
 <article class="rule illustrated" id="rule-18-30" style="--example-width: 39ch" data-line="832"><a class="number" href="#rule-18-30" title="18/30 · Compile-Time Evaluation · Source line 832" aria-label="Rule 18/30">30</a><div class="content"><p><code>mn::reflection::join(A, B)</code> returns the tuple type containing the elements of <code>A</code> followed by those of <code>B</code>.</p></div><div class="example">
 <figure><figcaption>Expression</figcaption><pre><code>mn::reflection::join([u8], [bool])</code></pre></figure>
 <figure><figcaption>Result</figcaption><pre><code>[u8, bool]</code></pre></figure>
+</div></article>
+<article class="rule illustrated" id="rule-18-31" style="--example-width: 39ch" data-line="833"><a class="number" href="#rule-18-31" title="18/31 · Compile-Time Evaluation · Source line 833" aria-label="Rule 18/31">31</a><div class="content"><p><code>mn::reflection::name(T)</code> returns the fully qualified name of <code>T</code> as a <code>const(*[]u8)</code> known at compile time. For an unnamed struct, the name includes the constructor and its arguments.</p></div><div class="example">
+<figure><figcaption>Example</figcaption><pre><code>import geometry::Point as Position
+
+mn::reflection::name(*Position)</code></pre></figure>
+<figure><figcaption>Result</figcaption><pre><code>"*geometry::Point"</code></pre></figure>
 </div></article>
 </div>
 </section>

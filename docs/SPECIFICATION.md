@@ -830,3 +830,4 @@
 - `mn::size(T)` and `mn::alignment(T)` return the size and alignment of `T` in bytes as `usize` values.
 - `mn::reflection::length(T)` returns the number of elements in tuple type `T` as a `usize`.
 - `mn::reflection::join(A, B)` returns the tuple type containing the elements of `A` followed by those of `B`.
+- `mn::reflection::name(T)` returns the fully qualified name of `T` as a `const(*[]u8)` known at compile time. For an unnamed struct, the name includes the constructor and its arguments.

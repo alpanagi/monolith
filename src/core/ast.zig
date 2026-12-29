@@ -623,6 +623,7 @@ pub const Builtin = enum {
     truncate,
     cast,
     @"align",
+    name,
     length,
     join,
     @"error",
@@ -1244,33 +1245,126 @@ pub fn renderName(name: []const u8) []const u8 {
 }
 
 pub fn renderTypeName(allocator: std.mem.Allocator, modules: []const Module, value_type: types.Type) std.mem.Allocator.Error![]const u8 {
-    return switch (value_type) {
-        .number => |number| @tagName(number),
-        .boolean => "bool",
-        .void => "void",
-        .type => "type",
-        .@"struct" => |struct_type| name: {
-            const origin = struct_type.origin orelse break :name struct_type.name;
-            const function = origin.function orelse break :name struct_type.name;
-            const name = extractFunctionSignature(findDeclaration(modules[function.module], function.declaration).*).name;
-            var arguments: std.ArrayList([]const u8) = .empty;
-            for (origin.arguments) |argument| try arguments.append(allocator, try renderTypeName(allocator, modules, argument));
-            break :name std.fmt.allocPrint(allocator, "{s}({s})", .{ name, try std.mem.join(allocator, ", ", arguments.items) });
-        },
-        .@"enum" => |enumeration| enumeration.name,
-        .array => |array| std.fmt.allocPrint(allocator, "[{d}]{s}", .{ array.length, try renderTypeName(allocator, modules, array.element) }),
-        .slice => |slice| renderPointer(allocator, .slice, slice.constant, try renderTypeName(allocator, modules, slice.element)),
-        .pointer => |pointer| renderPointer(allocator, if (pointer.many) .many else .one, pointer.constant, try renderTypeName(allocator, modules, pointer.target)),
-        .optional => |optional| std.fmt.allocPrint(allocator, "?{s}", .{try renderTypeName(allocator, modules, optional.child)}),
-        .result => |result| std.fmt.allocPrint(allocator, "{s}!{s}", .{ result.error_set.name, try renderTypeName(allocator, modules, result.value) }),
-        .tuple => |tuple| name: {
-            var elements: std.ArrayList([]const u8) = .empty;
-            for (tuple.elements) |element| try elements.append(allocator, try renderTypeName(allocator, modules, element));
-            break :name std.fmt.allocPrint(allocator, "[{s}]", .{try std.mem.join(allocator, ", ", elements.items)});
-        },
-        .function, .variable, .application => "the type",
-    };
+    const renderer: TypeName = .{ .allocator = allocator, .modules = modules };
+    return renderer.render(value_type);
 }
+
+pub fn renderQualifiedTypeName(allocator: std.mem.Allocator, program: Program, value_type: types.Type) std.mem.Allocator.Error![]const u8 {
+    const renderer: TypeName = .{ .allocator = allocator, .modules = program.modules, .registry = program.types };
+    return renderer.render(value_type);
+}
+
+const TypeName = struct {
+    allocator: std.mem.Allocator,
+    modules: []const Module,
+    registry: ?*const types.Registry = null,
+
+    const Error = std.mem.Allocator.Error;
+
+    fn render(self: TypeName, value_type: types.Type) Error![]const u8 {
+        return switch (value_type) {
+            .number => |number| @tagName(number),
+            .boolean => "bool",
+            .void => "void",
+            .type => "type",
+            .@"struct" => |structure| self.renderStruct(structure),
+            .@"enum" => |enumeration| self.renderEnum(enumeration),
+            .array => |array| std.fmt.allocPrint(self.allocator, "[{d}]{s}", .{ array.length, try self.render(array.element) }),
+            .slice => |slice| renderPointer(self.allocator, .slice, slice.constant, try self.render(slice.element)),
+            .pointer => |pointer| renderPointer(self.allocator, if (pointer.many) .many else .one, pointer.constant, try self.render(pointer.target)),
+            .optional => |optional| std.fmt.allocPrint(self.allocator, "?{s}", .{try self.render(optional.child)}),
+            .result => |result| std.fmt.allocPrint(self.allocator, "{s}!{s}", .{ try self.renderEnum(result.error_set), try self.render(result.value) }),
+            .tuple => |tuple| std.fmt.allocPrint(self.allocator, "[{s}]", .{try self.renderList(tuple.elements)}),
+            .function => |function| if (self.registry == null) "the type" else std.fmt.allocPrint(self.allocator, "fn({s}) -> {s}", .{ try self.renderList(function.parameters), try self.render(function.return_type) }),
+            .variable, .application => "the type",
+        };
+    }
+
+    fn renderList(self: TypeName, elements: []const types.Type) Error![]const u8 {
+        const names = try self.allocator.alloc([]const u8, elements.len);
+        for (elements, names) |element, *name| name.* = try self.render(element);
+        return std.mem.join(self.allocator, ", ", names);
+    }
+
+    fn declared(self: TypeName, module: usize, name: []const u8) Error![]const u8 {
+        const registry = self.registry orelse return name;
+        if (std.mem.indexOf(u8, name, "::")) |separator| {
+            for (registry.entries.items) |entry| {
+                if (entry != .@"struct") continue;
+                const parent = entry.@"struct";
+                if (parent.origin == null or parent.module != module or !std.mem.eql(u8, parent.name, name[0..separator])) continue;
+                return std.mem.concat(self.allocator, u8, &.{ try self.renderStruct(parent), name[separator..] });
+            }
+        }
+        const path = try renderPath(self.allocator, self.modules[module].path);
+        return std.mem.concat(self.allocator, u8, &.{ path, "::", name });
+    }
+
+    fn renderStruct(self: TypeName, structure: types.Struct) Error![]const u8 {
+        const origin = structure.origin orelse return self.declared(structure.module, structure.name);
+        if (self.registry != null) {
+            if (origin.call) |call| {
+                const signature = extractFunctionSignature(findDeclaration(self.modules[call.function.module], call.function.declaration).*);
+                const arguments = try self.allocator.alloc([]const u8, signature.parameters.len);
+                var bindings = call.bindings;
+                var parameters = call.parameters;
+                for (signature.parameters, arguments) |parameter, *name| {
+                    switch (parameter.kind) {
+                        .type, .compile_time => name.* = try self.renderValue(bindings[0].value),
+                        .run_time, .any, .implicit => {
+                            name.* = try self.renderValue(parameters[0]);
+                            parameters = parameters[1..];
+                        },
+                    }
+                    if (parameter.kind != .run_time) bindings = bindings[1..];
+                }
+                return std.fmt.allocPrint(self.allocator, "{s}({s})", .{ try self.functionName(call.function), try std.mem.join(self.allocator, ", ", arguments) });
+            }
+        }
+        const function = origin.function orelse return self.declared(structure.module, structure.name);
+        return std.fmt.allocPrint(self.allocator, "{s}({s})", .{ try self.functionName(function), try self.renderList(origin.arguments) });
+    }
+
+    fn functionName(self: TypeName, function: Resolution.Function) Error![]const u8 {
+        const signature = extractFunctionSignature(findDeclaration(self.modules[function.module], function.declaration).*);
+        if (self.registry != null) {
+            if (signature.receiver) |receiver| {
+                if (receiver.denoted) |owner| return std.mem.concat(self.allocator, u8, &.{ try self.render(owner), "::", signature.name });
+            }
+        }
+        return self.declared(function.module, signature.name);
+    }
+
+    fn renderEnum(self: TypeName, enumeration: *const types.Enum) Error![]const u8 {
+        if (self.registry == null or enumeration.parts.len <= 1) return self.declared(enumeration.module, enumeration.name);
+        const names = try self.allocator.alloc([]const u8, enumeration.parts.len);
+        for (enumeration.parts, names) |part, *name| name.* = try self.declared(part.module, part.name);
+        return std.mem.join(self.allocator, " || ", names);
+    }
+
+    fn renderValue(self: TypeName, value: Value) Error![]const u8 {
+        return switch (value) {
+            .type => |argument| self.render(argument),
+            .integer => |integer| switch (integer) {
+                inline else => |number| std.fmt.allocPrint(self.allocator, "{d}", .{number}),
+            },
+            .float => |number| std.fmt.allocPrint(self.allocator, "{d}", .{number}),
+            .boolean => |boolean| if (boolean) "true" else "false",
+            .void => "void",
+            .undefined => "undefined",
+            .optional => |optional| if (optional) |child| std.fmt.allocPrint(self.allocator, "some({s})", .{try self.renderValue(child.*)}) else "null",
+            .function => |function| std.mem.concat(self.allocator, u8, &.{ "&", try self.functionName(function) }),
+            .enumeration, .failure => |enumeration| std.mem.concat(self.allocator, u8, &.{ try self.renderEnum(enumeration.case.declaring), "::", enumeration.case.name }),
+            .aggregate, .slice => {
+                const elements = if (value == .aggregate) value.aggregate else Value.findSliceElements(value.slice);
+                const names = try self.allocator.alloc([]const u8, elements.len);
+                for (elements, names) |element, *name| name.* = try self.renderValue(element);
+                return std.fmt.allocPrint(self.allocator, "{{{s}}}", .{try std.mem.join(self.allocator, ", ", names)});
+            },
+            .pointer, .many => "_",
+        };
+    }
+};
 
 fn renderPointer(allocator: std.mem.Allocator, form: PointerForm, constant: bool, target: []const u8) std.mem.Allocator.Error![]const u8 {
     const prefix = switch (form) {
@@ -2000,7 +2094,7 @@ pub fn findWrappingOperator(builtin: Builtin) ?BinaryOperator {
         .add_wrapping => .add,
         .subtract_wrapping => .subtract,
         .multiply_wrapping => .multiply,
-        .some, .panic, .size, .alignment, .convert, .truncate, .cast, .@"align", .length, .join, .@"error", .is_supported, .allocator => null,
+        .some, .panic, .size, .alignment, .convert, .truncate, .cast, .@"align", .name, .length, .join, .@"error", .is_supported, .allocator => null,
         .load, .store, .exchange, .exchange_if_equal, .exchange_if_equal_weak, .add, .subtract, .bit_and, .bit_or, .bit_xor => null,
     };
 }
@@ -2008,7 +2102,7 @@ pub fn findWrappingOperator(builtin: Builtin) ?BinaryOperator {
 pub fn isAtomicOperation(builtin: Builtin) bool {
     return switch (builtin) {
         .load, .store, .exchange, .exchange_if_equal, .exchange_if_equal_weak, .add, .subtract, .bit_and, .bit_or, .bit_xor => true,
-        .some, .panic, .size, .alignment, .convert, .truncate, .cast, .@"align", .length, .join, .@"error" => false,
+        .some, .panic, .size, .alignment, .convert, .truncate, .cast, .@"align", .name, .length, .join, .@"error" => false,
         .add_wrapping, .subtract_wrapping, .multiply_wrapping, .is_supported, .allocator => false,
     };
 }
