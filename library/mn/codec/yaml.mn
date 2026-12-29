@@ -31,7 +31,22 @@ fn YamlEncoder(type W: Writer) -> type
         private pending: ArrayList(u8)
         private is_line_open: bool
 
-        fn init(writer: *W) -> Self = { writer = writer, document = { kind = ::Document, remaining = 1, indentation = 0, place = ::Document, is_empty = false, is_value_next = false, budget = null }, frames = ::init(), pending = ::init(), is_line_open = false }
+        fn init(writer: *W) -> Self
+            return {
+                writer = writer,
+                document = {
+                    kind = ::Document,
+                    remaining = mn::some(1),
+                    indentation = 0,
+                    place = ::Document,
+                    is_empty = false,
+                    is_value_next = false,
+                    budget = null,
+                },
+                frames = ::init(),
+                pending = ::init(),
+                is_line_open = false,
+            }
 
 
         private fn write_number(self: *Self, type T, value: T) -> !void
@@ -88,10 +103,10 @@ fn YamlEncoder(type W: Writer) -> type
             if ((frame.remaining orelse 1) == 0 or (frame.budget orelse 1) == 0) return Error::ExtraPart
             if (frame.kind == ::Structure and !frame.is_value_next) return Error::ExtraPart
             if (frame.kind == ::Mapping and !frame.is_value_next and !is_scalar) return Error::KeyNotScalar
-            if (frame.budget as budget) frame.budget = budget - 1
+            if (frame.budget as *budget) budget.* -= 1
             try self.write_opening(frame)
             if frame.kind == ::Document
-                frame.remaining = 0
+                frame.remaining = mn::some(0)
                 return ::Document
             if frame.kind == ::Sequence
                 try self.write_indentation(frame.indentation)
@@ -134,7 +149,7 @@ fn YamlEncoder(type W: Writer) -> type
         private fn open_value(self: *Self) -> Mark
             const frame = self.find_top()
             const mark: Mark = { depth = self.frames.length(), saved = frame.budget, allowed = find_allowance(frame.budget) }
-            frame.budget = mark.allowed
+            frame.budget = mn::some(mark.allowed)
             return mark
 
 
@@ -159,51 +174,51 @@ fn YamlEncoder(type W: Writer) -> type
 
 instance(type W: Writer) Encoder(YamlEncoder(W))
 
-    fn i8(self: *Self, value: i8) -> !void = self.write_number(i128, mn::convert(i128, value))
-    fn i16(self: *Self, value: i16) -> !void = self.write_number(i128, mn::convert(i128, value))
-    fn i32(self: *Self, value: i32) -> !void = self.write_number(i128, mn::convert(i128, value))
-    fn i64(self: *Self, value: i64) -> !void = self.write_number(i128, mn::convert(i128, value))
-    fn i128(self: *Self, value: i128) -> !void = self.write_number(i128, mn::convert(i128, value))
-    fn isize(self: *Self, value: isize) -> !void = self.write_number(i128, mn::convert(i128, value))
-    fn u8(self: *Self, value: u8) -> !void = self.write_number(u128, mn::convert(u128, value))
-    fn u16(self: *Self, value: u16) -> !void = self.write_number(u128, mn::convert(u128, value))
-    fn u32(self: *Self, value: u32) -> !void = self.write_number(u128, mn::convert(u128, value))
-    fn u64(self: *Self, value: u64) -> !void = self.write_number(u128, mn::convert(u128, value))
-    fn u128(self: *Self, value: u128) -> !void = self.write_number(u128, mn::convert(u128, value))
-    fn usize(self: *Self, value: usize) -> !void = self.write_number(u128, mn::convert(u128, value))
-    fn f16(self: *Self, value: f16) -> !void = self.write_float(f16, value)
-    fn f32(self: *Self, value: f32) -> !void = self.write_float(f32, value)
-    fn f64(self: *Self, value: f64) -> !void = self.write_float(f64, value)
-    fn f128(self: *Self, value: f128) -> !void = self.write_float(f128, value)
-    fn bool(self: *Self, value: bool) -> !void = self.write_scalar(if (value) "true" else "false", false)
-    fn byte_slice(self: *Self, value: const(*[]u8)) -> !void = self.write_scalar(value, true)
-    fn absent(self: *Self) -> !void = self.write_scalar("null", false)
-    fn present(_: *Self) -> !void = noop
-    fn begin_sequence(self: *Self) -> !void = self.begin_collection(::Sequence)
-    fn end_sequence(self: *Self) -> !void = self.end_collection(::Sequence)
-    fn begin_map(self: *Self) -> !void = self.begin_collection(::Mapping)
-    fn end_map(self: *Self) -> !void = self.end_collection(::Mapping)
-    fn begin_structure(self: *Self) -> !void = self.begin_collection(::Structure)
-    fn end_structure(self: *Self) -> !void = self.end_collection(::Structure)
+    fn i8(self: *YamlEncoder(W), value: i8) -> !void = self.write_number(i128, mn::convert(i128, value))
+    fn i16(self: *YamlEncoder(W), value: i16) -> !void = self.write_number(i128, mn::convert(i128, value))
+    fn i32(self: *YamlEncoder(W), value: i32) -> !void = self.write_number(i128, mn::convert(i128, value))
+    fn i64(self: *YamlEncoder(W), value: i64) -> !void = self.write_number(i128, mn::convert(i128, value))
+    fn i128(self: *YamlEncoder(W), value: i128) -> !void = self.write_number(i128, mn::convert(i128, value))
+    fn isize(self: *YamlEncoder(W), value: isize) -> !void = self.write_number(i128, mn::convert(i128, value))
+    fn u8(self: *YamlEncoder(W), value: u8) -> !void = self.write_number(u128, mn::convert(u128, value))
+    fn u16(self: *YamlEncoder(W), value: u16) -> !void = self.write_number(u128, mn::convert(u128, value))
+    fn u32(self: *YamlEncoder(W), value: u32) -> !void = self.write_number(u128, mn::convert(u128, value))
+    fn u64(self: *YamlEncoder(W), value: u64) -> !void = self.write_number(u128, mn::convert(u128, value))
+    fn u128(self: *YamlEncoder(W), value: u128) -> !void = self.write_number(u128, mn::convert(u128, value))
+    fn usize(self: *YamlEncoder(W), value: usize) -> !void = self.write_number(u128, mn::convert(u128, value))
+    fn f16(self: *YamlEncoder(W), value: f16) -> !void = self.write_float(f16, value)
+    fn f32(self: *YamlEncoder(W), value: f32) -> !void = self.write_float(f32, value)
+    fn f64(self: *YamlEncoder(W), value: f64) -> !void = self.write_float(f64, value)
+    fn f128(self: *YamlEncoder(W), value: f128) -> !void = self.write_float(f128, value)
+    fn bool(self: *YamlEncoder(W), value: bool) -> !void = self.write_scalar(if (value) "true" else "false", false)
+    fn byte_slice(self: *YamlEncoder(W), value: const(*[]u8)) -> !void = self.write_scalar(value, true)
+    fn absent(self: *YamlEncoder(W)) -> !void = self.write_scalar("null", false)
+    fn present(_: *YamlEncoder(W)) -> !void = noop
+    fn begin_sequence(self: *YamlEncoder(W)) -> !void = self.begin_collection(::Sequence)
+    fn end_sequence(self: *YamlEncoder(W)) -> !void = self.end_collection(::Sequence)
+    fn begin_map(self: *YamlEncoder(W)) -> !void = self.begin_collection(::Mapping)
+    fn end_map(self: *YamlEncoder(W)) -> !void = self.end_collection(::Mapping)
+    fn begin_structure(self: *YamlEncoder(W)) -> !void = self.begin_collection(::Structure)
+    fn end_structure(self: *YamlEncoder(W)) -> !void = self.end_collection(::Structure)
 
 
-    fn field(self: *Self, name: const(*[]u8)) -> !void
+    fn field(self: *YamlEncoder(W), name: const(*[]u8)) -> !void
         const frame = self.find_top()
         if (frame.kind != ::Structure) return Error::ExtraPart
         if (frame.is_value_next) return Error::MissingPart
         try self.write_opening(frame)
         try self.write_indentation(frame.indentation)
-        try write_text(&self.pending, name)
-        try self.pending.write(":")
+        try write_text(&self.private.pending, name)
+        try self.private.pending.write(":")
         frame.is_value_next = true
 
 
-    fn begin_tuple(self: *Self) -> !void = self.begin_collection(::Sequence)
-    fn end_tuple(self: *Self) -> !void = self.end_collection(::Sequence)
-    fn variant(self: *Self, name: const(*[]u8), _: usize) -> !void = self.write_scalar(name, true)
+    fn begin_tuple(self: *YamlEncoder(W)) -> !void = self.begin_collection(::Sequence)
+    fn end_tuple(self: *YamlEncoder(W)) -> !void = self.end_collection(::Sequence)
+    fn variant(self: *YamlEncoder(W), name: const(*[]u8), _: usize) -> !void = self.write_scalar(name, true)
 
 
-    fn(type T: Encode(_, Self)) encode(self: *Self, value: const(*T)) -> !void
+    fn(type T: Encode(T, YamlEncoder(W))) encode(self: *YamlEncoder(W), value: const(*T)) -> !void
         errdefer self.discard_pending()
         const mark = self.open_value()
         try Encode::encode(value, self)
@@ -212,9 +227,9 @@ instance(type W: Writer) Encoder(YamlEncoder(W))
 
 instance(type W: Writer) Deinit(YamlEncoder(W))
 
-    fn deinit(encoder: *Self)
-        encoder.frames.deinit()
-        encoder.pending.deinit()
+    fn deinit(encoder: *YamlEncoder(W))
+        encoder.private.frames.deinit()
+        encoder.private.pending.deinit()
 
 
 struct YamlDecoder
@@ -292,7 +307,7 @@ struct YamlDecoder
 
     private fn consume_part(self: *Self)
         const frame = self.find_top()
-        if (frame.budget as budget) frame.budget = budget - 1
+        if (frame.budget as *budget) budget.* -= 1
         frame.remaining -= 1
         if frame.kind == ::Structure
             frame.selected = null
@@ -324,7 +339,7 @@ struct YamlDecoder
         self.close_finished_frames()
         const frame = self.find_top()
         const mark: Mark = { depth = self.frames.length(), saved = frame.budget, allowed = find_allowance(frame.budget) }
-        frame.budget = mark.allowed
+        frame.budget = mn::some(mark.allowed)
         return mark
 
 
@@ -338,104 +353,104 @@ struct YamlDecoder
 
 instance Decoder(YamlDecoder)
 
-    fn i8(self: *Self) -> !i8 = self.read_integer(i8, i128)
-    fn i16(self: *Self) -> !i16 = self.read_integer(i16, i128)
-    fn i32(self: *Self) -> !i32 = self.read_integer(i32, i128)
-    fn i64(self: *Self) -> !i64 = self.read_integer(i64, i128)
-    fn i128(self: *Self) -> !i128 = self.read_integer(i128, i128)
-    fn isize(self: *Self) -> !isize = self.read_integer(isize, i128)
-    fn u8(self: *Self) -> !u8 = self.read_integer(u8, u128)
-    fn u16(self: *Self) -> !u16 = self.read_integer(u16, u128)
-    fn u32(self: *Self) -> !u32 = self.read_integer(u32, u128)
-    fn u64(self: *Self) -> !u64 = self.read_integer(u64, u128)
-    fn u128(self: *Self) -> !u128 = self.read_integer(u128, u128)
-    fn usize(self: *Self) -> !usize = self.read_integer(usize, u128)
-    fn f16(self: *Self) -> !f16 = self.read_float(f16)
-    fn f32(self: *Self) -> !f32 = self.read_float(f32)
-    fn f64(self: *Self) -> !f64 = self.read_float(f64)
-    fn f128(self: *Self) -> !f128 = self.read_float(f128)
+    fn i8(self: *YamlDecoder) -> !i8 = self.read_integer(i8, i128)
+    fn i16(self: *YamlDecoder) -> !i16 = self.read_integer(i16, i128)
+    fn i32(self: *YamlDecoder) -> !i32 = self.read_integer(i32, i128)
+    fn i64(self: *YamlDecoder) -> !i64 = self.read_integer(i64, i128)
+    fn i128(self: *YamlDecoder) -> !i128 = self.read_integer(i128, i128)
+    fn isize(self: *YamlDecoder) -> !isize = self.read_integer(isize, i128)
+    fn u8(self: *YamlDecoder) -> !u8 = self.read_integer(u8, u128)
+    fn u16(self: *YamlDecoder) -> !u16 = self.read_integer(u16, u128)
+    fn u32(self: *YamlDecoder) -> !u32 = self.read_integer(u32, u128)
+    fn u64(self: *YamlDecoder) -> !u64 = self.read_integer(u64, u128)
+    fn u128(self: *YamlDecoder) -> !u128 = self.read_integer(u128, u128)
+    fn usize(self: *YamlDecoder) -> !usize = self.read_integer(usize, u128)
+    fn f16(self: *YamlDecoder) -> !f16 = self.read_float(f16)
+    fn f32(self: *YamlDecoder) -> !f32 = self.read_float(f32)
+    fn f64(self: *YamlDecoder) -> !f64 = self.read_float(f64)
+    fn f128(self: *YamlDecoder) -> !f128 = self.read_float(f128)
 
 
-    fn bool(self: *Self) -> !bool
+    fn bool(self: *YamlDecoder) -> !bool
         const scalar = try self.take_plain()
         if (is_true_text(scalar)) return true
         if (is_false_text(scalar)) return false
         return codec::Error::Malformed
 
 
-    fn byte_slice(self: *Self) -> !*[]u8
+    fn byte_slice(self: *YamlDecoder) -> !*[]u8
         const scalar = try self.take_scalar()
         const bytes = try memory::allocate(u8, scalar.length)
         memory::copy(bytes, scalar)
         return bytes
 
 
-    fn is_present(self: *Self) -> !bool
+    fn is_present(self: *YamlDecoder) -> !bool
         const index = try self.find_part()
-        const node = self.nodes.view_as(const(*[]Node))[index]
+        const node = self.private.nodes.view_as(const(*[]Node))[index]
         if (node.kind != ::Scalar or !node.is_plain or !is_null_text(self.find_text(index))) return true
         self.consume_part()
         return false
 
 
-    fn sequence(self: *Self) -> !void
+    fn sequence(self: *YamlDecoder) -> !void
         _ = try self.open_collection(::Sequence, ::Sequence)
 
 
-    fn has_sequence_ended(self: *Self) -> !bool = self.has_collection_ended(::Sequence)
+    fn has_sequence_ended(self: *YamlDecoder) -> !bool = self.has_collection_ended(::Sequence)
 
 
-    fn map(self: *Self) -> !void
+    fn map(self: *YamlDecoder) -> !void
         _ = try self.open_collection(::Mapping, ::Mapping)
 
 
-    fn has_map_ended(self: *Self) -> !bool = self.has_collection_ended(::Mapping)
+    fn has_map_ended(self: *YamlDecoder) -> !bool = self.has_collection_ended(::Mapping)
 
 
-    fn structure(self: *Self) -> !void
+    fn structure(self: *YamlDecoder) -> !void
         const children = try self.open_collection(::Mapping, ::Structure)
         self.find_top().remaining = children / 2
 
 
-    fn field(self: *Self, name: const(*[]u8)) -> !void
+    fn field(self: *YamlDecoder, name: const(*[]u8)) -> !void
         self.close_finished_frames()
         const frame = self.find_top()
         if (frame.kind != ::Structure or frame.remaining == 0 or frame.selected != null) return codec::Error::Malformed
-        const nodes = self.nodes.view_as(const(*[]Node))
+        const nodes = self.private.nodes.view_as(const(*[]Node))
         var key = nodes[frame.node].first
         for _ in 0..nodes[frame.node].count / 2
             const value = nodes[key].next
             if memory::equal(self.find_text(key), name)
-                frame.selected = value
+                frame.selected = mn::some(value)
                 return
             key = nodes[value].next
         return codec::Error::Malformed
 
 
-    fn tuple(self: *Self) -> !void
+    fn tuple(self: *YamlDecoder) -> !void
         _ = try self.open_collection(::Sequence, ::Tuple)
 
 
-    fn variant(self: *Self, names: const(*[]const(*[]u8))) -> !usize
+    fn variant(self: *YamlDecoder, names: const(*[]const(*[]u8))) -> !usize
         const scalar = try self.take_scalar()
         for index in 0..names.length
             if (memory::equal(names[index], scalar)) return index
         return codec::Error::Malformed
 
 
-    fn decode(self: *Self, type T: Decode(_, Self)) -> !T
+    fn decode(self: *YamlDecoder, type T: Decode(T, YamlDecoder)) -> !T
         const mark = self.open_value()
-        const value = try Decode(T, Self)::decode(self)
+        const value = try Decode(T, YamlDecoder)::decode(self)
         self.close_value(mark)
         return value
 
 
 instance Deinit(YamlDecoder)
 
-    fn deinit(decoder: *Self)
-        decoder.nodes.deinit()
-        decoder.contents.deinit()
-        decoder.frames.deinit()
+    fn deinit(decoder: *YamlDecoder)
+        decoder.private.nodes.deinit()
+        decoder.private.contents.deinit()
+        decoder.private.frames.deinit()
 
 
 private struct EncodeFrame
@@ -539,7 +554,7 @@ private struct Parser
             else
                 item = try self.parse_node_here(self.position - self.line_start, column + 1)
             self.attach(sequence, previous, item)
-            previous = item
+            previous = mn::some(item)
             const indentation = try self.find_content_line() orelse break
             if (self.is_marker("---") or self.is_marker("...") or indentation < column) break
             if (indentation > column) return codec::Error::Malformed
@@ -566,8 +581,8 @@ private struct Parser
                 try self.finish_line()
             try self.check_new_key(mapping, key)
             self.attach(mapping, previous, key)
-            self.attach(mapping, key, value)
-            previous = value
+            self.attach(mapping, mn::some(key), value)
+            previous = mn::some(value)
             const indentation = try self.find_content_line() orelse break
             if (self.is_marker("---") or self.is_marker("...") or indentation < column) break
             if (indentation > column) return codec::Error::Malformed
@@ -729,7 +744,7 @@ private struct Parser
                 break
             const item = try self.parse_inline_node(true)
             self.attach(sequence, previous, item)
-            previous = item
+            previous = mn::some(item)
             self.skip_flow_space()
             if (self.position >= self.input.length) return codec::Error::Malformed
             const byte = self.input[self.position]
@@ -765,8 +780,8 @@ private struct Parser
                 value = try self.parse_inline_node(true)
             try self.check_new_key(mapping, key)
             self.attach(mapping, previous, key)
-            self.attach(mapping, key, value)
-            previous = value
+            self.attach(mapping, mn::some(key), value)
+            previous = mn::some(value)
             self.skip_flow_space()
             if (self.position >= self.input.length) return codec::Error::Malformed
             const byte = self.input[self.position]
@@ -860,7 +875,7 @@ private struct Parser
             else
                 if (has_tab) return codec::Error::Malformed
                 self.position = self.line_start
-                return indentation
+                return mn::some(indentation)
         self.position = self.line_start
         return null
 
@@ -1145,7 +1160,7 @@ private fn is_nan_text(scalar: const(*[]u8)) -> bool = memory::equal(scalar, ".n
 
 private fn find_code_point(bytes: const(*[]u8)) -> ?[u32, usize]
     const lead = bytes[0]
-    if (lead < 0x80) return { mn::convert(u32, lead), 1 }
+    if (lead < 0x80) return mn::some({ mn::convert(u32, lead), 1 })
     var length: usize = 0
     var minimum: u32 = 0
     var code_point: u32 = 0
@@ -1168,7 +1183,7 @@ private fn find_code_point(bytes: const(*[]u8)) -> ?[u32, usize]
         if ((bytes[index] & 0xc0) != 0x80) return null
         code_point = (code_point << 6) | mn::convert(u32, bytes[index] & 0x3f)
     if (code_point < minimum or code_point > 0x10ffff or (code_point >= 0xd800 and code_point <= 0xdfff)) return null
-    return { code_point, length }
+    return mn::some({ code_point, length })
 
 
 private fn is_escaped_code_point(code_point: u32) -> bool
@@ -1216,7 +1231,7 @@ private fn find_allowance(budget: ?usize) -> usize
 
 private fn find_restored_budget(saved: ?usize, allowed: usize) -> ?usize
     const budget = saved orelse return null
-    return budget - allowed
+    return mn::some(budget - allowed)
 
 
 private fn(type R: Reader) read_input(reader: *R, input: *ArrayList(u8)) -> !void
@@ -1248,7 +1263,7 @@ private fn parse_digits(type T, digits: const(*[]u8), base: u8) -> codec::Error!
 
 
 private fn parse_number_text(type T, digits: const(*[]u8)) -> codec::Error!T
-    const value = digits.parse_as(T) catch return codec::Error::Malformed
+    const value = digits.parse_as(T, {}) catch return codec::Error::Malformed
     return value
 
 

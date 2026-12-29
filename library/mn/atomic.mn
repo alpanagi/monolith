@@ -35,7 +35,7 @@ fn Atomic(type T) -> type
         ) -> ?T
             var seen = expected
             if (mn::atomic::exchange_if_equal(&self.value, &seen, value, success_ordering, failure_ordering)) return null
-            return seen
+            return mn::some(seen)
 
 
         fn exchange_if_equal_weak(
@@ -47,7 +47,7 @@ fn Atomic(type T) -> type
         ) -> ?T
             var seen = expected
             if (mn::atomic::exchange_if_equal_weak(&self.value, &seen, value, success_ordering, failure_ordering)) return null
-            return seen
+            return mn::some(seen)
 
 
         fn add(self: *Self, value: T, comptime ordering: Ordering) -> T = mn::atomic::add(&self.value, value, ordering)

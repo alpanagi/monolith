@@ -1,4 +1,4 @@
-import mn::build::{ Build, Command, Executable, TestSuite }
+import mn::build::{ Build, Command, Executable, Library, TestSuite }
 import mn::container::ArrayList
 import mn::convert::View
 import mn::filesystem::{ self, Path }
@@ -29,6 +29,13 @@ fn write_description(output: *ArrayList(u8), description: const(*Build)) -> !voi
         try write_bytes(output, executable.name)
         try write_bytes(output, executable.main)
         try write_list(output, &executable.libraries)
+    for *library in description.libraries.view_as(const(*[]Library))
+        try output.write("library\n")
+        try write_bytes(output, library.name)
+        try write_bytes(output, library.source_directory)
+        try write_list(output, &library.exposed_functions)
+        try write_list(output, &library.exposed_modules)
+        try write_list(output, &library.libraries)
     for *suite in description.test_suites.view_as(const(*[]TestSuite))
         try output.write("test_suite\n")
         try write_bytes(output, suite.source_directory)

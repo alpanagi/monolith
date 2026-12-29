@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monolith · Build system · 0.1.0 review</title>
+<style>
+* { box-sizing: border-box }
+:root {
+    --edge: clamp(10px, 1.8vw, 36px);
+    --inset: clamp(10px, 1.45vw, 26px);
+    --mono: "Liberation Mono", "Courier New", monospace;
+    --ink: #172c3c;
+    --muted: #526679;
+    color: var(--ink);
+    background: #f3f5f8;
+    font: clamp(112.5%, 1.06vw, 200%)/1.45 "Liberation Sans", Arial, sans-serif;
+    scroll-padding-top: 12px;
+}
+body, h1, h2, h3, h4, p, pre, ol, ul { margin: 0 }
+a { color: inherit; text-decoration: none }
+a:focus-visible { outline: 3px solid #008a98; outline-offset: 3px }
+header {
+    display: flex;
+    align-items: center;
+    gap: 2rem;
+    color: white;
+    background: #102636;
+    padding: 1.6rem calc(var(--edge) + var(--inset));
+    overflow: hidden;
+    position: relative;
+}
+.identity { margin-right: auto }
+.identity p { color: #86e3cf; font-size: .88rem; font-weight: bold; text-transform: uppercase; letter-spacing: .14em }
+h1 { display: flex; align-items: center; flex-wrap: wrap; gap: .3em; font-size: clamp(2.15rem, 4.6vw, 4rem); line-height: 1.16; letter-spacing: -.04em; margin-top: .18em }
+h1 span { color: #d7f6f0; font-size: clamp(.85rem, 1.4vw, 1.12rem); background: #203f50; padding: .5em .8em; border-radius: 6px; letter-spacing: 0 }
+.totals { display: flex; gap: 2.4rem; text-align: right; color: #c7dce5; align-self: flex-end }
+.totals b { display: block; font-size: 2.3rem; line-height: 1.1; color: white }
+header svg { width: max(160px, 20vw); height: 100%; position: absolute; right: 0; top: 0 }
+header { padding-right: calc(max(160px, 20vw) + 2rem) }
+.teal { --shade: #e2f2ef; --accent: #006960 }
+.blue { --shade: #e6eefb; --accent: #2959a3 }
+.purple { --shade: #f1eafb; --accent: #70439a }
+.orange { --shade: #fceddf; --accent: #994112 }
+.cyan { --shade: #e0f0f5; --accent: #166378 }
+.rose { --shade: #fae8ef; --accent: #983b5a }
+nav, .chapter { margin: var(--edge); padding: var(--inset); border-radius: 12px }
+nav { background: white; border: 1px solid #d8e1e9 }
+.heading { display: flex; align-items: center; gap: .85rem; margin-bottom: 1rem }
+h2 { font-size: clamp(1.28rem, 2.1vw, 1.75rem); line-height: 1.2; margin-right: auto }
+.heading p { color: var(--muted) }
+.directory { display: grid; grid-template-rows: repeat(2, auto); grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-flow: column; column-gap: 2.4vw }
+.directory a { display: flex; align-items: center; gap: .7rem; border-top: 1px solid #e1e7ef; padding: .43rem .2rem; font-weight: bold; line-height: 1.23 }
+.directory a:hover { color: var(--accent); background: color-mix(in srgb, var(--shade) 55%, white) }
+.directory b, .number, .badge { background: var(--shade); color: var(--accent); font: bold .91rem/1.4 var(--mono); padding: .12em .53em; border-radius: 5px }
+.directory span { margin-right: auto }
+.directory i { width: clamp(36px, 5vw, 90px); height: 6px; background: #e9eef3; border-radius: 6px; flex-shrink: 0 }
+.directory i::after { display: block; content: ""; height: 100%; border-radius: inherit; background: var(--accent); width: var(--share) }
+.directory strong { color: var(--muted); font: bold .94rem var(--mono); min-width: 2ch; text-align: right }
+.chapter { background: var(--shade) }
+.badge { color: white; background: var(--accent); font-size: 1.18rem; padding: .23em .55em }
+.chapter .heading p { color: var(--accent); font-weight: bold; padding-right: 1.15rem; border-right: 1px solid #b6c8d0 }
+.back, h3, h4 { color: var(--accent); font-weight: bold }
+.back { font-size: .94rem; padding: .2rem; white-space: nowrap }
+.back:hover, h3 a:hover, h4 a:hover { text-decoration: underline }
+h3, h4 { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; line-height: 1.25; margin: 1.4rem .1rem .62rem }
+h3 { font-size: 1.27rem }
+h4 { font-size: 1.04rem; margin-top: .95rem }
+h3 .back, h4 .back { font-size: .9rem }
+.rules { display: flex; flex-wrap: wrap; gap: .65rem }
+.rule {
+    display: flex;
+    gap: .7rem;
+    flex: 1 1 21rem;
+    min-width: 0;
+    max-width: 100%;
+    padding: .65rem .82rem .65rem .68rem;
+    border: 1px solid #cdd9e2;
+    border-radius: 8px;
+    background: white;
+    font-size: 1rem;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+.compact { flex-basis: 16rem }
+.medium { flex-basis: 28rem }
+.wide { flex-basis: 38rem }
+.long { flex-basis: 51rem }
+.full { flex-basis: 100% }
+.rule:hover { border-color: var(--accent) }
+.rule:target { outline: 2px solid var(--accent); outline-offset: 1px }
+.number { flex: none; align-self: flex-start; font-size: .87rem }
+.number:hover, .rule:target .number { background: var(--accent); color: white }
+.content { min-width: 0; flex: auto }
+.content > strong { display: block; font-size: 1rem; margin-bottom: .15em }
+.content > p + p { margin-top: .25em }
+code, pre { font-family: var(--mono); color: #095788; font-size: .92em; white-space: pre-wrap }
+.rule.illustrated {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: 1fr auto;
+    min-width: min(100%, var(--example-width, 0px));
+    row-gap: 0;
+    padding: 0;
+}
+.illustrated > .number { margin: .65rem 0 0 .68rem }
+.illustrated > .content { padding: .65rem .82rem .65rem 0 }
+.example {
+    grid-column: 1 / -1;
+    background: #fff7e6;
+    border-top: 1px solid #efdfbb;
+    border-radius: 0 0 7px 7px;
+    padding: .55rem .82rem;
+    color: #473b29;
+    font-size: .96rem;
+}
+.example figure { margin: 0 }
+.example figure + figure { margin-top: .5rem; border-top: 1px solid #efdfbb; padding-top: .5rem }
+.example figcaption {
+    color: #80500f;
+    font-size: .73rem;
+    font-weight: bold;
+    text-transform: uppercase;
+    letter-spacing: .06em;
+    margin-bottom: .14rem;
+}
+.example .valid { color: #106451 }
+.example .invalid { color: #a22d36 }
+.rule .example pre { margin: 0; border: 0; border-radius: 0; padding: 0; background: none; font-size: .95em; line-height: 1.4 }
+.example code { font-size: inherit; overflow-wrap: anywhere }
+.reference { font-weight: bold; font-size: .94em; background: #ffeaee; border: 1px solid #f5ced7; color: #a71f3e; padding: 0 .24em; border-radius: 4px; box-decoration-break: clone; -webkit-box-decoration-break: clone }
+.reference b { color: #b51e42; font: bold .94em var(--mono); white-space: nowrap }
+.reference:hover { text-decoration: underline; background: #ffdae2 }
+ol, ul { list-style: none; padding: 0; display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .5rem; counter-reset: level }
+li, pre { border-radius: 5px; background: #f4f7fa; border: 1px solid #dee7ee; padding: .42rem .65rem; min-width: 0 }
+ol li { counter-increment: level; flex: auto }
+ol li::before { content: counter(level, decimal-leading-zero); font: bold .84rem var(--mono); margin-right: .55rem; color: var(--accent) }
+ul li { flex: 1 1 20rem }
+pre { margin-top: .5rem }
+footer { display: flex; align-items: center; justify-content: space-between; background: #102636; color: white; padding: 1.1rem calc(var(--edge) + var(--inset)); font-weight: bold; gap: 1rem }
+footer .back { color: #86e3cf }
+@media (max-width: 1080px) {
+    .directory { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, auto) }
+    .totals { gap: 1.35rem }
+}
+@media (max-width: 790px) {
+    .totals, nav p, .chapter .heading p { display: none }
+    .directory i { display: none }
+    .heading { gap: .55rem }
+    header { padding-block: 1.15rem }
+    .rule { padding: .6rem; gap: .5rem }
+}
+@media (max-width: 610px) {
+    .directory { display: flex; flex-direction: column }
+    .directory i { display: block; width: 14vw }
+    .heading { margin-bottom: .72rem }
+    h3 .back, h4 .back { display: none }
+    h3 { margin-top: 1rem; font-size: 1.14rem }
+    h2 { font-size: 1.17rem }
+    .badge { font-size: .96rem }
+    .back { font-size: .85rem }
+    header svg { display: none }
+    header { padding-right: var(--edge) }
+    .identity p { font-size: .76rem }
+    .rule { flex-basis: 100% }
+}
+@media (max-width: 410px) {
+    .directory i { display: none }
+    .heading { flex-wrap: wrap }
+    .chapter h2 { flex: 1; min-width: 8rem }
+    .number { padding-inline: .35em }
+}
+@media print {
+    header svg, .back { display: none }
+    header { padding: 1rem }
+    .rule, .directory a { break-inside: avoid }
+    .heading, h3, h4 { break-after: avoid }
+    :root { print-color-adjust: exact }
+}
+</style>
+</head>
+<body>
+
+<header>
+<div class="identity"><p>Build system</p><h1>Monolith <span>0.1.0 review</span></h1></div>
+<div class="totals"><div><b>4</b> chapters</div><div><b>25</b> rules</div></div>
+<svg aria-hidden="true" viewBox="-145 -42 290 156" preserveAspectRatio="xMidYMid slice">
+
+<path d="M-424 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-424 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-382 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-382 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-340 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-340 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-298 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-298 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-256 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-256 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-214 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-214 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-172 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-172 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-130 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-130 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-88 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-88 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-46 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-46 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-4 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-4 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M38 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M38 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M80 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M80 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M122 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M122 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M164 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M164 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M206 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M206 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M248 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M248 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M290 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M290 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M332 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M332 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M374 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M374 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M416 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M416 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<g transform="translate(0 68)"><path d="M-65 -1l65 -32 65 32-65 32Z" fill="#148d8a"/><path d="M-65 -1l65 32v13l-65 -32Z" fill="#25ac99"/><path d="M65 -1l-65 32v13l65 -32Z" fill="#147675"/></g>
+<g transform="translate(0 34)"><path d="M-65 -1l65 -32 65 32-65 32Z" fill="#20ad99"/><path d="M-65 -1l65 32v13l-65 -32Z" fill="#4bd2ae"/><path d="M65 -1l-65 32v13l65 -32Z" fill="#1b958f"/></g>
+<g transform="translate(0 0)"><path d="M-65 -1l65 -32 65 32-65 32Z" fill="#a5f4db"/><path d="M-65 -1l65 32v13l-65 -32Z" fill="#76e5c4"/><path d="M65 -1l-65 32v13l65 -32Z" fill="#31bba5"/></g>
+</svg>
+</header>
+<nav id="chapters" aria-labelledby="index-title">
+<div class="heading"><h2 id="index-title">Chapters</h2><p>Select a chapter to go to its rules</p></div>
+<div class="directory">
+<a href="#chapter-1" class="teal"><b>01</b><span>Compiler Commands</span><i style="--share: 50.00%"></i><strong>4</strong></a>
+<a href="#chapter-2" class="blue"><b>02</b><span>Build Scripts</span><i style="--share: 75.00%"></i><strong>6</strong></a>
+<a href="#chapter-3" class="purple"><b>03</b><span>Building Programs</span><i style="--share: 100.00%"></i><strong>8</strong></a>
+<a href="#chapter-4" class="orange"><b>04</b><span>Running Tests</span><i style="--share: 87.50%"></i><strong>7</strong></a>
+</div>
+</nav>
+<main>
+<section class="chapter teal" id="chapter-1" aria-labelledby="title-1">
+<div class="heading"><span class="badge">01</span><h2 id="title-1">Compiler Commands</h2><p>4 rules</p><a class="back" href="#chapters">Chapters ↑</a></div>
+<div class="rules">
+<article class="rule full" id="rule-1-1" data-line="3"><a class="number" href="#rule-1-1" title="01/01 · Compiler Commands · Source line 3" aria-label="Rule 01/01">01</a><div class="content"><p>The compiler accepts four command forms. Brackets mark optional arguments.</p><ul><li><code>monolith init</code></li><li><code>monolith build [&lt;command&gt;]</code></li><li><code>monolith build &lt;file.mn&gt; [--output &lt;path&gt;] [--library &lt;name&gt;]...</code></li><li><code>monolith test [&lt;directory&gt;] [--source &lt;directory&gt;] [--library &lt;name&gt;]...</code></li></ul></div></article>
+<article class="rule medium" id="rule-1-2" data-line="8"><a class="number" href="#rule-1-2" title="01/02 · Compiler Commands · Source line 8" aria-label="Rule 01/02">02</a><div class="content"><p>Options follow the file or directory in any order. <code>--output</code> and <code>--source</code> each occur at most once. <code>--library</code> can repeat. An invalid command, unknown option or missing option value produces an error showing the four forms.</p></div></article>
+<article class="rule medium" id="rule-1-3" data-line="9"><a class="number" href="#rule-1-3" title="01/03 · Compiler Commands · Source line 9" aria-label="Rule 01/03">03</a><div class="content"><p><code>monolith init</code> takes no arguments. It creates <code>source/main.mn</code> containing <code>fn main = noop</code> in the current directory and creates nothing else. If any entry named <code>source</code> exists, the command reports it and makes no changes.</p></div></article>
+<article class="rule illustrated medium" id="rule-1-4" style="--example-width: 65ch" data-line="10"><a class="number" href="#rule-1-4" title="01/04 · Compiler Commands · Source line 10" aria-label="Rule 01/04">04</a><div class="content"><p><code>--library &lt;name&gt;</code> links a program or test executable with a system library. The linker receives each <code>-l&lt;name&gt;</code> after the program's code, in command line order.</p></div><div class="example">
+<figure><figcaption>Example</figcaption><pre><code>monolith build source/main.mn --library SDL3 --library vulkan</code></pre></figure>
+</div></article>
+</div>
+</section>
+<section class="chapter blue" id="chapter-2" aria-labelledby="title-2">
+<div class="heading"><span class="badge">02</span><h2 id="title-2">Build Scripts</h2><p>6 rules</p><a class="back" href="#chapters">Chapters ↑</a></div>
+<div class="rules">
+<article class="rule illustrated wide" id="rule-2-1" style="--example-width: 54ch" data-line="14"><a class="number" href="#rule-2-1" title="02/01 · Build Scripts · Source line 14" aria-label="Rule 02/01">01</a><div class="content"><p>A project can describe its build in <code>build.mn</code> in the current directory.</p><p>Its entry point is <code>fn build(build: *mn::build::Build) -&gt; !void</code>.</p><p>The function adds executables, shared libraries, test suites and named commands to the supplied <code>Build</code> (see <a class="reference" href="STANDARD_LIBRARY.html#chapter-21">Standard Library <b>21/01–12</b> Build</a>).</p></div><div class="example">
+<figure><figcaption>Example</figcaption><pre><code>import mn::build::{ Build, Executable, TestSuite }
+
+fn build(build: *Build) -&gt; !void
+    try build.add_executable(Executable::init({}))
+    try build.add_test_suite(TestSuite::init({}))</code></pre></figure>
+</div></article>
+<article class="rule wide" id="rule-2-2" data-line="15"><a class="number" href="#rule-2-2" title="02/02 · Build Scripts · Source line 15" aria-label="Rule 02/02">02</a><div class="content"><p>The compiler builds and runs the script with the standard library's runner. The runner creates a <code>Build</code>, calls <code>build</code> and writes the description for the compiler. The compiler then performs the requested work. The script itself starts no tools.</p></div></article>
+<article class="rule medium" id="rule-2-3" data-line="16"><a class="number" href="#rule-2-3" title="02/03 · Build Scripts · Source line 16" aria-label="Rule 02/03">03</a><div class="content"><p>The runner supplies <code>mn::memory::Arena(mn::memory::Heap)</code> through <code>with</code> and releases the arena after writing the description. Allocations made through that arena need no individual <code>deinit</code> or <code>errdefer</code> in the script.</p></div></article>
+<article class="rule wide" id="rule-2-4" data-line="17"><a class="number" href="#rule-2-4" title="02/04 · Build Scripts · Source line 17" aria-label="Rule 02/04">04</a><div class="content"><p>The script program includes the <code>build</code> module from <code>build.mn</code>, the runner and their library imports. It cannot import project source modules. The generated <code>build</code> directory does not define a module or conflict with <code>build.mn</code>, even if it contains <code>module.mn</code>.</p></div></article>
+<article class="rule" id="rule-2-5" data-line="18"><a class="number" href="#rule-2-5" title="02/05 · Build Scripts · Source line 18" aria-label="Rule 02/05">05</a><div class="content"><p>The compiler writes script output to <code>build/script</code>.</p><p>Executable, library and test builds preserve this directory.</p></div></article>
+<article class="rule wide" id="rule-2-6" data-line="19"><a class="number" href="#rule-2-6" title="02/06 · Build Scripts · Source line 19" aria-label="Rule 02/06">06</a><div class="content"><p>Compilation errors point to their location in <code>build.mn</code>. If <code>build</code> returns an error, the runner writes the error name to standard error and the compiler reports the failure in <code>build.mn</code>. Neither failure runs any requested build, test or command.</p></div></article>
+</div>
+</section>
+<section class="chapter purple" id="chapter-3" aria-labelledby="title-3">
+<div class="heading"><span class="badge">03</span><h2 id="title-3">Building Programs</h2><p>8 rules</p><a class="back" href="#chapters">Chapters ↑</a></div>
+<div class="rules">
+<article class="rule wide" id="rule-3-1" data-line="23"><a class="number" href="#rule-3-1" title="03/01 · Building Programs · Source line 23" aria-label="Rule 03/01">01</a><div class="content"><p><code>monolith build &lt;file.mn&gt;</code> uses the file as the main module and its directory as the program directory. An argument ending in <code>.mn</code> always selects a file and bypasses <code>build.mn</code>. The default executable path is <code>build/&lt;module&gt;</code>, using the file name without <code>.mn</code>.</p></div></article>
+<article class="rule" id="rule-3-2" data-line="24"><a class="number" href="#rule-3-2" title="03/02 · Building Programs · Source line 24" aria-label="Rule 03/02">02</a><div class="content"><p><code>--output &lt;path&gt;</code> sets the executable path relative to the current directory. Generated code stays in <code>build</code>.</p></div></article>
+<article class="rule wide" id="rule-3-3" data-line="25"><a class="number" href="#rule-3-3" title="03/03 · Building Programs · Source line 25" aria-label="Rule 03/03">03</a><div class="content"><p><code>monolith build</code> requires <code>build.mn</code>.</p><p>It builds executables first, then shared libraries, in registration order within each group.</p><p>Executables go to <code>build/&lt;name&gt;</code> and shared libraries to <code>build/lib&lt;name&gt;.so</code>.</p><p>The build stops at the first failure and preserves earlier outputs from the same run.</p><p>Named commands run separately.</p></div></article>
+<article class="rule wide" id="rule-3-4" data-line="26"><a class="number" href="#rule-3-4" title="03/04 · Building Programs · Source line 26" aria-label="Rule 03/04">04</a><div class="content"><p><code>monolith build &lt;command&gt;</code> requires <code>build.mn</code> and runs the named command in the current directory with the compiler's standard streams. The compiler returns the command's exit status. An unknown command, a failure to start or termination by a signal produces an error naming the command.</p></div></article>
+</div>
+<h3 id="section-3-5"><a href="#section-3-5">Shared Libraries</a><a class="back" href="#chapter-3">Building Programs ↑</a></h3>
+<div class="rules">
+<article class="rule illustrated wide" id="rule-3-5" style="--example-width: 51ch" data-line="30"><a class="number" href="#rule-3-5" title="03/05 · Building Programs · Source line 30" aria-label="Rule 03/05">05</a><div class="content"><p>A shared library exposes at least one function and needs no <code>main</code>.</p><p>Paths start at the library's source directory, use <code>::</code> between segments and can follow public imports.</p></div><div class="example">
+<figure><figcaption>build.mn</figcaption><pre><code>import mn::build::{ Build, Library }
+
+
+fn build(build: *Build) -&gt; !void
+    var library = Library::init({ name = "math" })
+    try library.expose_function("arithmetic::add")
+    try library.expose_module("geometry")
+    try build.add_library(library)</code></pre></figure>
+</div></article>
+<article class="rule medium" id="rule-3-6" data-line="31"><a class="number" href="#rule-3-6" title="03/06 · Building Programs · Source line 31" aria-label="Rule 03/06">06</a><div class="content"><p><code>expose_function</code> selects one public function definition.</p><p><code>expose_module</code> selects the module's public function definitions, including those available through <code>public import</code>.</p><p>It does not descend into other modules.</p></div></article>
+<article class="rule medium" id="rule-3-7" data-line="32"><a class="number" href="#rule-3-7" title="03/07 · Building Programs · Source line 32" aria-label="Rule 03/07">07</a><div class="content"><p>A function's name in the selected module becomes its symbol name.</p><p>A public import with <code>as</code> uses the alias.</p><p>A symbol cannot name two different functions or conflict with an <code>external fn</code> declaration.</p></div></article>
+<article class="rule medium" id="rule-3-8" data-line="33"><a class="number" href="#rule-3-8" title="03/08 · Building Programs · Source line 33" aria-label="Rule 03/08">08</a><div class="content"><p>An exposed function must satisfy the signature rules for external functions (see <a class="reference" href="SPECIFICATION.html#section-12-17">Specification <b>12/17–19</b> External Functions</a>).</p><p>It cannot inherit an allocator from its caller.</p><p>Selecting <code>main</code>, an <code>inline</code> function or a generic function is a build error.</p></div></article>
+</div>
+</section>
+<section class="chapter orange" id="chapter-4" aria-labelledby="title-4">
+<div class="heading"><span class="badge">04</span><h2 id="title-4">Running Tests</h2><p>7 rules</p><a class="back" href="#chapters">Chapters ↑</a></div>
+<div class="rules">
+<article class="rule wide" id="rule-4-1" data-line="37"><a class="number" href="#rule-4-1" title="04/01 · Running Tests · Source line 37" aria-label="Rule 04/01">01</a><div class="content"><p>With <code>build.mn</code> present, <code>monolith test</code> without arguments runs the script and then builds and runs each registered test suite in order. Each suite specifies its source directory, test directory and libraries. A script that adds no suites is an error.</p></div></article>
+<article class="rule medium" id="rule-4-2" data-line="38"><a class="number" href="#rule-4-2" title="04/02 · Running Tests · Source line 38" aria-label="Rule 04/02">02</a><div class="content"><p>The compiler continues to the next suite even if a suite fails to build or a test fails. The compiler exits with status <code>1</code> if any suite failed and <code>0</code> otherwise.</p></div></article>
+<article class="rule medium" id="rule-4-3" data-line="39"><a class="number" href="#rule-4-3" title="04/03 · Running Tests · Source line 39" aria-label="Rule 04/03">03</a><div class="content"><p>If <code>build.mn</code> is absent or the command includes a directory or option, <code>monolith test</code> builds and runs a single test executable directly. It skips the script (see <a class="reference" href="TESTING.html#chapter-3">Testing <b>03/01–05</b> Test Discovery</a>).</p></div></article>
+<article class="rule illustrated medium" id="rule-4-4" style="--example-width: 41ch" data-line="40"><a class="number" href="#rule-4-4" title="04/04 · Running Tests · Source line 40" aria-label="Rule 04/04">04</a><div class="content"><p>The positional directory selects the test directory, which defaults to <code>tests</code>. The source directory is the value of <code>--source</code>, otherwise the positional directory, otherwise <code>source</code>.</p></div><div class="example">
+<figure><figcaption>Example</figcaption><pre><code>monolith test checks --source program</code></pre></figure>
+</div></article>
+<article class="rule wide" id="rule-4-5" data-line="41"><a class="number" href="#rule-4-5" title="04/05 · Running Tests · Source line 41" aria-label="Rule 04/05">05</a><div class="content"><p>The source directory and any test directory named on the command line must exist. A missing directory is reported by name. The default <code>tests</code> directory and a script's test directory may be absent, in which case the runner uses the source directory alone.</p></div></article>
+<article class="rule medium" id="rule-4-6" data-line="42"><a class="number" href="#rule-4-6" title="04/06 · Running Tests · Source line 42" aria-label="Rule 04/06">06</a><div class="content"><p>Test builds write to <code>build/tests</code> and produce <code>build/tests/test</code>.</p><p>They preserve the rest of <code>build</code>.</p><p>Executable and library builds preserve <code>build/tests</code>.</p></div></article>
+<article class="rule wide" id="rule-4-7" data-line="43"><a class="number" href="#rule-4-7" title="04/07 · Running Tests · Source line 43" aria-label="Rule 04/07">07</a><div class="content"><p>A successful test build runs the executable with the compiler's standard output and standard error. A direct invocation returns the executable's exit status. A failed build skips execution. A failure to start or termination by a signal produces an error naming the executable.</p></div></article>
+</div>
+</section>
+</main>
+<footer>Monolith · Build system<a class="back" href="#chapters">Chapters ↑</a></footer>
+<script>
+const landmarks = Array.from(document.querySelectorAll("nav, .chapter, h3, h4, .rule"));
+let previousWidth = document.documentElement.clientWidth;
+let readingPosition;
+
+function rememberPosition() {
+    if (previousWidth !== document.documentElement.clientWidth) return;
+    if (window.scrollY < 10) {
+        readingPosition = null;
+        return;
+    }
+    let lower = 0;
+    let upper = landmarks.length;
+    while (lower < upper) {
+        const middle = Math.floor((lower + upper) / 2);
+        if (landmarks[middle].getBoundingClientRect().top < 24) {
+            lower = middle + 1;
+        } else {
+            upper = middle;
+        }
+    }
+    let index = Math.max(0, lower - 1);
+    const top = landmarks[index].getBoundingClientRect().top;
+    const target = document.querySelector(":target");
+    if (target && Math.abs(target.getBoundingClientRect().top - top) < 1) {
+        readingPosition = { element: target, top };
+        return;
+    }
+    while (index > 0 && landmarks[index - 1].getBoundingClientRect().top === top) {
+        index--;
+    }
+    readingPosition = { element: landmarks[index], top };
+}
+
+function restorePosition() {
+    const width = document.documentElement.clientWidth;
+    if (width === previousWidth) return;
+    previousWidth = width;
+    if (!readingPosition) return;
+    const { element, top } = readingPosition;
+    const bounds = element.getBoundingClientRect();
+    window.scrollBy(0, bounds.top - Math.max(top, 12 - bounds.height));
+}
+
+window.addEventListener("scroll", rememberPosition, { passive: true });
+window.addEventListener("resize", restorePosition);
+window.addEventListener("pageshow", rememberPosition);
+</script>
+</body>
+</html>

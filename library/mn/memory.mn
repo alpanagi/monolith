@@ -55,7 +55,7 @@ struct Heap
 
 instance Allocator(Heap)
 
-    fn allocate(_: *Self, type T, count: usize) -> Error!*[]T
+    fn allocate(_: *Heap, type T, count: usize) -> Error!*[]T
         if (count == 0) return {}
         if mn::size(T) == 0
             const empty: *[]T = {}
@@ -64,14 +64,23 @@ instance Allocator(Heap)
         return mn::cast(*[many]T, pointer)[0..count]
 
 
-    fn(type T) resize(_: *Self, items: *[]T, count: usize) -> bool = count <= items.length
+    fn(type T) resize(_: *Heap, items: *[]T, count: usize) -> bool = count <= items.length
 
-    fn(type T) free(_: *Self, items: const(*[]T))
+    fn(type T) free(_: *Heap, items: const(*[]T))
         if (items.length == 0) return
         mn_runtime_memory_free(mn::cast(*[many]u8, items.pointer))
 
 
 struct None
+
+
+instance Allocator(None)
+
+    fn allocate(_: *None, type T, _: usize) -> Error!*[]T = unreachable
+
+    fn(type T) resize(_: *None, _: *[]T, _: usize) -> bool = unreachable
+
+    fn(type T) free(_: *None, _: const(*[]T)) = unreachable
 
 
 fn Arena(type P: Allocator) -> type
@@ -82,7 +91,14 @@ fn Arena(type P: Allocator) -> type
         capacity: usize
         last: usize
 
-        fn init(parent: *P) -> Self = { parent = parent, block = null, used = 0, capacity = 0, last = 0 }
+        fn init(parent: *P) -> Self
+            return {
+                parent = parent,
+                block = null,
+                used = 0,
+                capacity = 0,
+                last = 0,
+            }
 
 
         fn free_all(self: *Self)
@@ -102,10 +118,10 @@ struct ArenaBlock
 
 instance(type P: Allocator) Allocator(Arena(P))
 
-    fn allocate(arena: *Self, type T, count: usize) -> Error!*[]T
+    fn allocate(arena: *Arena(P), type T, count: usize) -> Error!*[]T
         const size = mn::size(T) * count
         const alignment = mn::alignment(T)
-        if arena.block as block
+        if arena.private.block as block
             const start = mn::align(block + arena.used, alignment)
             const offset = mn::convert(usize, start - block)
             if offset + size <= arena.capacity
@@ -115,34 +131,34 @@ instance(type P: Allocator) Allocator(Arena(P))
         const header_size = mn::size(ArenaBlock)
         var capacity = header_size + size + alignment
         if (capacity < arena_block_size) capacity = arena_block_size
-        const blocks = try arena.parent.allocate(ArenaBlock, (capacity + header_size - 1) / header_size)
+        const blocks = try arena.private.parent.allocate(ArenaBlock, (capacity + header_size - 1) / header_size)
         capacity = blocks.length * header_size
         const bytes = mn::cast(*[many]u8, blocks.pointer)
-        blocks[0] = { previous = arena.block, size = capacity }
+        blocks[0] = { previous = arena.private.block, size = capacity }
         const start = mn::align(bytes + header_size, alignment)
         const offset = mn::convert(usize, start - bytes)
-        arena.block = bytes
+        arena.private.block = mn::some(bytes)
         arena.capacity = capacity
         arena.last = offset
         arena.used = offset + size
         return mn::cast(*[many]T, start)[0..count]
 
 
-    fn(type T) resize(arena: *Self, items: *[]T, count: usize) -> bool
+    fn(type T) resize(arena: *Arena(P), items: *[]T, count: usize) -> bool
         if (count <= items.length) return true
-        const block = arena.block orelse return false
+        const block = arena.private.block orelse return false
         const size = mn::size(T) * count
         if (mn::cast(*[many]u8, items.pointer) != block + arena.last or arena.last + size > arena.capacity) return false
         arena.used = arena.last + size
         return true
 
 
-    fn(type T) free(_: *Self, _: const(*[]T)) = noop
+    fn(type T) free(_: *Arena(P), _: const(*[]T)) = noop
 
 
 instance(type P: Allocator) Deinit(Arena(P))
 
-    fn deinit(arena: *Self) = arena.free_all()
+    fn deinit(arena: *Arena(P)) = arena.free_all()
 
 
 fn(type T) copy(destination: *[]T, source: const(*[]T))
@@ -190,7 +206,7 @@ typeclass Deinit(type T)
 
 instance(type T) Deinit(T)
 
-    inline fn deinit(_: *Self) = noop
+    inline fn deinit(_: *T) = noop
 
 
 typeclass Clone(type T)
@@ -200,12 +216,12 @@ typeclass Clone(type T)
 
 instance(type T) Clone(T)
 
-    inline fn clone(value: const(*Self)) -> Error!Self = value.*
+    inline fn clone(value: const(*T)) -> Error!T = value.*
 
 
 instance Clone(const(*[]u8))
 
-    fn clone(value: const(*Self)) -> Error!Self
+    fn clone(value: const(*const(*[]u8))) -> Error!const(*[]u8)
         const bytes = try allocate(u8, value.*.length)
         copy(bytes, value.*)
         return bytes
@@ -213,7 +229,7 @@ instance Clone(const(*[]u8))
 
 instance Clone(*[]u8)
 
-    fn clone(value: const(*Self)) -> Error!Self
+    fn clone(value: const(**[]u8)) -> Error!*[]u8
         const bytes = try allocate(u8, value.*.length)
         copy(bytes, value.*)
         return bytes

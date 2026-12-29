@@ -1,3 +1,4 @@
+import mn
 import mn::reflection
 import mn::reflection::Tuple
 
@@ -12,19 +13,19 @@ typeclass Iterable(type T, type I)
     fn iterator(value: T) -> I
 
 
-instance(type I: Iterator(_, E), type E) Iterable(I, I)
+instance(type I: Iterator(I, E), type E) Iterable(I, I)
 
-    fn iterator(iterator: Self) -> Self = iterator
+    fn iterator(iterator: I) -> I = iterator
 
 
 instance(type T) Iterable(*[]T, SliceIterator(*[]T))
 
-    fn iterator(items: Self) -> SliceIterator(*[]T) = { remaining = items }
+    fn iterator(items: *[]T) -> SliceIterator(*[]T) = { remaining = items }
 
 
 instance(type T) Iterable(const(*[]T), SliceIterator(const(*[]T)))
 
-    fn iterator(items: Self) -> SliceIterator(const(*[]T)) = { remaining = items }
+    fn iterator(items: const(*[]T)) -> SliceIterator(const(*[]T)) = { remaining = items }
 
 
 fn SliceIterator(type S) -> type
@@ -34,20 +35,20 @@ fn SliceIterator(type S) -> type
 
 instance(type T) Iterator(SliceIterator(*[]T), *T)
 
-    fn next(iterator: *Self) -> ?*T
+    fn next(iterator: *SliceIterator(*[]T)) -> ?*T
         if (iterator.remaining.length == 0) return null
         const element = &iterator.remaining[0]
         iterator.remaining = iterator.remaining[1..]
-        return element
+        return mn::some(element)
 
 
 instance(type T) Iterator(SliceIterator(const(*[]T)), const(*T))
 
-    fn next(iterator: *Self) -> ?const(*T)
+    fn next(iterator: *SliceIterator(const(*[]T))) -> ?const(*T)
         if (iterator.remaining.length == 0) return null
         const element = &iterator.remaining[0]
         iterator.remaining = iterator.remaining[1..]
-        return element
+        return mn::some(element)
 
 
 typeclass Zip(type T)
@@ -65,14 +66,14 @@ private fn Cursors(type T, comptime index: usize) -> type
     else return reflection::join([IterableCursor(T[index])], Cursors(T, index + 1))
 
 
-private fn(type C) IterableCursor(type T: Iterable(_, C)) -> type = C
+private fn(type C) IterableCursor(type T: Iterable(T, C)) -> type = C
 
 
 instance(type T: Tuple) Zip(T)
 
-    fn zip(iterables: Self) -> Zipped(Self)
-        var zipped: Zipped(Self) = undefined
-        fill_cursors(Self, 0, iterables, &zipped.cursors)
+    fn zip(iterables: T) -> Zipped(T)
+        var zipped: Zipped(T) = undefined
+        fill_cursors(T, 0, iterables, &zipped.private.cursors)
         return zipped
 
 
@@ -85,10 +86,10 @@ private fn fill_cursors(type T, comptime index: usize, iterables: T, cursors: *C
 
 instance(type T: Tuple) Iterator(Zipped(T), ZippedElement(T))
 
-    fn next(zipped: *Self) -> ?ZippedElement(T)
+    fn next(zipped: *Zipped(T)) -> ?ZippedElement(T)
         var element: ZippedElement(T) = undefined
-        const filled = fill_zipped(Cursors(T, 0), 0, &zipped.cursors, &element)
-        if (filled) return element
+        const filled = fill_zipped(Cursors(T, 0), 0, &zipped.private.cursors, &element)
+        if (filled) return mn::some(element)
         return null
 
 
@@ -100,7 +101,7 @@ private fn CursorElements(type C, comptime index: usize) -> type
     else return reflection::join([IteratorElement(C[index])], CursorElements(C, index + 1))
 
 
-private fn(type E) IteratorElement(type I: Iterator(_, E)) -> type = E
+private fn(type E) IteratorElement(type I: Iterator(I, E)) -> type = E
 
 
 private fn fill_zipped(type C, comptime index: usize, cursors: *C, element: *CursorElements(C, 0)) -> bool

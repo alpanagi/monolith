@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monolith · Testing · 0.1.0 review</title>
+<style>
+* { box-sizing: border-box }
+:root {
+    --edge: clamp(10px, 1.8vw, 36px);
+    --inset: clamp(10px, 1.45vw, 26px);
+    --mono: "Liberation Mono", "Courier New", monospace;
+    --ink: #172c3c;
+    --muted: #526679;
+    color: var(--ink);
+    background: #f3f5f8;
+    font: clamp(112.5%, 1.06vw, 200%)/1.45 "Liberation Sans", Arial, sans-serif;
+    scroll-padding-top: 12px;
+}
+body, h1, h2, h3, h4, p, pre, ol, ul { margin: 0 }
+a { color: inherit; text-decoration: none }
+a:focus-visible { outline: 3px solid #008a98; outline-offset: 3px }
+header {
+    display: flex;
+    align-items: center;
+    gap: 2rem;
+    color: white;
+    background: #102636;
+    padding: 1.6rem calc(var(--edge) + var(--inset));
+    overflow: hidden;
+    position: relative;
+}
+.identity { margin-right: auto }
+.identity p { color: #86e3cf; font-size: .88rem; font-weight: bold; text-transform: uppercase; letter-spacing: .14em }
+h1 { display: flex; align-items: center; flex-wrap: wrap; gap: .3em; font-size: clamp(2.15rem, 4.6vw, 4rem); line-height: 1.16; letter-spacing: -.04em; margin-top: .18em }
+h1 span { color: #d7f6f0; font-size: clamp(.85rem, 1.4vw, 1.12rem); background: #203f50; padding: .5em .8em; border-radius: 6px; letter-spacing: 0 }
+.totals { display: flex; gap: 2.4rem; text-align: right; color: #c7dce5; align-self: flex-end }
+.totals b { display: block; font-size: 2.3rem; line-height: 1.1; color: white }
+header svg { width: max(160px, 20vw); height: 100%; position: absolute; right: 0; top: 0 }
+header { padding-right: calc(max(160px, 20vw) + 2rem) }
+.teal { --shade: #e2f2ef; --accent: #006960 }
+.blue { --shade: #e6eefb; --accent: #2959a3 }
+.purple { --shade: #f1eafb; --accent: #70439a }
+.orange { --shade: #fceddf; --accent: #994112 }
+.cyan { --shade: #e0f0f5; --accent: #166378 }
+.rose { --shade: #fae8ef; --accent: #983b5a }
+nav, .chapter { margin: var(--edge); padding: var(--inset); border-radius: 12px }
+nav { background: white; border: 1px solid #d8e1e9 }
+.heading { display: flex; align-items: center; gap: .85rem; margin-bottom: 1rem }
+h2 { font-size: clamp(1.28rem, 2.1vw, 1.75rem); line-height: 1.2; margin-right: auto }
+.heading p { color: var(--muted) }
+.directory { display: grid; grid-template-rows: repeat(2, auto); grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-flow: column; column-gap: 2.4vw }
+.directory a { display: flex; align-items: center; gap: .7rem; border-top: 1px solid #e1e7ef; padding: .43rem .2rem; font-weight: bold; line-height: 1.23 }
+.directory a:hover { color: var(--accent); background: color-mix(in srgb, var(--shade) 55%, white) }
+.directory b, .number, .badge { background: var(--shade); color: var(--accent); font: bold .91rem/1.4 var(--mono); padding: .12em .53em; border-radius: 5px }
+.directory span { margin-right: auto }
+.directory i { width: clamp(36px, 5vw, 90px); height: 6px; background: #e9eef3; border-radius: 6px; flex-shrink: 0 }
+.directory i::after { display: block; content: ""; height: 100%; border-radius: inherit; background: var(--accent); width: var(--share) }
+.directory strong { color: var(--muted); font: bold .94rem var(--mono); min-width: 2ch; text-align: right }
+.chapter { background: var(--shade) }
+.badge { color: white; background: var(--accent); font-size: 1.18rem; padding: .23em .55em }
+.chapter .heading p { color: var(--accent); font-weight: bold; padding-right: 1.15rem; border-right: 1px solid #b6c8d0 }
+.back, h3, h4 { color: var(--accent); font-weight: bold }
+.back { font-size: .94rem; padding: .2rem; white-space: nowrap }
+.back:hover, h3 a:hover, h4 a:hover { text-decoration: underline }
+h3, h4 { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; line-height: 1.25; margin: 1.4rem .1rem .62rem }
+h3 { font-size: 1.27rem }
+h4 { font-size: 1.04rem; margin-top: .95rem }
+h3 .back, h4 .back { font-size: .9rem }
+.rules { display: flex; flex-wrap: wrap; gap: .65rem }
+.rule {
+    display: flex;
+    gap: .7rem;
+    flex: 1 1 21rem;
+    min-width: 0;
+    max-width: 100%;
+    padding: .65rem .82rem .65rem .68rem;
+    border: 1px solid #cdd9e2;
+    border-radius: 8px;
+    background: white;
+    font-size: 1rem;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+.compact { flex-basis: 16rem }
+.medium { flex-basis: 28rem }
+.wide { flex-basis: 38rem }
+.long { flex-basis: 51rem }
+.full { flex-basis: 100% }
+.rule:hover { border-color: var(--accent) }
+.rule:target { outline: 2px solid var(--accent); outline-offset: 1px }
+.number { flex: none; align-self: flex-start; font-size: .87rem }
+.number:hover, .rule:target .number { background: var(--accent); color: white }
+.content { min-width: 0; flex: auto }
+.content > strong { display: block; font-size: 1rem; margin-bottom: .15em }
+.content > p + p { margin-top: .25em }
+code, pre { font-family: var(--mono); color: #095788; font-size: .92em; white-space: pre-wrap }
+.rule.illustrated {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: 1fr auto;
+    min-width: min(100%, var(--example-width, 0px));
+    row-gap: 0;
+    padding: 0;
+}
+.illustrated > .number { margin: .65rem 0 0 .68rem }
+.illustrated > .content { padding: .65rem .82rem .65rem 0 }
+.example {
+    grid-column: 1 / -1;
+    background: #fff7e6;
+    border-top: 1px solid #efdfbb;
+    border-radius: 0 0 7px 7px;
+    padding: .55rem .82rem;
+    color: #473b29;
+    font-size: .96rem;
+}
+.example figure { margin: 0 }
+.example figure + figure { margin-top: .5rem; border-top: 1px solid #efdfbb; padding-top: .5rem }
+.example figcaption {
+    color: #80500f;
+    font-size: .73rem;
+    font-weight: bold;
+    text-transform: uppercase;
+    letter-spacing: .06em;
+    margin-bottom: .14rem;
+}
+.example .valid { color: #106451 }
+.example .invalid { color: #a22d36 }
+.rule .example pre { margin: 0; border: 0; border-radius: 0; padding: 0; background: none; font-size: .95em; line-height: 1.4 }
+.example code { font-size: inherit; overflow-wrap: anywhere }
+.reference { font-weight: bold; font-size: .94em; background: #ffeaee; border: 1px solid #f5ced7; color: #a71f3e; padding: 0 .24em; border-radius: 4px; box-decoration-break: clone; -webkit-box-decoration-break: clone }
+.reference b { color: #b51e42; font: bold .94em var(--mono); white-space: nowrap }
+.reference:hover { text-decoration: underline; background: #ffdae2 }
+ol, ul { list-style: none; padding: 0; display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .5rem; counter-reset: level }
+li, pre { border-radius: 5px; background: #f4f7fa; border: 1px solid #dee7ee; padding: .42rem .65rem; min-width: 0 }
+ol li { counter-increment: level; flex: auto }
+ol li::before { content: counter(level, decimal-leading-zero); font: bold .84rem var(--mono); margin-right: .55rem; color: var(--accent) }
+ul li { flex: 1 1 20rem }
+pre { margin-top: .5rem }
+footer { display: flex; align-items: center; justify-content: space-between; background: #102636; color: white; padding: 1.1rem calc(var(--edge) + var(--inset)); font-weight: bold; gap: 1rem }
+footer .back { color: #86e3cf }
+@media (max-width: 1080px) {
+    .directory { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, auto) }
+    .totals { gap: 1.35rem }
+}
+@media (max-width: 790px) {
+    .totals, nav p, .chapter .heading p { display: none }
+    .directory i { display: none }
+    .heading { gap: .55rem }
+    header { padding-block: 1.15rem }
+    .rule { padding: .6rem; gap: .5rem }
+}
+@media (max-width: 610px) {
+    .directory { display: flex; flex-direction: column }
+    .directory i { display: block; width: 14vw }
+    .heading { margin-bottom: .72rem }
+    h3 .back, h4 .back { display: none }
+    h3 { margin-top: 1rem; font-size: 1.14rem }
+    h2 { font-size: 1.17rem }
+    .badge { font-size: .96rem }
+    .back { font-size: .85rem }
+    header svg { display: none }
+    header { padding-right: var(--edge) }
+    .identity p { font-size: .76rem }
+    .rule { flex-basis: 100% }
+}
+@media (max-width: 410px) {
+    .directory i { display: none }
+    .heading { flex-wrap: wrap }
+    .chapter h2 { flex: 1; min-width: 8rem }
+    .number { padding-inline: .35em }
+}
+@media print {
+    header svg, .back { display: none }
+    header { padding: 1rem }
+    .rule, .directory a { break-inside: avoid }
+    .heading, h3, h4 { break-after: avoid }
+    :root { print-color-adjust: exact }
+}
+</style>
+</head>
+<body>
+
+<header>
+<div class="identity"><p>Testing</p><h1>Monolith <span>0.1.0 review</span></h1></div>
+<div class="totals"><div><b>4</b> chapters</div><div><b>34</b> rules</div></div>
+<svg aria-hidden="true" viewBox="-145 -42 290 156" preserveAspectRatio="xMidYMid slice">
+
+<path d="M-424 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-424 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-382 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-382 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-340 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-340 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-298 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-298 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-256 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-256 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-214 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-214 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-172 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-172 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-130 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-130 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-88 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-88 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-46 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-46 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-4 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M-4 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M38 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M38 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M80 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M80 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M122 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M122 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M164 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M164 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M206 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M206 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M248 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M248 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M290 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M290 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M332 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M332 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M374 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M374 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<path d="M416 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
+<path d="M416 -42l312 156" transform="scale(1,1)" stroke="#1b384a" fill="none"/>
+<g transform="translate(0 68)"><path d="M-65 -1l65 -32 65 32-65 32Z" fill="#148d8a"/><path d="M-65 -1l65 32v13l-65 -32Z" fill="#25ac99"/><path d="M65 -1l-65 32v13l65 -32Z" fill="#147675"/></g>
+<g transform="translate(0 34)"><path d="M-65 -1l65 -32 65 32-65 32Z" fill="#20ad99"/><path d="M-65 -1l65 32v13l-65 -32Z" fill="#4bd2ae"/><path d="M65 -1l-65 32v13l65 -32Z" fill="#1b958f"/></g>
+<g transform="translate(0 0)"><path d="M-65 -1l65 -32 65 32-65 32Z" fill="#a5f4db"/><path d="M-65 -1l65 32v13l-65 -32Z" fill="#76e5c4"/><path d="M65 -1l-65 32v13l65 -32Z" fill="#31bba5"/></g>
+</svg>
+</header>
+<nav id="chapters" aria-labelledby="index-title">
+<div class="heading"><h2 id="index-title">Chapters</h2><p>Select a chapter to go to its rules</p></div>
+<div class="directory">
+<a href="#chapter-1" class="teal"><b>01</b><span>Test Declarations</span><i style="--share: 75.00%"></i><strong>9</strong></a>
+<a href="#chapter-2" class="blue"><b>02</b><span>Function Replacements</span><i style="--share: 100.00%"></i><strong>12</strong></a>
+<a href="#chapter-3" class="purple"><b>03</b><span>Test Discovery</span><i style="--share: 41.67%"></i><strong>5</strong></a>
+<a href="#chapter-4" class="orange"><b>04</b><span>Execution and Reporting</span><i style="--share: 66.67%"></i><strong>8</strong></a>
+</div>
+</nav>
+<main>
+<section class="chapter teal" id="chapter-1" aria-labelledby="title-1">
+<div class="heading"><span class="badge">01</span><h2 id="title-1">Test Declarations</h2><p>9 rules</p><a class="back" href="#chapters">Chapters ↑</a></div>
+<div class="rules">
+<article class="rule illustrated medium" id="rule-1-1" style="--example-width: 44ch" data-line="3"><a class="number" href="#rule-1-1" title="01/01 · Test Declarations · Source line 3" aria-label="Rule 01/01">01</a><div class="content"><p><code>test</code> followed by a text literal and an indented block declares a test at the top level of a module. A missing literal or block, or a test inside another declaration, is a compile-time error.</p></div><div class="example">
+<figure><figcaption>Example</figcaption><pre><code>import mn::test::expect
+
+fn double(value: u32) -&gt; u32 = value * 2
+
+test "double multiplies by two"
+    try expect(double(3) == 6)</code></pre></figure>
+</div></article>
+<article class="rule" id="rule-1-2" data-line="4"><a class="number" href="#rule-1-2" title="01/02 · Test Declarations · Source line 4" aria-label="Rule 01/02">02</a><div class="content"><p>Any module can declare any number of tests. Tests can share the same text.</p></div></article>
+<article class="rule" id="rule-1-3" data-line="5"><a class="number" href="#rule-1-3" title="01/03 · Test Declarations · Source line 5" aria-label="Rule 01/03">03</a><div class="content"><p>The text identifies the test in the report. A test has no name and cannot be called or referenced.</p></div></article>
+<article class="rule" id="rule-1-4" data-line="6"><a class="number" href="#rule-1-4" title="01/04 · Test Declarations · Source line 6" aria-label="Rule 01/04">04</a><div class="content"><p>A test has access to its module's imports and declarations, including private declarations.</p></div></article>
+<article class="rule medium" id="rule-1-5" data-line="7"><a class="number" href="#rule-1-5" title="01/05 · Test Declarations · Source line 7" aria-label="Rule 01/05">05</a><div class="content"><p>The compiler checks the block as a function body with no parameters and return type <code>!void</code>. It infers the error set. <code>try</code>, <code>return</code>, <code>defer</code>, <code>errdefer</code> and <code>with</code> work as in a function.</p></div></article>
+<article class="rule wide" id="rule-1-6" data-line="8"><a class="number" href="#rule-1-6" title="01/06 · Test Declarations · Source line 8" aria-label="Rule 01/06">06</a><div class="content"><p>The runner supplies a separate <code>mn::test::TrackingAllocator</code> to each test that needs an allocator. A test that supplies its own allocator wherever needed receives none (see <a class="reference" href="SPECIFICATION.html#section-17-8">Specification <b>17/08–10</b> Allocator Requirements</a>).</p></div></article>
+<article class="rule medium" id="rule-1-7" data-line="9"><a class="number" href="#rule-1-7" title="01/07 · Test Declarations · Source line 9" aria-label="Rule 01/07">07</a><div class="content"><p>A test can select <code>memory::None</code> in place of its tracking allocator.</p><p>The compiler rejects attempts to allocate, resize or free memory through it (see <a class="reference" href="SPECIFICATION.html#section-17-4">Specification <b>17/04–07</b> Setting the Allocator</a>).</p></div></article>
+<article class="rule medium" id="rule-1-8" data-line="10"><a class="number" href="#rule-1-8" title="01/08 · Test Declarations · Source line 10" aria-label="Rule 01/08">08</a><div class="content"><p>Returning an error fails the test. A test that returns successfully or reaches the end of its block passes if its memory checks succeed (see <a class="reference" href="#chapter-4"><b>04/01–08</b> Execution and Reporting</a>).</p></div></article>
+<article class="rule medium" id="rule-1-9" data-line="11"><a class="number" href="#rule-1-9" title="01/09 · Test Declarations · Source line 11" aria-label="Rule 01/09">09</a><div class="content"><p>A program build checks every test in its modules. A compile-time error in a test fails the build. The program executable excludes tests.</p></div></article>
+</div>
+</section>
+<section class="chapter blue" id="chapter-2" aria-labelledby="title-2">
+<div class="heading"><span class="badge">02</span><h2 id="title-2">Function Replacements</h2><p>12 rules</p><a class="back" href="#chapters">Chapters ↑</a></div>
+<div class="rules">
+<article class="rule medium" id="rule-2-1" data-line="15"><a class="number" href="#rule-2-1" title="02/01 · Function Replacements · Source line 15" aria-label="Rule 02/01">01</a><div class="content"><p><code>with path = replacement</code> replaces a function in a test. The statement can appear at any depth in the test block. Using it outside a test is a compile-time error.</p></div></article>
+<article class="rule medium" id="rule-2-2" data-line="16"><a class="number" href="#rule-2-2" title="02/02 · Function Replacements · Source line 16" aria-label="Rule 02/02">02</a><div class="content"><p>The path can name a top-level function, a function declared in a type or an external function. A path to a module, type or constant is a compile-time error.</p></div></article>
+<article class="rule wide" id="rule-2-3" data-line="17"><a class="number" href="#rule-2-3" title="02/03 · Function Replacements · Source line 17" aria-label="Rule 02/03">03</a><div class="content"><p>The replacement is a function path or <code>value.name</code>, where <code>value</code> is a local constant or variable in scope in the test. <code>value.name</code> binds <code>value</code> as the first argument, by value or by pointer as in a method call. Any other form is a compile-time error.</p></div></article>
+<article class="rule wide" id="rule-2-4" data-line="18"><a class="number" href="#rule-2-4" title="02/04 · Function Replacements · Source line 18" aria-label="Rule 02/04">04</a><div class="content"><p>The signatures must match in type parameters, constraints, parameter types and return type, including the error set. The comparison excludes a bound first argument. The compiler compares generic types for each instance used. A mismatch is a compile-time error showing both functions and their signatures.</p></div></article>
+<article class="rule illustrated wide" id="rule-2-5" style="--example-width: 47ch" data-line="19"><a class="number" href="#rule-2-5" title="02/05 · Function Replacements · Source line 19" aria-label="Rule 02/05">05</a><div class="content"><p>The replacement applies to later calls in the block and its nested blocks. It also applies to every call they make, even in other modules or the standard library. A later replacement of the same function takes precedence until its block ends. Earlier calls, calls outside the block and other tests are unaffected.</p></div><div class="example">
+<figure><figcaption>Example</figcaption><pre><code>import mn::test::expect
+import mn::time::WallTime
+
+fn stamp -&gt; i64 = WallTime::now().seconds
+
+fn fixed_now -&gt; WallTime
+    return { seconds = 7, nanoseconds = 0 }
+
+test "stamp uses the fixed clock"
+    with WallTime::now = fixed_now
+    try expect(stamp() == 7)</code></pre></figure>
+</div></article>
+<article class="rule illustrated wide" id="rule-2-6" style="--example-width: 48ch" data-line="20"><a class="number" href="#rule-2-6" title="02/06 · Function Replacements · Source line 20" aria-label="Rule 02/06">06</a><div class="content"><p><code>with Typeclass(T)::name = replacement</code> selects the instance function for the given concrete types. The compiler resolves the instance parameters before comparing signatures. A generic or blanket instance keeps its original behavior for other types.</p></div><div class="example">
+<figure><figcaption>Example</figcaption><pre><code>with stream::Reader(File)::read = files.read</code></pre></figure>
+</div></article>
+<article class="rule medium" id="rule-2-7" data-line="21"><a class="number" href="#rule-2-7" title="02/07 · Function Replacements · Source line 21" aria-label="Rule 02/07">07</a><div class="content"><p>Each type argument must be explicit. <code>_</code>, a missing instance or an unknown typeclass function is a compile-time error identifying the invalid target.</p></div></article>
+<article class="rule medium" id="rule-2-8" data-line="22"><a class="number" href="#rule-2-8" title="02/08 · Function Replacements · Source line 22" aria-label="Rule 02/08">08</a><div class="content"><p>Every call that selects the replaced instance function for those types uses the replacement, including method calls, qualified calls and calls in generic code.</p></div></article>
+<article class="rule" id="rule-2-9" data-line="23"><a class="number" href="#rule-2-9" title="02/09 · Function Replacements · Source line 23" aria-label="Rule 02/09">09</a><div class="content"><p>A <code>for</code> loop uses the replacements in effect at the loop for its implicit <code>iterator</code> and <code>next</code> calls and the functions they call.</p></div></article>
+<article class="rule medium" id="rule-2-10" data-line="24"><a class="number" href="#rule-2-10" title="02/10 · Function Replacements · Source line 24" aria-label="Rule 02/10">10</a><div class="content"><p>Inside the replacement and any function it calls, the replaced path refers to the original function. This lets a replacement call the original.</p></div></article>
+<article class="rule medium" id="rule-2-11" data-line="25"><a class="number" href="#rule-2-11" title="02/11 · Function Replacements · Source line 25" aria-label="Rule 02/11">11</a><div class="content"><p>A replacement that needs an allocator receives the allocator of the call it replaces. If that call has none, the compiler reports an error at the replacement.</p></div></article>
+<article class="rule" id="rule-2-12" data-line="26"><a class="number" href="#rule-2-12" title="02/12 · Function Replacements · Source line 26" aria-label="Rule 02/12">12</a><div class="content"><p>Replacements generate no code in program executables or in tests that use none.</p></div></article>
+</div>
+</section>
+<section class="chapter purple" id="chapter-3" aria-labelledby="title-3">
+<div class="heading"><span class="badge">03</span><h2 id="title-3">Test Discovery</h2><p>5 rules</p><a class="back" href="#chapters">Chapters ↑</a></div>
+<div class="rules">
+<article class="rule medium" id="rule-3-1" data-line="30"><a class="number" href="#rule-3-1" title="03/01 · Test Discovery · Source line 30" aria-label="Rule 03/01">01</a><div class="content"><p>A test build includes every <code>.mn</code> file under the source directory, regardless of imports. Module paths are relative to that directory. The test runner neither requires <code>main.mn</code> nor calls <code>main</code>. A test build loads library modules through imports and automatically loads <code>mn::test</code> when a module declares a test.</p></div></article>
+<article class="rule wide" id="rule-3-2" data-line="31"><a class="number" href="#rule-3-2" title="03/02 · Test Discovery · Source line 31" aria-label="Rule 03/02">02</a><div class="content"><p>If the test directory is distinct, it contributes every <code>.mn</code> file beneath it. Each module path starts with the last component of the test directory and continues with the file's relative path. If both directories are the same, each file defines a single source module.</p></div></article>
+<article class="rule medium" id="rule-3-3" data-line="32"><a class="number" href="#rule-3-3" title="03/03 · Test Discovery · Source line 32" aria-label="Rule 03/03">03</a><div class="content"><p>Modules in the test directory import source modules by their usual paths and other test modules by their prefixed paths. Access across module boundaries follows the usual privacy rules (see <a class="reference" href="SPECIFICATION.html#chapter-15">Specification <b>15/01–07</b> Privacy</a>).</p></div></article>
+<article class="rule medium" id="rule-3-4" data-line="33"><a class="number" href="#rule-3-4" title="03/04 · Test Discovery · Source line 33" aria-label="Rule 03/04">04</a><div class="content"><p>For a distinct test directory, its last component must be a valid module name. A top-level source module or directory with that name is a compile-time error identifying the conflict.</p></div></article>
+<article class="rule medium" id="rule-3-5" data-line="34"><a class="number" href="#rule-3-5" title="03/05 · Test Discovery · Source line 34" aria-label="Rule 03/05">05</a><div class="content"><p>The runner executes tests from the source and test directories. Tests in imported library modules run when the library itself is the source directory.</p></div></article>
+</div>
+</section>
+<section class="chapter orange" id="chapter-4" aria-labelledby="title-4">
+<div class="heading"><span class="badge">04</span><h2 id="title-4">Execution and Reporting</h2><p>8 rules</p><a class="back" href="#chapters">Chapters ↑</a></div>
+<div class="rules">
+<article class="rule medium" id="rule-4-1" data-line="38"><a class="number" href="#rule-4-1" title="04/01 · Execution and Reporting · Source line 38" aria-label="Rule 04/01">01</a><div class="content"><p>The runner executes tests one at a time in module path order, then in declaration order within each file. A failed test does not stop the remaining tests.</p></div></article>
+<article class="rule" id="rule-4-2" data-line="39"><a class="number" href="#rule-4-2" title="04/02 · Execution and Reporting · Source line 39" aria-label="Rule 04/02">02</a><div class="content"><p>The runner writes results to standard error. Each file with tests starts with its path. A blank line separates files.</p></div></article>
+<article class="rule medium" id="rule-4-3" data-line="40"><a class="number" href="#rule-4-3" title="04/03 · Execution and Reporting · Source line 40" aria-label="Rule 04/03">03</a><div class="content"><p>Before running each test, the runner writes four spaces and the test text without quotation marks. On success it ends the line. On failure it appends two spaces, <code>failed:</code>, a space and the error name before ending the line.</p></div></article>
+<article class="rule wide" id="rule-4-4" data-line="41"><a class="number" href="#rule-4-4" title="04/04 · Execution and Reporting · Source line 41" aria-label="Rule 04/04">04</a><div class="content"><p>The runner checks each test's tracking allocator after all deferred statements have run. A returned error takes precedence over allocator faults. Otherwise the first recorded fault fails the test. If there is no fault, any live allocation fails the test with <code>Leaked</code>.</p></div></article>
+<article class="rule medium" id="rule-4-5" data-line="42"><a class="number" href="#rule-4-5" title="04/05 · Execution and Reporting · Source line 42" aria-label="Rule 04/05">05</a><div class="content"><p>The runner releases the tracking table and any remaining allocations after the check. Tests without a tracking allocator skip this check.</p></div></article>
+<article class="rule medium" id="rule-4-6" data-line="43"><a class="number" href="#rule-4-6" title="04/06 · Execution and Reporting · Source line 43" aria-label="Rule 04/06">06</a><div class="content"><p>When <code>try expect(condition)</code> fails, the report shows the test text and <code>Failed</code>. It omits the location of the assertion and the compared values.</p></div></article>
+<article class="rule illustrated" id="rule-4-7" style="--example-width: 48ch" data-line="44"><a class="number" href="#rule-4-7" title="04/07 · Execution and Reporting · Source line 44" aria-label="Rule 04/07">07</a><div class="content"><p>A blank line separates the results from the counts of passed and failed tests. With no tests, the runner writes just the counts.</p></div><div class="example">
+<figure><figcaption>Example</figcaption><pre><code>tests/index.mn
+    finds a duplicate
+    rejects a missing file  failed: NotFound
+
+tests/list.mn
+    fills the gap with the last element
+
+2 passed, 1 failed</code></pre></figure>
+</div></article>
+<article class="rule medium" id="rule-4-8" data-line="45"><a class="number" href="#rule-4-8" title="04/08 · Execution and Reporting · Source line 45" aria-label="Rule 04/08">08</a><div class="content"><p>Output from the tests themselves goes directly to the streams they write to. The test executable exits with status <code>1</code> if any test failed and <code>0</code> otherwise.</p></div></article>
+</div>
+</section>
+</main>
+<footer>Monolith · Testing<a class="back" href="#chapters">Chapters ↑</a></footer>
+<script>
+const landmarks = Array.from(document.querySelectorAll("nav, .chapter, h3, h4, .rule"));
+let previousWidth = document.documentElement.clientWidth;
+let readingPosition;
+
+function rememberPosition() {
+    if (previousWidth !== document.documentElement.clientWidth) return;
+    if (window.scrollY < 10) {
+        readingPosition = null;
+        return;
+    }
+    let lower = 0;
+    let upper = landmarks.length;
+    while (lower < upper) {
+        const middle = Math.floor((lower + upper) / 2);
+        if (landmarks[middle].getBoundingClientRect().top < 24) {
+            lower = middle + 1;
+        } else {
+            upper = middle;
+        }
+    }
+    let index = Math.max(0, lower - 1);
+    const top = landmarks[index].getBoundingClientRect().top;
+    const target = document.querySelector(":target");
+    if (target && Math.abs(target.getBoundingClientRect().top - top) < 1) {
+        readingPosition = { element: target, top };
+        return;
+    }
+    while (index > 0 && landmarks[index - 1].getBoundingClientRect().top === top) {
+        index--;
+    }
+    readingPosition = { element: landmarks[index], top };
+}
+
+function restorePosition() {
+    const width = document.documentElement.clientWidth;
+    if (width === previousWidth) return;
+    previousWidth = width;
+    if (!readingPosition) return;
+    const { element, top } = readingPosition;
+    const bounds = element.getBoundingClientRect();
+    window.scrollBy(0, bounds.top - Math.max(top, 12 - bounds.height));
+}
+
+window.addEventListener("scroll", rememberPosition, { passive: true });
+window.addEventListener("resize", restorePosition);
+window.addEventListener("pageshow", rememberPosition);
+</script>
+</body>
+</html>

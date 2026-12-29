@@ -76,6 +76,7 @@ pub const Case = struct {
 pub const Origin = struct {
     function: ?ast.Resolution.Function = null,
     arguments: []const Type = &.{},
+    mixed_application: ?*const Application = null,
 };
 
 pub const Field = struct {
@@ -91,7 +92,11 @@ pub const Array = struct {
     length: u64,
     element: Type,
     variables: bool = false,
-    length_variable: ?Variable = null,
+    length_pattern: ?ValuePattern = null,
+
+    fn lengthPattern(self: *const Array) ValuePattern {
+        return self.length_pattern orelse .{ .known = .{ .type = .{ .number = .usize }, .value = .{ .integer = .{ .unsigned = self.length } } } };
+    }
 };
 
 pub const Slice = struct {
@@ -144,6 +149,7 @@ pub const Scope = enum {
 pub const Application = struct {
     constructor: Constructor,
     arguments: []const Type,
+    values: []const ValuePattern = &.{},
     variables: bool = true,
 };
 
@@ -158,7 +164,35 @@ const placeholder_length: u64 = 1;
 pub const Argument = union(enum) {
     type: Type,
     constructor: Constructor,
-    length: u64,
+    value: Bound,
+
+    pub fn same(self: Argument, other: Argument) bool {
+        if (self == .value) return other == .value and self.value.same(other.value);
+        return std.meta.eql(self, other);
+    }
+};
+
+pub const ValuePattern = union(enum) {
+    variable: Variable,
+    known: Bound,
+    computed: *const ast.Expression,
+
+    fn same(self: ValuePattern, other: ValuePattern) bool {
+        return switch (self) {
+            .known => |bound| other == .known and bound.same(other.known),
+            .variable => |variable| other == .variable and std.meta.eql(variable, other.variable),
+            .computed => |computed| other == .computed and ast.sameComputation(computed, other.computed),
+        };
+    }
+};
+
+pub const Bound = struct {
+    type: Type,
+    value: Value,
+
+    pub fn same(self: Bound, other: Bound) bool {
+        return std.meta.eql(self.type, other.type) and self.value.isSameKey(other.value);
+    }
 };
 
 pub const Registry = struct {
@@ -190,7 +224,7 @@ pub const Registry = struct {
         element: Type,
     ) std.mem.Allocator.Error!*const Array {
         for (self.arrays.items) |array| {
-            if (array.length_variable == null and array.length == length and std.meta.eql(array.element, element)) return array;
+            if (array.length_pattern == null and array.length == length and std.meta.eql(array.element, element)) return array;
         }
         const array = try allocator.create(Array);
         array.* = .{ .length = length, .element = element, .variables = hasVariables(element) };
@@ -198,19 +232,25 @@ pub const Registry = struct {
         return array;
     }
 
-    pub fn addLengthVariableArray(
+    pub fn addPatternArray(
         self: *Registry,
         allocator: std.mem.Allocator,
-        variable: Variable,
+        pattern: ValuePattern,
         element: Type,
     ) std.mem.Allocator.Error!*const Array {
+        if (pattern == .known) return self.addArray(allocator, @intCast(pattern.known.value.integer.unsigned), element);
         for (self.arrays.items) |array| {
-            if (std.meta.eql(array.length_variable, variable) and std.meta.eql(array.element, element)) return array;
+            const previous = array.length_pattern orelse continue;
+            if (previous.same(pattern) and std.meta.eql(array.element, element)) return array;
         }
         const array = try allocator.create(Array);
-        array.* = .{ .length = placeholder_length, .element = element, .variables = true, .length_variable = variable };
+        array.* = .{ .length = placeholder_length, .element = element, .variables = true, .length_pattern = pattern };
         try self.arrays.append(allocator, array);
         return array;
+    }
+
+    pub fn readOnlyBytes(self: *Registry, allocator: std.mem.Allocator) std.mem.Allocator.Error!Type {
+        return .{ .slice = try self.addSlice(allocator, .{ .number = .u8 }, true) };
     }
 
     pub fn addSlice(
@@ -263,7 +303,8 @@ pub const Registry = struct {
         allocator: std.mem.Allocator,
         error_set: *const Enum,
         value: Type,
-    ) std.mem.Allocator.Error!*const Result {
+    ) ResultError!*const Result {
+        if (isErrorSet(value)) return error.ErrorSetAsSuccess;
         for (self.results.items) |result| {
             if (result.error_set == error_set and std.meta.eql(result.value, value)) return result;
         }
@@ -393,16 +434,31 @@ pub const Registry = struct {
         constructor: Constructor,
         arguments: []const Type,
     ) std.mem.Allocator.Error!*const Application {
+        return self.addMixedApplication(allocator, constructor, arguments, &.{});
+    }
+
+    pub fn addMixedApplication(
+        self: *Registry,
+        allocator: std.mem.Allocator,
+        constructor: Constructor,
+        arguments: []const Type,
+        values: []const ValuePattern,
+    ) std.mem.Allocator.Error!*const Application {
         for (self.applications.items) |application| {
             if (!std.meta.eql(application.constructor, constructor)) continue;
-            if (isSameElements(application.arguments, arguments)) return application;
+            if (!isSameElements(application.arguments, arguments) or values.len != application.values.len) continue;
+            for (values, application.values) |value, previous| {
+                if (!value.same(previous)) break;
+            } else return application;
         }
         const application = try allocator.create(Application);
-        application.* = .{ .constructor = constructor, .arguments = try allocator.dupe(Type, arguments) };
+        application.* = .{ .constructor = constructor, .arguments = try allocator.dupe(Type, arguments), .values = try allocator.dupe(ValuePattern, values) };
         try self.applications.append(allocator, application);
         return application;
     }
 };
+
+pub const ResultError = std.mem.Allocator.Error || error{ErrorSetAsSuccess};
 
 pub fn findBuiltInType(name: []const u8) ?Type {
     if (findNumberType(name)) |number| return .{ .number = number };
@@ -422,6 +478,9 @@ pub fn containsVariable(value_type: Type, scope: Scope) bool {
         .variable => |variable| variable.scope == scope,
         .application => |application| {
             if (application.constructor == .variable and application.constructor.variable.scope == scope) return true;
+            for (application.values) |value| {
+                if (containsValueVariable(value, scope)) return true;
+            }
             for (application.arguments) |argument| {
                 if (containsVariable(argument, scope)) return true;
             }
@@ -430,7 +489,7 @@ pub fn containsVariable(value_type: Type, scope: Scope) bool {
         .number, .boolean, .void, .type, .@"struct", .@"enum" => false,
         .pointer => |pointer| containsVariable(pointer.target, scope),
         .slice => |slice| containsVariable(slice.element, scope),
-        .array => |array| (array.length_variable != null and array.length_variable.?.scope == scope) or containsVariable(array.element, scope),
+        .array => |array| (array.length_pattern != null and containsValueVariable(array.length_pattern.?, scope)) or containsVariable(array.element, scope),
         .optional => |optional| containsVariable(optional.child, scope),
         .result => |result| containsVariable(result.value, scope),
         .tuple => |tuple| {
@@ -452,7 +511,7 @@ pub fn matchArgument(pattern: Argument, concrete: Argument, scope: Scope, assign
     return switch (pattern) {
         .type => |pattern_type| concrete == .type and (matchReadOnly(pattern_type, concrete.type, scope, assigned, reads_only) orelse matchType(pattern_type, concrete.type, scope, assigned, true)),
         .constructor => |constructor| concrete == .constructor and matchConstructor(constructor, concrete.constructor, scope, assigned),
-        .length => false,
+        .value => pattern.same(concrete),
     };
 }
 
@@ -478,17 +537,16 @@ pub fn matchType(pattern: Type, concrete: Type, scope: Scope, assigned: []?Argum
             return earlier == .type and std.meta.eql(earlier.type, concrete);
         },
         .application => |application| {
-            const constructor: Constructor, const arguments = switch (concrete) {
-                .@"struct" => |struct_type| origin: {
-                    const origin = struct_type.origin orelse return false;
-                    const function = origin.function orelse return false;
-                    break :origin .{ .{ .function = function }, origin.arguments };
-                },
-                .application => |other| .{ other.constructor, other.arguments },
-                else => return false,
-            };
-            if (!matchConstructor(application.constructor, constructor, scope, assigned)) return false;
+            const other = getApplication(concrete, application.constructor == .function and (!exact or application.values.len != 0)) orelse return false;
+            if (!matchConstructor(application.constructor, other.constructor, scope, assigned)) return false;
+            const arguments = other.arguments;
             if (arguments.len != application.arguments.len) return false;
+            if (exact or application.values.len != 0) {
+                if (application.values.len != other.values.len) return false;
+                for (application.values, other.values) |pattern_value, concrete_value| {
+                    if (!matchValue(pattern_value, concrete_value, scope, assigned, exact)) return false;
+                }
+            }
             for (application.arguments, arguments) |argument, concrete_argument| {
                 if (!matchType(argument, concrete_argument, scope, assigned, exact)) return false;
             }
@@ -507,7 +565,7 @@ pub fn matchType(pattern: Type, concrete: Type, scope: Scope, assigned: []?Argum
         },
         .array => |array| {
             if (concrete != .array) return false;
-            if (!matchLength(array, concrete.array, scope, assigned, exact)) return false;
+            if (!matchValue(array.lengthPattern(), concrete.array.lengthPattern(), scope, assigned, exact)) return false;
             return matchType(array.element, concrete.array.element, scope, assigned, exact);
         },
         .optional => |optional| {
@@ -535,17 +593,49 @@ pub fn matchType(pattern: Type, concrete: Type, scope: Scope, assigned: []?Argum
     }
 }
 
-fn matchLength(pattern: *const Array, concrete: *const Array, scope: Scope, assigned: []?Argument, exact: bool) bool {
-    const variable = pattern.length_variable orelse {
-        return concrete.length_variable == null and concrete.length == pattern.length;
+fn getApplication(value_type: Type, mixed: bool) ?Application {
+    return switch (value_type) {
+        .application => |application| application.*,
+        .@"struct" => |struct_type| {
+            const origin = struct_type.origin orelse return null;
+            if (origin.mixed_application) |application| return if (mixed) application.* else null;
+            const function = origin.function orelse return null;
+            return .{ .constructor = .{ .function = function }, .arguments = origin.arguments };
+        },
+        else => null,
     };
-    if (variable.scope != scope) return !exact or std.meta.eql(pattern.length_variable, concrete.length_variable);
-    if (concrete.length_variable != null) return false;
+}
+
+fn containsValueVariable(pattern: ValuePattern, scope: Scope) bool {
+    return switch (pattern) {
+        .known => false,
+        .variable => |variable| variable.scope == scope,
+        .computed => scope == .instance,
+    };
+}
+
+fn matchValue(pattern: ValuePattern, concrete: ValuePattern, scope: Scope, assigned: []?Argument, exact: bool) bool {
+    if (pattern == .computed) return scope == .instance or !exact or pattern.same(concrete);
+    if (pattern == .known) return pattern.same(concrete);
+    const variable = pattern.variable;
+    if (variable.scope != scope) return !exact or pattern.same(concrete);
+    if (concrete != .known) return false;
     const earlier = assigned[variable.index] orelse {
-        assigned[variable.index] = .{ .length = concrete.length };
+        assigned[variable.index] = .{ .value = concrete.known };
         return true;
     };
-    return earlier == .length and earlier.length == concrete.length;
+    return earlier == .value and earlier.value.same(concrete.known);
+}
+
+fn substituteValue(pattern: ValuePattern, arguments: []const Argument, scope: Scope) ValuePattern {
+    if (pattern != .variable or pattern.variable.scope != scope or pattern.variable.index >= arguments.len) return pattern;
+    const argument = arguments[pattern.variable.index];
+    return if (argument == .value) .{ .known = argument.value } else pattern;
+}
+
+fn renameValue(pattern: ValuePattern, from: Scope, to: Scope) ValuePattern {
+    if (pattern != .variable or pattern.variable.scope != from) return pattern;
+    return .{ .variable = .{ .scope = to, .index = pattern.variable.index } };
 }
 
 pub fn substitute(
@@ -554,7 +644,7 @@ pub fn substitute(
     value_type: Type,
     arguments: []const Argument,
     scope: Scope,
-) std.mem.Allocator.Error!Type {
+) ResultError!Type {
     return switch (value_type) {
         .variable => |variable| {
             if (variable.scope != scope or variable.index >= arguments.len) return value_type;
@@ -572,7 +662,9 @@ pub fn substitute(
             for (application.arguments, substituted) |argument, *result| {
                 result.* = try substitute(allocator, registry, argument, arguments, scope);
             }
-            return .{ .application = try registry.addApplication(allocator, constructor, substituted) };
+            const values = try allocator.alloc(ValuePattern, application.values.len);
+            for (application.values, values) |value, *result| result.* = substituteValue(value, arguments, scope);
+            return .{ .application = try registry.addMixedApplication(allocator, constructor, substituted, values) };
         },
         .pointer => |pointer| .{ .pointer = try registry.addPointer(allocator, .{
             .target = try substitute(allocator, registry, pointer.target, arguments, scope),
@@ -586,11 +678,7 @@ pub fn substitute(
         ) },
         .array => |array| {
             const element = try substitute(allocator, registry, array.element, arguments, scope);
-            const variable = array.length_variable orelse {
-                return .{ .array = try registry.addArray(allocator, array.length, element) };
-            };
-            if (variable.scope != scope) return .{ .array = try registry.addLengthVariableArray(allocator, variable, element) };
-            return .{ .array = try registry.addArray(allocator, arguments[variable.index].length, element) };
+            return .{ .array = try registry.addPatternArray(allocator, substituteValue(array.lengthPattern(), arguments, scope), element) };
         },
         .optional => |optional| .{ .optional = try registry.addOptional(
             allocator,
@@ -621,7 +709,7 @@ pub fn renameScope(
     value_type: Type,
     from: Scope,
     to: Scope,
-) std.mem.Allocator.Error!Type {
+) ResultError!Type {
     return switch (value_type) {
         .variable => |variable| {
             if (variable.scope != from) return value_type;
@@ -637,7 +725,9 @@ pub fn renameScope(
             for (application.arguments, renamed) |argument, *result| {
                 result.* = try renameScope(allocator, registry, argument, from, to);
             }
-            return .{ .application = try registry.addApplication(allocator, constructor, renamed) };
+            const values = try allocator.alloc(ValuePattern, application.values.len);
+            for (application.values, values) |value, *result| result.* = renameValue(value, from, to);
+            return .{ .application = try registry.addMixedApplication(allocator, constructor, renamed, values) };
         },
         .pointer => |pointer| .{ .pointer = try registry.addPointer(allocator, .{
             .target = try renameScope(allocator, registry, pointer.target, from, to),
@@ -651,11 +741,7 @@ pub fn renameScope(
         ) },
         .array => |array| {
             const element = try renameScope(allocator, registry, array.element, from, to);
-            const variable = array.length_variable orelse {
-                return .{ .array = try registry.addArray(allocator, array.length, element) };
-            };
-            const scope = if (variable.scope == from) to else variable.scope;
-            return .{ .array = try registry.addLengthVariableArray(allocator, .{ .scope = scope, .index = variable.index }, element) };
+            return .{ .array = try registry.addPatternArray(allocator, renameValue(array.lengthPattern(), from, to), element) };
         },
         .optional => |optional| .{ .optional = try registry.addOptional(
             allocator,
@@ -721,7 +807,7 @@ pub fn unifyArguments(one: []const Argument, two: []const Argument, sides: Sides
             .constructor => |constructor| {
                 if (two_argument != .constructor or !std.meta.eql(constructor, two_argument.constructor)) return false;
             },
-            .length => unreachable,
+            .value => unreachable,
         }
     }
     return true;
@@ -741,7 +827,8 @@ pub const Sides = struct {
 };
 
 pub const Unified = struct {
-    type: Type,
+    type: Type = .void,
+    value: ?ValuePattern = null,
     side: Side,
 };
 
@@ -754,10 +841,8 @@ pub fn isDeclaredEnum(enumeration: *const Enum) bool {
     return enumeration.parts.len == 1 and enumeration.parts[0] == enumeration;
 }
 
-pub fn isResultError(value_type: Type, result: Result) bool {
-    if (value_type != .@"enum" or value_type.@"enum".kind != .error_set) return false;
-    if (result.value != .@"enum") return true;
-    return !isEnumPart(value_type.@"enum", result.value.@"enum");
+pub fn isErrorSet(value_type: Type) bool {
+    return value_type == .@"enum" and value_type.@"enum".kind == .error_set;
 }
 
 pub fn isEnumPart(enumeration: *const Enum, combined: *const Enum) bool {
@@ -950,16 +1035,13 @@ fn unifyType(one: Unified, two: Unified, sides: Sides) bool {
     if (isBindable(right, sides)) return bindVariable(right, left, sides);
     switch (left.type) {
         .application => |application| {
-            const constructor: Constructor, const arguments = switch (right.type) {
-                .@"struct" => |struct_type| origin: {
-                    const origin = struct_type.origin orelse return false;
-                    const function = origin.function orelse return false;
-                    break :origin .{ .{ .function = function }, origin.arguments };
-                },
-                .application => |other| .{ other.constructor, other.arguments },
-                else => return false,
-            };
-            if (!std.meta.eql(application.constructor, constructor) or arguments.len != application.arguments.len) return false;
+            const found = getApplication(right.type, true) orelse return false;
+            const arguments = found.arguments;
+            if (!std.meta.eql(application.constructor, found.constructor) or arguments.len != application.arguments.len) return false;
+            if (application.values.len != found.values.len) return false;
+            for (application.values, found.values) |value, other| {
+                if (!unifyValue(value, left.side, other, right.side, sides)) return false;
+            }
             for (application.arguments, arguments) |argument, other| {
                 if (!unifyType(.{ .type = argument, .side = left.side }, .{ .type = other, .side = right.side }, sides)) return false;
             }
@@ -982,7 +1064,7 @@ fn unifyType(one: Unified, two: Unified, sides: Sides) bool {
         },
         .array => |array| {
             const other = right.type;
-            if (other != .array or !unifyLength(array, left.side, other.array, right.side, sides)) return false;
+            if (other != .array or !unifyValue(array.lengthPattern(), left.side, other.array.lengthPattern(), right.side, sides)) return false;
             return unifyParts(array.element, left.side, other.array.element, right.side, sides);
         },
         .optional => |optional| {
@@ -1012,28 +1094,30 @@ fn unifyType(one: Unified, two: Unified, sides: Sides) bool {
     }
 }
 
-fn unifyLength(one: *const Array, one_side: Side, two: *const Array, two_side: Side, sides: Sides) bool {
-    const left = followLength(.{ .type = .{ .array = one }, .side = one_side }, sides);
-    const right = followLength(.{ .type = .{ .array = two }, .side = two_side }, sides);
-    const left_variable = left.type.array.length_variable;
-    const right_variable = right.type.array.length_variable;
-    if (left_variable != null and left.side == right.side and std.meta.eql(left_variable, right_variable)) return true;
-    if (left_variable != null and sides.rigid != left.side) {
-        sides.find(left.side)[left_variable.?.index] = right;
+fn unifyValue(one: ValuePattern, one_side: Side, two: ValuePattern, two_side: Side, sides: Sides) bool {
+    const left = followValue(.{ .value = one, .side = one_side }, sides);
+    const right = followValue(.{ .value = two, .side = two_side }, sides);
+    const first = left.value.?;
+    const second = right.value.?;
+    if (left.side == right.side and first.same(second)) return true;
+    if (first == .variable and sides.rigid != left.side) {
+        sides.find(left.side)[first.variable.index] = right;
         return true;
     }
-    if (right_variable != null and sides.rigid != right.side) {
-        sides.find(right.side)[right_variable.?.index] = left;
+    if (second == .variable and sides.rigid != right.side) {
+        sides.find(right.side)[second.variable.index] = left;
         return true;
     }
-    if (left_variable != null or right_variable != null) return false;
-    return left.type.array.length == right.type.array.length;
+    if (first == .variable or second == .variable) return false;
+    if (first == .computed and second == .known) return sides.rigid != left.side;
+    if (second == .computed and first == .known) return sides.rigid != right.side;
+    return first.same(second);
 }
 
-fn followLength(term: Unified, sides: Sides) Unified {
+fn followValue(term: Unified, sides: Sides) Unified {
     var current = term;
-    while (current.type.array.length_variable) |variable| {
-        current = sides.find(current.side)[variable.index] orelse return current;
+    while (current.value.? == .variable) {
+        current = sides.find(current.side)[current.value.?.variable.index] orelse return current;
     }
     return current;
 }
@@ -1128,7 +1212,12 @@ pub fn findLayout(value_type: Type) Layout {
         },
         .boolean => .{ .size = 1, .alignment = 1 },
         .pointer => .{ .size = 8, .alignment = 8 },
-        .slice => .{ .size = 16, .alignment = 8 },
+        .slice => |slice| {
+            const pointer: Pointer = .{ .target = slice.element, .many = true, .constant = slice.constant };
+            var layout = findLayout(.{ .pointer = &pointer });
+            layout.append(findLayout(.{ .number = .usize }));
+            return layout.finish();
+        },
         .array => |array| {
             const element = findLayout(array.element);
             return .{ .size = element.size * array.length, .alignment = element.alignment };
@@ -1418,6 +1507,24 @@ test "followPointer: follows a single and a multiple value pointer one level" {
     try std.testing.expectEqual(Type.boolean, followPointer(.{ .pointer = &many }));
     try std.testing.expectEqual(Type{ .pointer = &single }, followPointer(.{ .pointer = &nested }));
     try std.testing.expectEqual(Type.boolean, followPointer(.boolean));
+}
+
+test "matchType: a constructor with value arguments supplies types for Self but cannot bind a constructor parameter" {
+    const constructor: Constructor = .{ .function = .{ .module = 0, .declaration = 1 } };
+    const mixed: Application = .{ .constructor = constructor, .arguments = &.{.boolean} };
+    var origin: Origin = .{ .mixed_application = &mixed };
+    const concrete: Type = .{ .@"struct" = .{ .module = 0, .name = "Buffer", .fields = &.{}, .origin = &origin } };
+    const element: Type = .{ .variable = .{ .scope = .declared, .index = 1 } };
+    const known: Application = .{ .constructor = constructor, .arguments = &.{element} };
+    const unknown: Application = .{ .constructor = .{ .variable = .{ .scope = .declared, .index = 0 } }, .arguments = &.{element} };
+    var assigned: [2]?Argument = .{ null, null };
+
+    try std.testing.expect(!matchType(.{ .application = &unknown }, concrete, .declared, &assigned, false));
+    try std.testing.expect(!matchType(.{ .application = &known }, concrete, .declared, &assigned, true));
+    try std.testing.expectEqual(null, assigned[0]);
+    try std.testing.expectEqual(null, assigned[1]);
+    try std.testing.expect(matchType(.{ .application = &known }, concrete, .declared, &assigned, false));
+    try std.testing.expectEqual(Type.boolean, assigned[1].?.type);
 }
 
 test "findLayout: lays out a result whose error set has no cases as its value, alone and inside an optional and an array" {

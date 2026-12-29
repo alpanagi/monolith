@@ -18,7 +18,12 @@ struct TrackingAllocator
     private count: usize
     private fault: ?Error
 
-    fn init -> Self = { entries = {}, count = 0, fault = null }
+    fn init -> Self
+        return {
+            entries = {},
+            count = 0,
+            fault = null,
+        }
 
 
     fn check(self: const(*Self)) -> Error!void
@@ -51,7 +56,7 @@ struct TrackingAllocator
 
     private fn find(self: *Self, address: *[many]u8) -> ?*Entry
         for *entry in self.entries[0..self.count]
-            if (entry.address == address) return entry
+            if (entry.address == address) return mn::some(entry)
         return null
 
 
@@ -69,7 +74,7 @@ struct TrackingAllocator
 
 
     private fn record_fault(self: *Self, fault: Error)
-        if (self.fault == null) self.fault = fault
+        if (self.fault == null) self.fault = mn::some(fault)
 
     private struct Entry
         address: *[many]u8
@@ -85,7 +90,7 @@ struct TrackingAllocator
 
 instance Allocator(TrackingAllocator)
 
-    fn allocate(tracking: *Self, type T, count: usize) -> memory::Error!*[]T
+    fn allocate(tracking: *TrackingAllocator, type T, count: usize) -> memory::Error!*[]T
         if (count == 0) return {}
         if mn::size(T) == 0
             const empty: *[]T = {}
@@ -97,7 +102,7 @@ instance Allocator(TrackingAllocator)
         return mn::cast(*[many]T, pointer)[0..count]
 
 
-    fn(type T) resize(tracking: *Self, items: *[]T, count: usize) -> bool
+    fn(type T) resize(tracking: *TrackingAllocator, items: *[]T, count: usize) -> bool
         if (count > items.length) return false
         if (mn::size(T) * items.length == 0) return true
         const entry = tracking.find(mn::cast(*[many]u8, items.pointer)) orelse return false
@@ -106,7 +111,7 @@ instance Allocator(TrackingAllocator)
         return true
 
 
-    fn(type T) free(tracking: *Self, items: const(*[]T))
+    fn(type T) free(tracking: *TrackingAllocator, items: const(*[]T))
         const length = mn::size(T) * items.length
         if (length == 0) return
         tracking.release(mn::cast(*[many]u8, items.pointer), length)
@@ -114,7 +119,7 @@ instance Allocator(TrackingAllocator)
 
 instance Deinit(TrackingAllocator)
 
-    fn deinit(tracking: *Self)
-        for entry in tracking.entries[0..tracking.count]
+    fn deinit(tracking: *TrackingAllocator)
+        for entry in tracking.private.entries[0..tracking.private.count]
             if (entry.is_live) mn_runtime_memory_free(entry.address)
-        if (tracking.entries.length != 0) mn_runtime_memory_free(mn::cast(*[many]u8, tracking.entries.pointer))
+        if (tracking.private.entries.length != 0) mn_runtime_memory_free(mn::cast(*[many]u8, tracking.private.entries.pointer))

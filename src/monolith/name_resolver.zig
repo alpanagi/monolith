@@ -32,7 +32,6 @@ pub const NameResolver = struct {
     module_index: usize = 0,
     constant_depth: usize = 0,
     self_type: ?types.Type = null,
-    self_name: []const u8 = "Self",
     typeclass: ?ast.Resolution.Typeclass = null,
     bindings: []const ast.Binding = &.{},
     owner_name: []const u8 = "",
@@ -45,6 +44,7 @@ pub const NameResolver = struct {
     type_checker: ?*TypeChecker = null,
     pending: std.ArrayList(PendingMethod) = .empty,
     resolved_branchings: std.AutoHashMapUnmanaged(*const ast.Statement, void) = .empty,
+    checked_external_enums: std.AutoHashMapUnmanaged(*const types.Enum, void) = .empty,
     nested_types: std.ArrayList(NestedType) = .empty,
     struct_depth: usize = 0,
     deferred_external_structs: std.ArrayList(DeferredExternalStruct) = .empty,
@@ -53,6 +53,7 @@ pub const NameResolver = struct {
     testing: bool = false,
     resolving_template: bool = false,
     current_function: ?ast.Resolution.Function = null,
+    validating_instance_fields: std.ArrayList(ast.FoundInstance) = .empty,
     offered_captures: ?OfferedCaptures = null,
     captures: []const Capture = &.{},
     failure: ?Failure = null,
@@ -68,7 +69,6 @@ pub const NameResolver = struct {
 
     pub fn resolve(self: *NameResolver) ResolveError!void {
         if (self.type_checker) |type_checker| type_checker.resolver = self.buildResolver();
-        for (0..self.loader.modules.items.len) |module_index| try self.expectVisibleSignatures(module_index);
         try self.addDefaults();
         var index: usize = 0;
         while (index < self.loader.modules.items.len) : (index += 1) {
@@ -79,366 +79,82 @@ pub const NameResolver = struct {
         try self.expectSingleInstances();
     }
 
-    fn expectVisibleSignatures(self: *NameResolver, module_index: usize) ResolveError!void {
-        self.module_index = module_index;
-        const module = self.loader.modules.items[module_index];
-        for (module.declarations, 0..) |declaration, index| {
-            if (declaration.kind == .instance_declaration or declaration.kind == .import) continue;
-            if (ast.isHidden(module, index)) continue;
-            const exposure: Exposure = .{ .name = try self.buildNestedName(module_index, index), .location = declaration.location };
-            switch (declaration.kind) {
-                .function_definition => |definition| {
-                    if (definition.signature.typeclass != null) continue;
-                    try self.expectVisibleFunction(exposure, &.{ .owner = declaration.owner }, definition);
-                },
-                .function_declaration => |signature| try self.expectVisibleSignature(exposure, &.{ .owner = declaration.owner }, signature),
-                .struct_definition => |definition| try self.expectVisibleFields(exposure, &.{ .owner = index }, definition.fields),
-                .enum_definition => |definition| try self.expectVisibleCases(exposure, &.{ .owner = index }, definition.cases),
-                .typeclass_definition => |definition| try self.expectVisibleTypeclass(exposure, definition),
-                .constant_declaration => |constant| {
-                    const scope: WrittenScope = .{ .owner = declaration.owner };
-                    if (constant.type) |written| try self.expectVisibleType(exposure, &scope, written);
-                    try self.expectVisibleValue(exposure, &scope, constant.value);
-                },
-                .instance_declaration, .import => unreachable,
-            }
-        }
-    }
-
-    fn expectVisibleFunction(self: *NameResolver, exposure: Exposure, scope: *const WrittenScope, definition: ast.FunctionDefinition) ResolveError!void {
-        try self.expectVisibleSignature(exposure, scope, definition.signature);
-        if (!isTypeFunction(definition.signature)) return;
+    pub fn resolveExposures(self: *NameResolver) ResolveError![]const ast.ExposedFunction {
+        const exposures = self.loader.exposures orelse return &.{};
         const allocator = self.arena.allocator();
-        var locals: std.ArrayList(ast.ConstantDeclaration) = .empty;
-        try collectLocalConstants(allocator, definition.body, &locals);
-        const names = try collectParameterNames(allocator, definition.signature);
-        const body_scope: WrittenScope = .{ .parent = scope, .owner = scope.owner, .names = names, .locals = locals.items };
-        try self.expectVisibleBody(exposure, &body_scope, definition.body);
+        var functions: std.ArrayList(ast.ExposedFunction) = .empty;
+        for (exposures) |exposure| {
+            const module = self.loader.modules.items[exposure.module];
+            for (module.declarations, 0..) |declaration, index| {
+                if (declaration.owner != null or isMethod(declaration) or ast.isTest(declaration)) continue;
+                if (declaration.kind != .function_definition and !isPublicImport(declaration)) continue;
+                const name = extractName(declaration);
+                if (exposure.function) |requested| {
+                    if (!std.mem.eql(u8, requested, name)) continue;
+                }
+                if (ast.isPrivate(declaration)) {
+                    if (exposure.function == null) continue;
+                    return self.failIn(exposure.module, declaration.location, error.PrivateExposure);
+                }
+                const target = try self.resolveDeclaration(exposure.module, index);
+                if (target != .function) continue;
+                const definition = ast.findDeclaration(self.loader.modules.items[target.function.module], target.function.declaration);
+                if (definition.kind != .function_definition) continue;
+                try self.addExposedFunction(&functions, name, target.function);
+                if (exposure.function != null) break;
+            } else {
+                const name = exposure.function orelse continue;
+                const path = try std.mem.join(allocator, "::", module.path);
+                const message = try std.fmt.allocPrint(allocator, "'{s}::{s}' does not name a public function definition", .{ path, name });
+                self.failure = .{ .message = message };
+                return error.NotAFunction;
+            }
+        }
+        if (functions.items.len == 0) {
+            self.failure = .{ .message = "a library must expose at least one function" };
+            return error.NotAFunction;
+        }
+        for (self.loader.modules.items, 0..) |module, module_index| {
+            for (module.declarations) |declaration| {
+                if (declaration.kind != .function_declaration) continue;
+                const name = declaration.kind.function_declaration.name;
+                for (functions.items) |exposed| {
+                    if (!std.mem.eql(u8, exposed.name, name)) continue;
+                    const failure = self.failIn(module_index, declaration.location, error.DuplicateFunction);
+                    self.failure.?.message = try std.fmt.allocPrint(allocator, "the external function '{s}' has the name of a function the library exposes", .{name});
+                    return failure;
+                }
+            }
+        }
+        return functions.items;
     }
 
-    fn expectVisibleSignature(self: *NameResolver, exposure: Exposure, scope: *const WrittenScope, signature: ast.FunctionSignature) ResolveError!void {
-        const names = try collectParameterNames(self.arena.allocator(), signature);
-        const inner: WrittenScope = .{ .parent = scope, .owner = scope.owner, .names = names };
-        for (signature.declared) |declared| {
-            for (declared.requirements) |requirement| try self.expectVisibleType(exposure, &inner, requirement);
-        }
-        for (signature.parameters) |parameter| {
-            if (parameter.hidden) continue;
-            try self.expectVisibleType(exposure, &inner, parameter.type);
-            for (parameter.requirements) |requirement| try self.expectVisibleType(exposure, &inner, requirement);
-        }
-        try self.expectVisibleType(exposure, &inner, signature.return_type);
-    }
-
-    fn expectVisibleFields(self: *NameResolver, exposure: Exposure, scope: *const WrittenScope, fields: []const ast.Field) ResolveError!void {
-        for (fields) |field| {
-            if (field.private) continue;
-            try self.expectVisibleType(exposure, scope, field.type);
-        }
-    }
-
-    fn expectVisibleCases(self: *NameResolver, exposure: Exposure, scope: *const WrittenScope, cases: []const ast.EnumCase) ResolveError!void {
-        for (cases) |case| {
-            const written = case.type orelse continue;
-            try self.expectVisibleType(exposure, scope, written);
-        }
-    }
-
-    fn expectVisibleTypeclass(self: *NameResolver, exposure: Exposure, definition: ast.TypeclassDefinition) ResolveError!void {
+    fn addExposedFunction(
+        self: *NameResolver,
+        functions: *std.ArrayList(ast.ExposedFunction),
+        name: []const u8,
+        function: ast.Resolution.Function,
+    ) ResolveError!void {
         const allocator = self.arena.allocator();
-        const names = try allocator.alloc([]const u8, definition.parameters.len);
-        for (definition.parameters, names) |parameter, *name| name.* = parameter.name;
-        const scope: WrittenScope = .{ .names = names };
-        for (definition.parameters) |parameter| {
-            for (parameter.requirements) |requirement| try self.expectVisibleType(exposure, &scope, requirement);
+        self.module_index = function.module;
+        const declaration = ast.findDeclaration(self.loader.modules.items[function.module], function.declaration);
+        const signature = declaration.kind.function_definition.signature;
+        if (ast.isGeneric(signature) or signature.@"inline" or ast.isMain(signature) or std.mem.eql(u8, name, "main")) {
+            return self.fail(declaration.location, error.InvalidExposure);
         }
-        for (definition.functions) |signature| {
-            if (signature.private) continue;
-            const name = try std.mem.concat(allocator, u8, &.{ exposure.name, "::", signature.name });
-            try self.expectVisibleSignature(.{ .name = name, .location = exposure.location }, &scope, signature);
+        for (functions.items) |previous| {
+            if (!std.mem.eql(u8, previous.name, name)) continue;
+            if (std.meta.eql(previous.function, function)) return;
+            const failure = self.fail(declaration.location, error.DuplicateFunction);
+            const previous_module = self.loader.modules.items[previous.function.module];
+            const previous_path = try ast.renderPath(allocator, previous_module.path);
+            const previous_name = ast.findDeclaration(previous_module, previous.function.declaration).kind.function_definition.signature.name;
+            const format = "the library already exposes '{s}::{s}' as '{s}'";
+            self.failure.?.message = try std.fmt.allocPrint(allocator, format, .{ previous_path, previous_name, name });
+            return failure;
         }
-    }
-
-    fn expectVisibleBody(self: *NameResolver, exposure: Exposure, scope: *const WrittenScope, statements: []const ast.Statement) ResolveError!void {
-        for (statements) |*statement| {
-            const expressions = ast.extractExpressions(statement);
-            for (expressions.items[0..expressions.count]) |expression| try self.expectVisibleStruct(exposure, scope, expression.*);
-            var blocks = ast.iterateBlocks(statement.*);
-            while (blocks.next()) |block| try self.expectVisibleBody(exposure, scope, block);
-        }
-    }
-
-    fn expectVisibleStruct(self: *NameResolver, exposure: Exposure, scope: *const WrittenScope, expression: ast.Expression) ResolveError!void {
-        const struct_type = switch (expression.kind) {
-            .struct_type => |struct_type| struct_type,
-            .branching => |statement| return self.expectVisibleBody(exposure, scope, statement[0..1]),
-            else => return,
-        };
-        const allocator = self.arena.allocator();
-        const templates = struct_type.types;
-        const inner: WrittenScope = .{ .parent = scope, .owner = scope.owner, .templates = templates };
-        try self.expectVisibleFields(.{ .name = exposure.name, .location = expression.location }, &inner, struct_type.fields);
-        for (struct_type.functions) |declaration| {
-            if (ast.isPrivate(declaration)) continue;
-            const name = try std.mem.concat(allocator, u8, &.{ exposure.name, "::", extractName(declaration) });
-            try self.expectVisibleFunction(.{ .name = name, .location = declaration.location }, &inner, declaration.kind.function_definition);
-        }
-        for (templates, 0..) |declaration, index| {
-            if (isHiddenTemplate(templates, index)) continue;
-            const name = try std.mem.concat(allocator, u8, &.{ exposure.name, "::", try buildTemplateName(allocator, templates, index) });
-            const nested: Exposure = .{ .name = name, .location = declaration.location };
-            const own_scope: WrittenScope = .{ .parent = scope, .owner = scope.owner, .templates = templates, .template_owner = index };
-            const owner_scope: WrittenScope = .{ .parent = scope, .owner = scope.owner, .templates = templates, .template_owner = declaration.owner };
-            switch (declaration.kind) {
-                .struct_definition => |definition| try self.expectVisibleFields(nested, &own_scope, definition.fields),
-                .enum_definition => |definition| try self.expectVisibleCases(nested, &own_scope, definition.cases),
-                .function_definition => |definition| try self.expectVisibleFunction(nested, &owner_scope, definition),
-                .function_declaration, .constant_declaration, .typeclass_definition, .instance_declaration, .import => {},
-            }
-        }
-    }
-
-    fn expectVisibleType(self: *NameResolver, exposure: Exposure, scope: *const WrittenScope, expression: ast.Expression) ResolveError!void {
-        const hidden = try self.findHiddenWritten(scope, expression, 0) orelse return;
-        return self.failExposed(exposure, hidden);
-    }
-
-    fn expectVisibleValue(self: *NameResolver, exposure: Exposure, scope: *const WrittenScope, value: ast.Expression) ResolveError!void {
-        if (value.kind == .struct_type) return self.expectVisibleStruct(exposure, scope, value);
-        const hidden = try self.findHiddenValue(scope, value, 0) orelse return;
-        return self.failExposed(exposure, hidden);
-    }
-
-    fn failExposed(self: *NameResolver, exposure: Exposure, hidden: []const u8) ResolveError {
-        const format = "`{s}` is private to this module and cannot appear in `{s}`, which is not";
-        const message = try std.fmt.allocPrint(self.arena.allocator(), format, .{ hidden, exposure.name });
-        const name_error = self.fail(exposure.location, error.PrivateInSignature);
-        self.failure.?.message = message;
-        return name_error;
-    }
-
-    fn findHiddenWritten(self: *NameResolver, scope: *const WrittenScope, expression: ast.Expression, depth: usize) ResolveError!?[]const u8 {
-        if (depth > maximum_alias_depth) return null;
-        return switch (expression.kind) {
-            .identifier => |identifier| self.findHiddenName(scope, identifier.name, depth),
-            .path_expression => |path_expression| self.findHiddenPath(scope, path_expression.path, depth),
-            .call => |call| {
-                const callee = switch (call.callee) {
-                    .identifier => |identifier| try self.findHiddenName(scope, identifier.name, depth),
-                    .path_expression => |path_expression| try self.findHiddenPath(scope, path_expression.path, depth),
-                    .member => null,
-                };
-                if (callee) |hidden| return hidden;
-                for (call.arguments) |argument| {
-                    if (try self.findHiddenWritten(scope, argument.value, depth)) |hidden| return hidden;
-                }
-                return null;
-            },
-            .array_type => |array_type| {
-                if (array_type.length) |length| {
-                    if (try self.findHiddenWritten(scope, length.*, depth)) |hidden| return hidden;
-                }
-                return self.findHiddenWritten(scope, array_type.element.*, depth);
-            },
-            .slice_type => |slice_type| self.findHiddenWritten(scope, slice_type.element.*, depth),
-            .pointer_type => |pointer_type| self.findHiddenWritten(scope, pointer_type.target.*, depth),
-            .optional_type => |optional_type| self.findHiddenWritten(scope, optional_type.child.*, depth),
-            .tuple_type => |tuple_type| {
-                for (tuple_type.elements) |element| {
-                    if (try self.findHiddenWritten(scope, element, depth)) |hidden| return hidden;
-                }
-                return null;
-            },
-            .function_type => |function_type| {
-                for (function_type.parameters) |parameter| {
-                    if (try self.findHiddenWritten(scope, parameter, depth)) |hidden| return hidden;
-                }
-                return self.findHiddenWritten(scope, function_type.return_type.*, depth);
-            },
-            .binary => |binary| {
-                if (try self.findHiddenWritten(scope, binary.left.*, depth)) |hidden| return hidden;
-                return self.findHiddenWritten(scope, binary.right.*, depth);
-            },
-            else => null,
-        };
-    }
-
-    fn findHiddenValue(self: *NameResolver, scope: *const WrittenScope, value: ast.Expression, depth: usize) ResolveError!?[]const u8 {
-        if (depth > maximum_alias_depth) return null;
-        return switch (value.kind) {
-            .identifier,
-            .path_expression,
-            .array_type,
-            .slice_type,
-            .pointer_type,
-            .optional_type,
-            .tuple_type,
-            .function_type,
-            => self.findHiddenWritten(scope, value, depth),
-            .call => |call| {
-                if (!self.isTypeCall(scope, call)) return null;
-                return self.findHiddenWritten(scope, value, depth);
-            },
-            .binary => |binary| {
-                if (binary.operator != .result and binary.operator != .combine) return null;
-                return self.findHiddenWritten(scope, value, depth);
-            },
-            else => null,
-        };
-    }
-
-    fn findHiddenName(self: *NameResolver, scope: *const WrittenScope, name: []const u8, depth: usize) ResolveError!?[]const u8 {
-        return switch (self.findWritten(scope, name)) {
-            .none => null,
-            .constant => |constant| self.findHiddenValue(constant.scope, constant.value, depth + 1),
-            .template => |template| self.findHiddenTemplate(template.templates, template.index),
-            .declaration => |index| self.findHiddenDeclaration(index, depth),
-        };
-    }
-
-    fn findHiddenPath(self: *NameResolver, scope: *const WrittenScope, path: ast.Path, depth: usize) ResolveError!?[]const u8 {
-        const module = self.loader.modules.items[self.module_index];
-        if (std.mem.eql(u8, path[0], ast.module_root)) {
-            const index = findBareDeclaration(module, path[1]) orelse return null;
-            if (try self.findHiddenDeclaration(index, depth)) |hidden| return hidden;
-            return self.findHiddenMembers(index, path[2..], depth);
-        }
-        if (std.mem.eql(u8, path[0], "Self")) {
-            var current: ?*const WrittenScope = scope;
-            while (current) |level| {
-                if (level.templates) |templates| return self.findHiddenTemplateMembers(templates, level.template_owner, path[1..]);
-                current = level.parent;
-            }
-            const owner = scope.owner orelse return null;
-            return self.findHiddenMembers(owner, path[1..], depth);
-        }
-        return switch (self.findWritten(scope, path[0])) {
-            .none, .constant => null,
-            .template => |template| {
-                if (try self.findHiddenTemplate(template.templates, template.index)) |hidden| return hidden;
-                return self.findHiddenTemplateMembers(template.templates, template.index, path[1..]);
-            },
-            .declaration => |index| {
-                if (try self.findHiddenDeclaration(index, depth)) |hidden| return hidden;
-                return self.findHiddenMembers(index, path[1..], depth);
-            },
-        };
-    }
-
-    fn findHiddenMembers(self: *NameResolver, owner: usize, path: ast.Path, depth: usize) ResolveError!?[]const u8 {
-        const module = self.loader.modules.items[self.module_index];
-        var current = owner;
-        for (path) |name| {
-            current = findNestedDeclaration(module, current, name) orelse return null;
-            if (try self.findHiddenDeclaration(current, depth)) |hidden| return hidden;
-        }
-        return null;
-    }
-
-    fn findHiddenTemplateMembers(self: *NameResolver, templates: []const ast.Declaration, owner: ?usize, path: ast.Path) ResolveError!?[]const u8 {
-        var current = owner;
-        for (path) |name| {
-            const index = findTemplateMember(templates, current, name) orelse return null;
-            if (try self.findHiddenTemplate(templates, index)) |hidden| return hidden;
-            current = index;
-        }
-        return null;
-    }
-
-    fn findHiddenTemplate(self: *NameResolver, templates: []const ast.Declaration, index: usize) ResolveError!?[]const u8 {
-        if (!isHiddenTemplate(templates, index)) return null;
-        return try buildTemplateName(self.arena.allocator(), templates, index);
-    }
-
-    fn findHiddenDeclaration(self: *NameResolver, index: usize, depth: usize) ResolveError!?[]const u8 {
-        const module = self.loader.modules.items[self.module_index];
-        const declaration = module.declarations[index];
-        switch (declaration.kind) {
-            .constant_declaration => |constant| {
-                const scope: WrittenScope = .{ .owner = declaration.owner };
-                return self.findHiddenValue(&scope, constant.value, depth + 1);
-            },
-            .function_definition => |definition| if (!isTypeFunction(definition.signature)) return null,
-            .struct_definition, .enum_definition, .typeclass_definition => {},
-            .function_declaration, .instance_declaration, .import => return null,
-        }
-        if (!ast.isHidden(module, index)) return null;
-        return try self.buildNestedName(self.module_index, index);
-    }
-
-    fn findWritten(self: *const NameResolver, scope: *const WrittenScope, name: []const u8) Written {
-        var current: ?*const WrittenScope = scope;
-        while (current) |level| {
-            current = level.parent;
-            for (level.names) |parameter| {
-                if (std.mem.eql(u8, parameter, name)) return .none;
-            }
-            for (level.locals) |constant| {
-                if (std.mem.eql(u8, constant.name, name)) return .{ .constant = .{ .scope = level, .value = constant.value } };
-            }
-            const templates = level.templates orelse continue;
-            if (std.mem.eql(u8, name, "Self")) return .none;
-            const index = findTemplate(templates, level.template_owner, name) orelse continue;
-            return .{ .template = .{ .templates = templates, .index = index } };
-        }
-        if (std.mem.eql(u8, name, "Self")) return .none;
-        const module = self.loader.modules.items[self.module_index];
-        var owner = scope.owner;
-        while (owner) |index| {
-            if (findNestedDeclaration(module, index, name)) |nested| return .{ .declaration = nested };
-            owner = module.declarations[index].owner;
-        }
-        const index = findBareDeclaration(module, name) orelse return .none;
-        return .{ .declaration = index };
-    }
-
-    fn isTypeCall(self: *const NameResolver, scope: *const WrittenScope, call: ast.Call) bool {
-        const modules = self.loader.modules.items;
-        const resolution = switch (call.callee) {
-            .identifier => |identifier| identifier.resolution,
-            .path_expression => |path_expression| path_expression.resolution,
-            .member => return false,
-        };
-        if (resolution) |resolved| {
-            if (resolved != .function) return false;
-            const declaration = ast.findDeclaration(modules[resolved.function.module], resolved.function.declaration).*;
-            return isTypeFunction(ast.extractFunctionSignature(declaration));
-        }
-        const name, const rest = switch (call.callee) {
-            .identifier => |identifier| .{ identifier.name, &.{} },
-            .path_expression => |path_expression| .{ path_expression.path[0], path_expression.path[1..] },
-            .member => unreachable,
-        };
-        const index = switch (self.findWritten(scope, name)) {
-            .declaration => |index| index,
-            .none, .constant, .template => return false,
-        };
-        const declaration = modules[self.module_index].declarations[index];
-        return switch (declaration.kind) {
-            .function_definition => |definition| rest.len == 0 and isTypeFunction(definition.signature),
-            .import => |import| self.isImportedTypeFunction(import.path, rest, 0),
-            .function_declaration, .constant_declaration, .struct_definition, .enum_definition, .typeclass_definition, .instance_declaration => false,
-        };
-    }
-
-    fn isImportedTypeFunction(self: *const NameResolver, path: ast.Path, rest: ast.Path, depth: usize) bool {
-        if (depth > maximum_alias_depth) return false;
-        const modules = self.loader.modules.items;
-        const last = if (rest.len > 0) rest[rest.len - 1] else path[path.len - 1];
-        var namespace = self.loader.findRoot(path[0]) orelse return false;
-        for (path[1..], 1..) |name, position| {
-            if (rest.len == 0 and position == path.len - 1) break;
-            namespace = self.loader.findMember(namespace, name) orelse return false;
-        }
-        if (rest.len > 1) {
-            for (rest[0 .. rest.len - 1]) |name| namespace = self.loader.findMember(namespace, name) orelse return false;
-        }
-        const module_index = namespace.module orelse return false;
-        const index = self.findMember(module_index, last) orelse return false;
-        const declaration = modules[module_index].declarations[index];
-        if (declaration.kind == .import) return self.isImportedTypeFunction(declaration.kind.import.path, &.{}, depth + 1);
-        if (declaration.kind != .function_definition) return false;
-        return isTypeFunction(declaration.kind.function_definition.signature);
+        try self.expectExternalSignature(signature);
+        try functions.append(allocator, .{ .name = name, .function = function });
     }
 
     fn resolveModule(self: *NameResolver) ResolveError!void {
@@ -447,7 +163,7 @@ pub const NameResolver = struct {
             switch (try self.prepareModuleDeclaration(index)) {
                 .skip => {},
                 .function => try self.resolveFunction(self.module_index, index),
-                .external => try self.resolveExternalSignature(self.module_index, index),
+                .external => try self.resolveExternalSignature(index),
                 .typeclass => try self.resolveTypeclass(.{ .module = self.module_index, .declaration = index }),
                 .import => _ = try self.resolveImport(self.module_index, index),
                 .constant => _ = try self.resolveConstant(self.module_index, index),
@@ -471,6 +187,11 @@ pub const NameResolver = struct {
             return .skip;
         }
         if (declaration.kind == .instance_declaration) return .instance;
+        if (declaration.kind == .constant_declaration) {
+            if (declaration.kind.constant_declaration.tuple) |tuple| {
+                if (tuple == .initializer) return .constant;
+            }
+        }
         const name = extractName(declaration);
         const location = declaration.location;
         if (findDeclaration(module, name) != index) {
@@ -548,7 +269,6 @@ pub const NameResolver = struct {
         definition.resolved = true;
         const caller_module_index = self.module_index;
         const caller_self_type = self.self_type;
-        const caller_self_name = self.self_name;
         const caller_typeclass = self.typeclass;
         const caller_bindings = self.bindings;
         const caller_signature_definition = self.signature_definition;
@@ -560,11 +280,10 @@ pub const NameResolver = struct {
         defer self.signature_definition = caller_signature_definition;
         defer self.module_index = caller_module_index;
         defer self.self_type = caller_self_type;
-        defer self.self_name = caller_self_name;
         defer self.typeclass = caller_typeclass;
         defer self.bindings = caller_bindings;
         for (definition.parameters) |*parameter| {
-            parameter.resolved_requirements = try self.resolveRequirements(parameter.requirements);
+            parameter.resolved_requirements = try self.resolveRequirements(parameter.name, parameter.requirements);
         }
         const functions = definition.functions;
         const typeclass_bindings = self.bindings;
@@ -573,14 +292,17 @@ pub const NameResolver = struct {
                 return self.fail(declaration.location, error.DuplicateFunction);
             }
             self.bindings = typeclass_bindings;
+            try self.resolveTypeParameters(signature, null);
             try self.resolveConstraints(signature);
-            if (definition.defaults[function_index]) |*default| try self.resolveConstraints(&default.template.signature);
-            self.bindings = try self.addOwnTypeBindings(typeclass_bindings, signature.*);
+            if (definition.defaults[function_index]) |*default| {
+                try self.resolveTypeParameters(&default.template.signature, null);
+                try self.resolveConstraints(&default.template.signature);
+            }
+            self.bindings = try self.addOwnTypeBindings(typeclass_bindings, signature.*, .signature);
             self.signature_typeclass = typeclass;
             defer self.signature_typeclass = null;
             try self.denoteImplicitParameters(signature);
             try self.resolveFunctionTypes(signature);
-            try self.resolveParameterDefaults(signature);
         }
         self.bindings = typeclass_bindings;
         const caller_resolving_template = self.resolving_template;
@@ -593,10 +315,80 @@ pub const NameResolver = struct {
         }
     }
 
+    fn resolveTypeParameters(
+        self: *NameResolver,
+        signature: *ast.FunctionSignature,
+        definition: ?*const ast.FunctionDefinition,
+    ) ResolveError!void {
+        if (!ast.isGeneric(signature.*)) return;
+        for (signature.parameters, 0..) |*parameter, position| {
+            if (parameter.kind != .type) continue;
+            if (findTypedName(signature.parameters, parameter.name) != position) {
+                return self.fail(parameter.location, error.DuplicateParameter);
+            }
+            parameter.bound_type = try self.enclosingType(parameter.name, parameter.location);
+        }
+        signature.declared = try self.arena.allocator().dupe(ast.InstanceParameter, signature.declared);
+        for (signature.declared, 0..) |*declared, index| {
+            for (signature.declared[0..index]) |earlier| {
+                if (std.mem.eql(u8, earlier.name, declared.name)) return self.fail(declared.location, error.DuplicateParameter);
+            }
+            declared.bound_type = try self.enclosingType(declared.name, declared.location);
+            const position = findTypedName(signature.parameters, declared.name) orelse continue;
+            const parameter = &signature.parameters[position];
+            if (parameter.kind == .type) parameter.declared_position = index;
+        }
+        const function = definition orelse return;
+        const reference = function.instance orelse return;
+        for (signature.declared) |declared| {
+            if (std.mem.eql(u8, declared.name, "Self")) return self.fail(declared.location, error.ReservedName);
+        }
+        const instance = self.loader.modules.items[reference.module].declarations[reference.declaration].kind.instance_declaration;
+        const typeclass = instance.resolved.?;
+        try self.resolveTypeclass(typeclass);
+        const required = self.loader.modules.items[typeclass.module].declarations[typeclass.declaration].kind.typeclass_definition;
+        const expected = findSignature(required.functions, signature.name) orelse return;
+        const arguments = if (function.pattern) instance.resolved_arguments else function.instance_arguments;
+        if (signature.parameters.len == expected.parameters.len) {
+            for (signature.parameters, expected.parameters) |*parameter, original| {
+                if (parameter.kind != .type) continue;
+                try self.bindInstanceParameter(parameter, original.bound_type, arguments);
+            }
+        }
+        if (signature.declared.len == expected.declared.len) {
+            for (signature.declared, expected.declared) |*declared, original| {
+                try self.bindInstanceParameter(declared, original.bound_type, arguments);
+            }
+        }
+    }
+
+    fn bindInstanceParameter(self: *NameResolver, parameter: anytype, binding: ?types.Type, arguments: []const types.Argument) ResolveError!void {
+        const shared = binding orelse return;
+        const fixed = arguments[shared.variable.index].type;
+        if (parameter.bound_type) |outer| {
+            if (!std.meta.eql(outer, fixed)) return self.fail(parameter.location, error.MismatchedTypeclassFunction);
+        }
+        parameter.bound_type = fixed;
+    }
+
+    fn enclosingType(self: *NameResolver, name: []const u8, location: token.Location) ResolveError!?types.Type {
+        var bindings = std.mem.reverseIterator(self.bindings);
+        while (bindings.next()) |binding| {
+            if (!std.mem.eql(u8, binding.name, name)) continue;
+            return switch (binding.target) {
+                .type => |value_type| value_type,
+                .constructor => self.fail(location, error.ConstructorMismatch),
+                else => null,
+            };
+        }
+        return null;
+    }
+
     fn addOwnTypeBindings(
         self: *NameResolver,
         typeclass_bindings: []const ast.Binding,
         signature: ast.FunctionSignature,
+        context: enum { signature, requirement },
     ) ResolveError![]const ast.Binding {
         if (!ast.isGeneric(signature)) return typeclass_bindings;
         var bindings: std.ArrayList(ast.Binding) = .empty;
@@ -606,15 +398,17 @@ pub const NameResolver = struct {
             switch (parameter.kind) {
                 .run_time => {},
                 .type => {
-                    const variable: types.Variable = .{ .scope = .function, .index = index };
-                    try bindings.append(allocator, .{ .name = parameter.name, .target = .{ .type = .{ .variable = variable } } });
+                    const variable: types.Type = .{ .variable = .{ .scope = .function, .index = index } };
+                    const value_type = if (context == .requirement) variable else parameter.bound_type orelse variable;
+                    try bindings.append(allocator, .{ .name = parameter.name, .target = .{ .type = value_type } });
                 },
                 .compile_time, .implicit, .any => {},
             }
         }
         for (signature.declared, 0..) |declared, position| {
-            const variable: types.Variable = .{ .scope = .function, .index = signature.parameters.len + position };
-            try bindings.append(allocator, .{ .name = declared.name, .target = .{ .type = .{ .variable = variable } } });
+            const variable: types.Type = .{ .variable = .{ .scope = .function, .index = signature.parameters.len + position } };
+            const value_type = if (context == .requirement) variable else declared.bound_type orelse variable;
+            try bindings.append(allocator, .{ .name = declared.name, .target = .{ .type = value_type } });
         }
         return bindings.items;
     }
@@ -714,18 +508,22 @@ pub const NameResolver = struct {
         instance_declaration.progress = .running;
         const caller_module_index = self.module_index;
         const caller_self_type = self.self_type;
-        const caller_self_name = self.self_name;
         const caller_typeclass = self.typeclass;
         const caller_bindings = self.bindings;
         defer self.module_index = caller_module_index;
         defer self.self_type = caller_self_type;
-        defer self.self_name = caller_self_name;
         defer self.typeclass = caller_typeclass;
         defer self.bindings = caller_bindings;
         self.module_index = module_index;
         self.self_type = null;
         self.typeclass = null;
         self.bindings = try self.buildInstanceBindings(instance_declaration);
+        for (instance_declaration.parameters) |*parameter| {
+            if (parameter.value_type) |*written| {
+                try self.resolveNamesInExpression(.{}, written);
+                _ = try self.expectRuntimeType(written);
+            }
+        }
         const typeclass = instance_declaration.resolved.?;
         const definition = self.loader.modules.items[typeclass.module].declarations[typeclass.declaration].kind.typeclass_definition;
         if (instance_declaration.arguments.len != definition.parameters.len) {
@@ -745,18 +543,19 @@ pub const NameResolver = struct {
         const allocator = self.arena.allocator();
         const bindings = try allocator.alloc(ast.Binding, instance_declaration.parameters.len);
         for (instance_declaration.parameters, bindings, 0..) |*parameter, *binding, index| {
+            if (std.mem.eql(u8, parameter.name, "Self")) return self.fail(parameter.location, error.ReservedName);
             for (instance_declaration.parameters[0..index]) |earlier| {
                 if (std.mem.eql(u8, earlier.name, parameter.name)) return self.fail(parameter.location, error.DuplicateParameter);
             }
             const variable: types.Variable = .{ .scope = .instance, .index = index };
-            binding.* = .{ .name = parameter.name, .target = if (parameter.is_length) .{ .length = variable } else .{ .type = .{ .variable = variable } } };
+            binding.* = .{ .name = parameter.name, .target = if (parameter.value_type != null) .{ .compile_time = variable } else .{ .type = .{ .variable = variable } } };
         }
         const caller_bindings = self.bindings;
         defer self.bindings = caller_bindings;
         self.bindings = bindings;
         for (instance_declaration.parameters) |*parameter| {
             if (parameter.resolved_requirements.len < parameter.requirements.len) {
-                parameter.resolved_requirements = try self.resolveRequirements(parameter.requirements);
+                parameter.resolved_requirements = try self.resolveRequirements(parameter.name, parameter.requirements);
             }
         }
         return bindings;
@@ -823,6 +622,7 @@ pub const NameResolver = struct {
         const instance_arguments = instance_declaration.resolved_arguments;
         const required = self.loader.modules.items[typeclass.module].declarations[typeclass.declaration];
         const signatures = required.kind.typeclass_definition.functions;
+        try self.expectNoTypeclassMethodFieldClash(.{ .module = self.module_index, .declaration = index }, signatures, instance_arguments);
         const first = index + 1;
         const functions = module.declarations[first .. first + instance_declaration.functions];
         for (functions, first..) |function, function_index| {
@@ -853,6 +653,24 @@ pub const NameResolver = struct {
         }
         try self.expectRequiredInstances(declaration.location, required.kind.typeclass_definition, instance_arguments);
         for (instance_declaration.defaults) |default_index| try self.resolveFunction(self.module_index, default_index);
+    }
+
+    fn expectNoTypeclassMethodFieldClash(
+        self: *NameResolver,
+        reference: ast.InstanceReference,
+        signatures: []const ast.FunctionSignature,
+        arguments: []const types.Argument,
+    ) NameError!void {
+        for (signatures) |signature| {
+            const receiver = signature.typeclass_receiver orelse continue;
+            const argument = arguments[receiver];
+            if (argument.type != .@"struct") continue;
+            for (argument.type.@"struct".fields) |field| {
+                if (!std.mem.eql(u8, field.name, signature.name)) continue;
+                const declaration = self.loader.modules.items[reference.module].declarations[reference.declaration];
+                return self.failIn(reference.module, declaration.location, error.MethodIsField);
+            }
+        }
     }
 
     fn reduceSignature(
@@ -917,7 +735,7 @@ pub const NameResolver = struct {
     }
 
     fn resolveTemplateSignature(self: *NameResolver, module_index: usize, index: usize) ResolveError!ast.FunctionSignature {
-        const definition = self.loader.modules.items[module_index].declarations[index].kind.function_definition;
+        const definition = ast.findDeclaration(self.loader.modules.items[module_index], index).kind.function_definition;
         if (!ast.isGeneric(definition.signature)) return definition.signature;
         const allocator = self.arena.allocator();
         var signature = (try ast.cloneFunctionDefinition(allocator, definition)).signature;
@@ -926,7 +744,7 @@ pub const NameResolver = struct {
         defer self.module_index = caller_module_index;
         defer self.bindings = caller_bindings;
         self.module_index = module_index;
-        self.bindings = try self.addOwnTypeBindings(definition.bindings, signature);
+        self.bindings = try self.addOwnTypeBindings(definition.bindings, signature, .signature);
         try self.denoteImplicitParameters(&signature);
         try self.resolveFunctionTypes(&signature);
         return signature;
@@ -945,11 +763,14 @@ pub const NameResolver = struct {
         for (definition.parameters, arguments) |parameter, argument| {
             if (argument != .type or types.containsVariable(argument.type, .instance)) continue;
             for (parameter.resolved_requirements) |requirement| {
-                const decided = try ast.decideRequirement(allocator, self.types, requirement, argument, assigned, .typeclass) orelse continue;
+                const decided = (ast.decideRequirement(allocator, self.types, requirement, argument, assigned, .typeclass) catch |failure| {
+                    return self.failResult(location, failure);
+                }) orelse continue;
                 if (containsInstanceVariable(decided)) continue;
                 switch (try ast.findInstance(allocator, self.loader.modules.items, self.types, null, requirement.typeclass, decided)) {
                     .missing, .missing_requirement => return self.fail(location, error.MissingRequiredInstance),
-                    .found, .ambiguous, .undecided => {},
+                    .found => |found| try self.expectSelectedInstanceMethodFields(found),
+                    .ambiguous, .undecided => {},
                 }
             }
         }
@@ -1026,17 +847,14 @@ pub const NameResolver = struct {
         signature.progress = .running;
         const caller_module_index = self.module_index;
         const caller_self_type = self.self_type;
-        const caller_self_name = self.self_name;
         const caller_typeclass = self.typeclass;
         const caller_bindings = self.bindings;
         defer self.module_index = caller_module_index;
         defer self.self_type = caller_self_type;
-        defer self.self_name = caller_self_name;
         defer self.typeclass = caller_typeclass;
         defer self.bindings = caller_bindings;
         self.module_index = module_index;
         self.self_type = definition.enclosing_self_type;
-        self.self_name = "Self";
         self.typeclass = null;
         self.bindings = definition.bindings;
         const caller_owner_name = self.owner_name;
@@ -1048,7 +866,6 @@ pub const NameResolver = struct {
         if (definition.instance) |reference| {
             if (definition.template == null) try self.prepareInstanceFunction(definition, reference);
             self.bindings = definition.bindings;
-            self.self_name = "";
         }
         if (definition.default_of) |typeclass| {
             self.module_index = typeclass.module;
@@ -1065,6 +882,7 @@ pub const NameResolver = struct {
             if (unique) try self.expectUniqueMethod(module_index, index, receiver_type);
         }
         if (definition.nested) try self.expectNestedNotGeneric(signature.*);
+        try self.resolveTypeParameters(signature, definition);
         try self.resolveConstraints(signature);
         if (definition.nested) try self.expectNestedNotGeneric(signature.*);
         try self.resolveDeclaredTypes(signature);
@@ -1072,8 +890,6 @@ pub const NameResolver = struct {
         defer self.signature_definition = caller_signature_definition;
         self.signature_definition = if (definition.instance != null) definition else null;
         if (!ast.isGeneric(signature.*)) try self.resolveFunctionTypes(signature);
-        if (definition.default_of == null) try self.resolveParameterDefaults(signature);
-        if (definition.instance) |reference| try self.inheritParameterDefaults(signature, reference);
         signature.progress = .done;
     }
 
@@ -1082,95 +898,6 @@ pub const NameResolver = struct {
         for (signature.parameters) |parameter| {
             if (parameter.kind != .run_time) return self.fail(parameter.location, error.GenericNestedFunction);
         }
-    }
-
-    fn resolveParameterDefaults(self: *NameResolver, signature: *ast.FunctionSignature) ResolveError!void {
-        const caller_bindings = self.bindings;
-        defer self.bindings = caller_bindings;
-        self.bindings = try self.addOwnTypeBindings(caller_bindings, signature.*);
-        for (signature.parameters) |*parameter| {
-            const default = parameter.default orelse continue;
-            if (!self.takesDefault(parameter.*)) return self.fail(default.location, error.TypeclassParameterDefault);
-            if (parameter.default_constant != null) continue;
-            var written: ?ast.Expression = null;
-            if (parameter.kind != .implicit) written = try self.resolveDefaultType(parameter.*, default.location) orelse continue;
-            var value = try ast.cloneExpression(self.arena.allocator(), default.*);
-            try self.resolveNamesInExpression(.{}, &value);
-            parameter.default_constant = try self.addDefaultConstant(signature.name, parameter.*, written, value);
-        }
-    }
-
-    fn inheritParameterDefaults(self: *NameResolver, signature: *ast.FunctionSignature, reference: ast.InstanceReference) ResolveError!void {
-        const instance_declaration = self.loader.modules.items[reference.module].declarations[reference.declaration].kind.instance_declaration;
-        const typeclass = instance_declaration.resolved orelse return;
-        try self.resolveTypeclass(typeclass);
-        const definition = self.loader.modules.items[typeclass.module].declarations[typeclass.declaration].kind.typeclass_definition;
-        const expected = findSignature(definition.functions, signature.name) orelse return;
-        const caller_bindings = self.bindings;
-        defer self.bindings = caller_bindings;
-        self.bindings = try self.addOwnTypeBindings(caller_bindings, signature.*);
-        const count = @min(signature.parameters.len, expected.parameters.len);
-        for (signature.parameters[0..count], expected.parameters[0..count]) |*parameter, typeclass_parameter| {
-            const default = typeclass_parameter.default orelse continue;
-            if (typeclass_parameter.default_constant != null or parameter.inherited_default != null) continue;
-            if (parameter.kind != .run_time) continue;
-            var written = try self.resolveParameterType(parameter.*);
-            if (isGenericType(try self.expectRuntimeType(&written))) continue;
-            var value = try ast.cloneExpression(self.arena.allocator(), default.*);
-            {
-                const caller_module_index = self.module_index;
-                defer self.module_index = caller_module_index;
-                self.module_index = typeclass.module;
-                try self.resolveNamesInExpression(.{}, &value);
-            }
-            const constant = try self.addDefaultConstant(signature.name, parameter.*, written, value);
-            parameter.inherited_default = .{ .constant = constant, .typeclass = typeclass };
-            if (parameter.default == null) parameter.default_constant = constant;
-        }
-    }
-
-    fn takesDefault(self: *const NameResolver, parameter: ast.TypedName) bool {
-        return switch (parameter.kind) {
-            .run_time => true,
-            .implicit => parameter.type.kind != .pointer_type and ast.isTupleTypeclass(self.loader.modules.items, parameter.constraint.?),
-            .type, .compile_time, .any => false,
-        };
-    }
-
-    fn resolveDefaultType(self: *NameResolver, parameter: ast.TypedName, location: token.Location) ResolveError!?ast.Expression {
-        var written = try self.resolveParameterType(parameter);
-        const value_type = try self.expectRuntimeType(&written);
-        for ([_]types.Scope{ .instance, .function, .declared }) |scope| {
-            if (types.containsVariable(value_type, scope)) return self.fail(location, error.GenericParameterDefault);
-        }
-        if (!types.containsVariable(value_type, .typeclass)) return written;
-        if (self.signature_typeclass == null or value_type != .variable) return self.fail(location, error.GenericParameterDefault);
-        return null;
-    }
-
-    fn resolveParameterType(self: *NameResolver, parameter: ast.TypedName) ResolveError!ast.Expression {
-        if (parameter.type.denoted != null) return parameter.type;
-        var written = try ast.cloneExpression(self.arena.allocator(), parameter.type);
-        try self.resolveNamesInExpression(.{}, &written);
-        return written;
-    }
-
-    fn addDefaultConstant(
-        self: *NameResolver,
-        function_name: []const u8,
-        parameter: ast.TypedName,
-        written: ?ast.Expression,
-        value: ast.Expression,
-    ) ResolveError!ast.Resolution.Constant {
-        const allocator = self.arena.allocator();
-        const module = &self.loader.modules.items[self.module_index];
-        const index = module.declarations.len + module.instances.items.len;
-        const name = try std.fmt.allocPrint(allocator, "{s}_{s}_default_{d}", .{ function_name, parameter.name, index });
-        const constant: ast.ConstantDeclaration = .{ .name = name, .type = written, .value = value, .resolved = true };
-        const declaration = try allocator.create(ast.Declaration);
-        declaration.* = .{ .kind = .{ .constant_declaration = constant }, .location = value.location };
-        try module.instances.append(allocator, declaration);
-        return .{ .module = self.module_index, .declaration = index };
     }
 
     fn prepareInstanceFunction(
@@ -1183,7 +910,6 @@ pub const NameResolver = struct {
         const instance_declaration = &declaration.kind.instance_declaration;
         var bindings: std.ArrayList(ast.Binding) = .empty;
         const allocator = self.arena.allocator();
-        try bindings.appendSlice(allocator, try self.buildInstanceBindings(instance_declaration));
         if (definition.default_of) |typeclass| {
             const typeclass_declaration = self.loader.modules.items[typeclass.module].declarations[typeclass.declaration];
             const parameters = typeclass_declaration.kind.typeclass_definition.parameters;
@@ -1191,11 +917,11 @@ pub const NameResolver = struct {
                 try bindings.append(allocator, .{ .name = parameter.name, .target = switch (argument) {
                     .type => |value_type| .{ .type = value_type },
                     .constructor => |constructor| .{ .constructor = constructor },
-                    .length => unreachable,
+                    .value => unreachable,
                 } });
             }
         } else {
-            try bindings.append(allocator, buildSelfBinding(instance_declaration.resolved_arguments[0]));
+            try bindings.appendSlice(allocator, try self.buildInstanceBindings(instance_declaration));
         }
         definition.bindings = bindings.items;
         if (!definition.pattern) definition.instance_arguments = instance_declaration.resolved_arguments;
@@ -1205,14 +931,15 @@ pub const NameResolver = struct {
         const allocator = self.arena.allocator();
         var names: std.ArrayList([]const u8) = .empty;
         for (signature.parameters) |parameter| {
-            if (parameter.kind == .run_time) try collectExpressionNames(allocator, &names, parameter.type);
+            if (parameter.kind == .run_time or parameter.kind == .implicit) try collectExpressionNames(allocator, &names, parameter.type);
             if (parameter.kind != .type) continue;
             for (parameter.requirements) |requirement| try collectExpressionNames(allocator, &names, requirement);
         }
+        try collectExpressionNames(allocator, &names, signature.return_type);
         const caller_bindings = self.bindings;
         defer self.bindings = caller_bindings;
-        self.bindings = try self.addOwnTypeBindings(caller_bindings, signature.*);
-        const declared_types = try allocator.dupe(ast.InstanceParameter, signature.declared);
+        self.bindings = try self.addOwnTypeBindings(caller_bindings, signature.*, .requirement);
+        const declared_types = signature.declared;
         for (declared_types, 0..) |*declared, position| {
             var required: std.ArrayList([]const u8) = .empty;
             for (declared_types, 0..) |other, other_position| {
@@ -1222,21 +949,17 @@ pub const NameResolver = struct {
             if (!containsName(names.items, declared.name) and !containsName(required.items, declared.name)) {
                 return self.fail(declared.location, error.UnusedDeclaredType);
             }
-            declared.resolved_requirements = try self.resolveRequirements(declared.requirements);
+            declared.resolved_requirements = try self.resolveRequirements(declared.name, declared.requirements);
         }
-        signature.declared = declared_types;
     }
 
     fn resolveConstraints(self: *NameResolver, signature: *ast.FunctionSignature) ResolveError!void {
-        const own_bindings = try self.addOwnTypeBindings(self.bindings, signature.*);
+        const caller_bindings = self.bindings;
+        defer self.bindings = caller_bindings;
+        self.bindings = try self.addOwnTypeBindings(caller_bindings, signature.*, .requirement);
         for (signature.parameters) |*parameter| {
             switch (parameter.kind) {
-                .type => {
-                    const caller_bindings = self.bindings;
-                    defer self.bindings = caller_bindings;
-                    self.bindings = own_bindings;
-                    parameter.resolved_requirements = try self.resolveRequirements(parameter.requirements);
-                },
+                .type => parameter.resolved_requirements = try self.resolveRequirements(parameter.name, parameter.requirements),
                 .run_time => {
                     if (parameter.type.denoted != null) continue;
                     const written: *ast.Expression = written: {
@@ -1312,13 +1035,13 @@ pub const NameResolver = struct {
         }
     }
 
-    fn resolveRequirements(self: *NameResolver, requirements: []ast.Expression) ResolveError![]ast.Requirement {
+    fn resolveRequirements(self: *NameResolver, parameter_name: []const u8, requirements: []ast.Expression) ResolveError![]ast.Requirement {
         const resolved = try self.arena.allocator().alloc(ast.Requirement, requirements.len);
-        for (requirements, resolved) |*requirement, *result| result.* = try self.resolveRequirement(requirement);
+        for (requirements, resolved) |*requirement, *result| result.* = try self.resolveRequirement(parameter_name, requirement);
         return resolved;
     }
 
-    fn resolveRequirement(self: *NameResolver, expression: *ast.Expression) ResolveError!ast.Requirement {
+    fn resolveRequirement(self: *NameResolver, parameter_name: []const u8, expression: *ast.Expression) ResolveError!ast.Requirement {
         if (expression.kind != .call) {
             const typeclass = try self.expectTypeclass(expression);
             if (self.countTypeclassParameters(typeclass) != 1) return self.fail(expression.location, error.RequirementWithoutArguments);
@@ -1336,20 +1059,18 @@ pub const NameResolver = struct {
         if (call.arguments.len != definition.parameters.len) return self.fail(expression.location, error.RequirementArgumentCount);
         const allocator = self.arena.allocator();
         const arguments = try allocator.alloc(types.Argument, definition.parameters.len);
-        var unknown: ?usize = null;
-        for (definition.parameters, call.arguments, arguments, 0..) |typeclass_parameter, argument, *resolved, position| {
-            if (argument.value.kind == .inferred_type) {
-                if (unknown != null or typeclass_parameter.arity != 0) return self.fail(argument.location, error.RequirementUnknownCount);
-                unknown = position;
-                resolved.* = .{ .type = .void };
-                continue;
+        var names_parameter = false;
+        for (definition.parameters, call.arguments, arguments) |typeclass_parameter, argument, *resolved| {
+            if (argument.value.kind == .inferred_type) return self.fail(argument.location, error.RequirementPlaceholder);
+            if (argument.value.kind == .identifier and std.mem.eql(u8, argument.value.kind.identifier.name, parameter_name)) {
+                names_parameter = true;
             }
             var written = try ast.cloneExpression(allocator, argument.value);
             try self.resolveNamesInExpression(.{}, &written);
             resolved.* = try self.expectArgument(typeclass_parameter, &written);
         }
-        const unknown_position = unknown orelse return self.fail(expression.location, error.RequirementUnknownCount);
-        return .{ .typeclass = typeclass, .arguments = arguments, .unknown_position = unknown_position };
+        if (!names_parameter) return self.fail(expression.location, error.MissingRequirementParameter);
+        return .{ .typeclass = typeclass, .arguments = arguments };
     }
 
     fn countTypeclassParameters(self: *const NameResolver, typeclass: ast.Resolution.Typeclass) usize {
@@ -1365,16 +1086,23 @@ pub const NameResolver = struct {
         return typeclass;
     }
 
-    fn resolveMemberFunction(self: *NameResolver, scope: Scope, location: token.Location, member: *ast.Member) ResolveError!?ast.Resolution {
+    fn resolveMemberFunction(self: *NameResolver, scope: Scope, location: token.Location, member: *ast.Member, constructor: ?*?ast.Resolution.Function) ResolveError!void {
         const crossing: Crossing = .{ .name = member.name, .crossed = member.crossing };
         if (try self.findNamedInstance(scope, member.owner)) |named| {
             const resolution = try self.resolveInstanceFunction(location, named, crossing);
             if (resolution == .typeclass_function) member.typeclass_arguments = named.arguments;
-            return resolution;
+            member.resolution = resolution;
+            return;
         }
         try self.resolveNamesInExpression(scope, member.owner);
+        if (constructor) |destination| {
+            if (self.findInferredConstructor(member.owner.*)) |function| {
+                destination.* = function;
+                return;
+            }
+        }
         const receiver = try self.expectType(member.owner);
-        return self.resolveMemberOfType(location, receiver, crossing);
+        member.resolution = try self.resolveMemberOfType(location, receiver, crossing);
     }
 
     fn resolveMemberOfType(self: *NameResolver, location: token.Location, receiver: types.Type, crossing: Crossing) ResolveError!?ast.Resolution {
@@ -1390,8 +1118,14 @@ pub const NameResolver = struct {
         if (owner.kind != .call) return null;
         const call = owner.kind.call;
         const target = switch (call.callee) {
-            .identifier => |identifier| try self.resolveName(owner.location, identifier.name),
-            .path_expression => |path_expression| try self.resolvePath(scope, owner.location, buildRoute(path_expression)),
+            .identifier => |identifier| target: {
+                try scope.expectKnownConstructorValue(identifier.name);
+                break :target try self.resolveName(owner.location, identifier.name);
+            },
+            .path_expression => |path_expression| target: {
+                try scope.expectKnownConstructorValue(path_expression.path[0]);
+                break :target try self.resolvePath(scope, owner.location, buildRoute(path_expression));
+            },
             .member => return null,
         };
         if (target != .typeclass) return null;
@@ -1419,7 +1153,7 @@ pub const NameResolver = struct {
         const position = findSignaturePosition(definition.functions, name) orelse {
             return self.fail(location, error.UnknownMethod);
         };
-        try self.expectReachableTypeclassFunction(location, typeclass, position, crossing);
+        try self.expectNotCrossed(location, crossing);
         if (isOwnParameters(named.arguments)) {
             const current = self.typeclass orelse return self.fail(location, error.NoInstance);
             if (!std.meta.eql(current, typeclass)) return self.fail(location, error.NoInstance);
@@ -1465,7 +1199,7 @@ pub const NameResolver = struct {
         const function = ast.findInstanceMember(modules, found.reference, name) orelse return null;
         const instance_declaration = modules[found.reference.module].declarations[found.reference.declaration];
         if (instance_declaration.kind.instance_declaration.parameters.len == 0) return function;
-        return try self.instantiateInstanceFunction(function, found.assigned);
+        return try self.instantiateInstanceFunction(function, found);
     }
 
     fn evaluateTypeCall(self: *NameResolver, location: token.Location, call: *const types.Application) ResolveError!types.Type {
@@ -1476,12 +1210,13 @@ pub const NameResolver = struct {
     fn instantiateInstanceFunction(
         self: *NameResolver,
         function: ast.Resolution.Function,
-        assigned: []const types.Argument,
+        found: ast.FoundInstance,
     ) ResolveError!ast.Resolution.Function {
+        try self.expectRequiredInstanceMethodFields(found.requirements);
         for (self.instantiated.items) |entry| {
             if (!std.meta.eql(entry.function, function)) continue;
-            const same = for (entry.arguments, assigned) |one, two| {
-                if (!std.meta.eql(one, two)) break false;
+            const same = for (entry.arguments, found.assigned) |one, two| {
+                if (!one.same(two)) break false;
             } else true;
             if (same) return entry.result;
         }
@@ -1490,32 +1225,27 @@ pub const NameResolver = struct {
         const original = ast.findDeclaration(module.*, function.declaration).*;
         const template = original.kind.function_definition;
         const reference = template.instance.?;
-        const instance_declaration = &self.loader.modules.items[reference.module].declarations[reference.declaration].kind.instance_declaration;
-        var bindings: std.ArrayList(ast.Binding) = .empty;
-        for (instance_declaration.parameters, assigned) |parameter, argument| {
-            try bindings.append(allocator, .{ .name = parameter.name, .target = switch (argument) {
-                .type => |value_type| .{ .type = value_type },
-                .length => |length| .{ .constant = try addLengthConstant(allocator, module, function.module, parameter, length) },
-                .constructor => unreachable,
-            } });
-        }
+        var bindings = try self.bindInstanceArguments(reference, found.assigned);
         const arguments = try self.resolveConcreteArguments(reference, bindings.items);
-        if (template.default_of) |typeclass| {
-            const typeclass_declaration = self.loader.modules.items[typeclass.module].declarations[typeclass.declaration];
-            for (typeclass_declaration.kind.typeclass_definition.parameters, arguments) |parameter, argument| {
+        const instance = module.declarations[reference.declaration].kind.instance_declaration;
+        const typeclass = instance.resolved.?;
+        const typeclass_definition = self.loader.modules.items[typeclass.module].declarations[typeclass.declaration].kind.typeclass_definition;
+        try self.expectNoTypeclassMethodFieldClash(reference, typeclass_definition.functions, arguments);
+        if (template.default_of != null) {
+            bindings.clearRetainingCapacity();
+            for (typeclass_definition.parameters, arguments) |parameter, argument| {
                 try bindings.append(allocator, .{ .name = parameter.name, .target = switch (argument) {
                     .type => |value_type| .{ .type = value_type },
                     .constructor => |constructor| .{ .constructor = constructor },
-                    .length => unreachable,
+                    .value => unreachable,
                 } });
             }
-        } else {
-            try bindings.append(allocator, buildSelfBinding(arguments[0]));
         }
         var definition = try ast.cloneFunctionDefinition(allocator, template);
+        const constraint_bindings = try self.addOwnTypeBindings(bindings.items, definition.signature, .requirement);
         for (definition.signature.parameters) |*parameter| {
             if (parameter.constraint_arguments.len == 0) continue;
-            parameter.constraint_arguments = try self.resolveInstanceConstraintArguments(function.module, parameter.*, bindings.items);
+            parameter.constraint_arguments = try self.resolveInstanceConstraintArguments(function.module, parameter.*, constraint_bindings);
         }
         definition.instance = reference;
         definition.template = function;
@@ -1526,13 +1256,78 @@ pub const NameResolver = struct {
         created.* = .{ .kind = .{ .function_definition = definition }, .location = original.location };
         try module.instances.append(allocator, created);
         const result: ast.Resolution.Function = .{ .module = function.module, .declaration = index };
-        try self.instantiated.append(allocator, .{ .function = function, .arguments = assigned, .result = result });
+        try self.instantiated.append(allocator, .{ .function = function, .arguments = found.assigned, .result = result });
         const pending_start = self.pending.items.len;
         try self.resolveFunctionBody(function.module, index);
         for (self.pending.items[pending_start..]) |pending| try self.resolvePendingMethod(pending);
         self.pending.shrinkRetainingCapacity(pending_start);
         if (self.type_checker) |type_checker| try type_checker.created.append(allocator, result);
         return result;
+    }
+
+    fn bindInstanceArguments(self: *NameResolver, reference: ast.InstanceReference, assigned: []const types.Argument) ResolveError!std.ArrayList(ast.Binding) {
+        const allocator = self.arena.allocator();
+        const module = &self.loader.modules.items[reference.module];
+        const instance = module.declarations[reference.declaration].kind.instance_declaration;
+        var bindings: std.ArrayList(ast.Binding) = .empty;
+        for (instance.parameters, assigned) |parameter, argument| {
+            const target: ast.Binding.Target = switch (argument) {
+                .type => |value_type| .{ .type = value_type },
+                .value => |value| .{ .constant = try addInstanceConstant(allocator, module, reference.module, parameter, value) },
+                .constructor => unreachable,
+            };
+            try bindings.append(allocator, .{ .name = parameter.name, .target = target });
+        }
+        return bindings;
+    }
+
+    fn resolveInstanceHeaderForChecker(context: *anyopaque, reference: ast.InstanceReference, assigned: []const types.Argument) AnalyzeError![]const types.Argument {
+        const self: *NameResolver = @ptrCast(@alignCast(context));
+        return self.resolveInstanceHeader(reference, assigned);
+    }
+
+    fn expectSelectedInstanceMethodFieldsForChecker(context: *anyopaque, found: ast.FoundInstance) AnalyzeError!void {
+        const self: *NameResolver = @ptrCast(@alignCast(context));
+        return self.expectSelectedInstanceMethodFields(found);
+    }
+
+    fn expectSelectedInstanceMethodFields(self: *NameResolver, found: ast.FoundInstance) ResolveError!void {
+        try self.expectGenericInstanceMethodFields(found);
+        try self.expectRequiredInstanceMethodFields(found.requirements);
+    }
+
+    fn expectRequiredInstanceMethodFields(self: *NameResolver, requirements: []const ast.FoundInstance) ResolveError!void {
+        const allocator = self.arena.allocator();
+        var remaining: std.ArrayList(ast.FoundInstance) = .empty;
+        defer remaining.deinit(allocator);
+        try remaining.appendSlice(allocator, requirements);
+        while (remaining.pop()) |requirement| {
+            try self.expectGenericInstanceMethodFields(requirement);
+            try remaining.appendSlice(allocator, requirement.requirements);
+        }
+    }
+
+    fn expectGenericInstanceMethodFields(self: *NameResolver, found: ast.FoundInstance) ResolveError!void {
+        if (found.assigned.len == 0) return;
+        const reference = found.reference;
+        for (self.validating_instance_fields.items) |active| {
+            if (std.meta.eql(active.reference, reference) and isSameArguments(active.assigned, found.assigned)) return;
+        }
+        const instance = self.loader.modules.items[reference.module].declarations[reference.declaration].kind.instance_declaration;
+        const typeclass = instance.resolved.?;
+        const definition = self.loader.modules.items[typeclass.module].declarations[typeclass.declaration].kind.typeclass_definition;
+        for (definition.functions) |signature| {
+            if (signature.typeclass_receiver != null) break;
+        } else return;
+        try self.validating_instance_fields.append(self.arena.allocator(), found);
+        defer _ = self.validating_instance_fields.pop();
+        const arguments = try self.resolveInstanceHeader(reference, found.assigned);
+        try self.expectNoTypeclassMethodFieldClash(reference, definition.functions, arguments);
+    }
+
+    fn resolveInstanceHeader(self: *NameResolver, reference: ast.InstanceReference, assigned: []const types.Argument) ResolveError![]const types.Argument {
+        const bindings = try self.bindInstanceArguments(reference, assigned);
+        return self.resolveConcreteArguments(reference, bindings.items);
     }
 
     fn resolveConcreteArguments(
@@ -1557,6 +1352,15 @@ pub const NameResolver = struct {
         self.self_type = null;
         self.typeclass = null;
         self.bindings = bindings;
+        for (instance_declaration.parameters, bindings) |parameter, binding| {
+            const written = parameter.value_type orelse continue;
+            const constant = binding.target.constant;
+            const declaration_type = ast.findDeclaration(self.loader.modules.items[constant.module], constant.declaration).kind.constant_declaration.value.type.?;
+            var expression = try ast.cloneExpression(allocator, written);
+            try self.resolveNamesInExpression(.{}, &expression);
+            const expected = try self.expectRuntimeType(&expression);
+            if (!std.meta.eql(expected, declaration_type)) return self.fail(parameter.location, error.TypeMismatch);
+        }
         const arguments = try allocator.alloc(types.Argument, definition.parameters.len);
         for (definition.parameters, instance_declaration.arguments, arguments) |parameter, argument, *resolved| {
             var expression = try ast.cloneExpression(allocator, argument);
@@ -1678,12 +1482,10 @@ pub const NameResolver = struct {
         definition.body_progress = .running;
         const caller_module_index = self.module_index;
         const caller_self_type = self.self_type;
-        const caller_self_name = self.self_name;
         const caller_typeclass = self.typeclass;
         const caller_bindings = self.bindings;
         defer self.module_index = caller_module_index;
         defer self.self_type = caller_self_type;
-        defer self.self_name = caller_self_name;
         defer self.typeclass = caller_typeclass;
         defer self.bindings = caller_bindings;
         self.module_index = module_index;
@@ -1713,7 +1515,6 @@ pub const NameResolver = struct {
         self.captures = self.findOfferedCaptures(module_index, index);
         if (definition.nested) self.self_type = definition.enclosing_self_type;
         if (definition.signature.receiver) |receiver| self.self_type = ast.extractType(receiver);
-        self.self_name = if (definition.instance == null) "Self" else "";
         if (definition.default_of) |typeclass| self.module_index = typeclass.module;
         try self.resolveNamesInFunction(definition.*);
         definition.body_progress = .done;
@@ -1725,7 +1526,19 @@ pub const NameResolver = struct {
         return offered.captures;
     }
 
-    fn resolveExternalSignature(self: *NameResolver, module_index: usize, index: usize) ResolveError!void {
+    fn resolveExternalSignature(self: *NameResolver, index: usize) ResolveError!void {
+        try self.resolveExternalSignatureTypes(self.module_index, index);
+        try self.expectExternalSignature(self.loader.modules.items[self.module_index].declarations[index].kind.function_declaration);
+    }
+
+    fn expectExternalSignature(self: *NameResolver, signature: ast.FunctionSignature) ResolveError!void {
+        for (signature.parameters) |parameter| {
+            try self.expectExternalSignatureType(parameter.type);
+        }
+        try self.expectExternalSignatureType(signature.return_type);
+    }
+
+    fn resolveExternalSignatureTypes(self: *NameResolver, module_index: usize, index: usize) ResolveError!void {
         const signature = &self.loader.modules.items[module_index].declarations[index].kind.function_declaration;
         if (signature.progress != .pending) return;
         signature.progress = .running;
@@ -1740,22 +1553,55 @@ pub const NameResolver = struct {
         }
         if (signature.inferred_error_set) |location| return self.fail(location, error.MisplacedInferredErrorSet);
         try self.resolveFunctionTypes(signature);
-        try self.resolveParameterDefaults(signature);
-        for (signature.parameters) |parameter| {
-            try self.expectExternalSignatureType(parameter.type);
-        }
-        try self.expectExternalSignatureType(signature.return_type);
         signature.progress = .done;
     }
 
     fn expectExternalSignatureType(self: *NameResolver, written: ast.Expression) ResolveError!void {
-        const value_type = ast.extractType(written);
-        if (!containsInternalStruct(value_type)) return;
+        const rejected = try self.findInternalStruct(ast.extractType(written)) orelse return;
         const failure = self.fail(written.location, error.InternalStructInExternalFunction);
-        const inline_struct = findInternalStructInline(value_type) orelse return failure;
+        if (!rejected.@"inline") return failure;
         const format = "`{s}` is an inline struct over `{s}`, and a struct in an external function's parameters or return type must be an external struct";
-        self.failure.?.message = try self.renderInlineRefusal(format, inline_struct);
+        self.failure.?.message = try self.renderInlineRefusal(format, rejected);
         return failure;
+    }
+
+    fn findInternalStruct(self: *NameResolver, value_type: types.Type) std.mem.Allocator.Error!?types.Struct {
+        switch (value_type) {
+            .@"struct" => |structure| {
+                if (structure.external) return null;
+                if (structure.@"inline" and try self.findInternalStruct(structure.fields[0].type) == null) return null;
+                return structure;
+            },
+            .@"enum" => |enumeration| {
+                const checked = try self.checked_external_enums.getOrPut(self.arena.allocator(), enumeration);
+                if (checked.found_existing) return null;
+                for (enumeration.cases) |case| {
+                    const payload = case.type orelse continue;
+                    if (try self.findInternalStruct(payload)) |rejected| return rejected;
+                }
+            },
+            .pointer => |pointer| return self.findInternalStruct(pointer.target),
+            .array => |array| return self.findInternalStruct(array.element),
+            .slice => |slice| return self.findInternalStruct(slice.element),
+            .optional => |optional| return self.findInternalStruct(optional.child),
+            .result => |result| {
+                if (try self.findInternalStruct(.{ .@"enum" = result.error_set })) |rejected| return rejected;
+                return self.findInternalStruct(result.value);
+            },
+            .tuple => |tuple| {
+                for (tuple.elements) |element| {
+                    if (try self.findInternalStruct(element)) |rejected| return rejected;
+                }
+            },
+            .function => |function| {
+                for (function.parameters) |parameter| {
+                    if (try self.findInternalStruct(parameter)) |rejected| return rejected;
+                }
+                return self.findInternalStruct(function.return_type);
+            },
+            .number, .boolean, .void, .type, .variable, .application => {},
+        }
+        return null;
     }
 
     fn renderInlineRefusal(self: *NameResolver, comptime format: []const u8, inline_struct: types.Struct) std.mem.Allocator.Error![]const u8 {
@@ -1781,7 +1627,7 @@ pub const NameResolver = struct {
                         }
                         try self.resolveFunctionSignature(module_index, index);
                     },
-                    .function_declaration => try self.resolveExternalSignature(module_index, index),
+                    .function_declaration => try self.resolveExternalSignatureTypes(module_index, index),
                     .constant_declaration, .struct_definition, .enum_definition, .typeclass_definition, .instance_declaration, .import => {},
                 }
             }
@@ -1814,13 +1660,14 @@ pub const NameResolver = struct {
         const definition = ast.findDeclaration(module, template.declaration).kind.function_definition;
         const signature = definition.signature;
         var bindings: std.ArrayList(ast.Binding) = .empty;
-        if (findBinding(definition.bindings, "Self")) |binding| try bindings.append(allocator, binding);
+        try bindings.appendSlice(allocator, definition.bindings);
         var argument_index: usize = 0;
         for (signature.parameters[0..position]) |parameter| {
             if (parameter.kind == .run_time) continue;
-            const argument = arguments[argument_index];
+            const position_in_arguments = argument_index;
             argument_index += 1;
             if (parameter.kind != .type) continue;
+            const argument = arguments[position_in_arguments];
             try bindings.append(allocator, .{ .name = parameter.name, .target = .{ .type = argument.value.type } });
         }
         var bound_count: usize = 0;
@@ -1834,17 +1681,14 @@ pub const NameResolver = struct {
         }
         const caller_module_index = self.module_index;
         const caller_self_type = self.self_type;
-        const caller_self_name = self.self_name;
         const caller_typeclass = self.typeclass;
         const caller_bindings = self.bindings;
         defer self.module_index = caller_module_index;
         defer self.self_type = caller_self_type;
-        defer self.self_name = caller_self_name;
         defer self.typeclass = caller_typeclass;
         defer self.bindings = caller_bindings;
         self.module_index = template.module;
         self.self_type = if (signature.receiver) |receiver| ast.extractType(receiver) else null;
-        self.self_name = "Self";
         self.typeclass = null;
         self.bindings = bindings.items;
         var written = try ast.cloneExpression(allocator, signature.parameters[position].type);
@@ -1862,84 +1706,392 @@ pub const NameResolver = struct {
         context: *anyopaque,
         constructor: ast.Resolution.Function,
         name: []const u8,
+        arguments: []ast.Argument,
+        caller_module: usize,
     ) AnalyzeError!ConstructorPatterns {
         const self: *NameResolver = @ptrCast(@alignCast(context));
         const allocator = self.arena.allocator();
         const caller_module_index = self.module_index;
         const caller_self_type = self.self_type;
-        const caller_self_name = self.self_name;
         const caller_typeclass = self.typeclass;
         const caller_bindings = self.bindings;
         defer self.module_index = caller_module_index;
         defer self.self_type = caller_self_type;
-        defer self.self_name = caller_self_name;
         defer self.typeclass = caller_typeclass;
         defer self.bindings = caller_bindings;
         self.self_type = null;
-        self.self_name = "Self";
         self.typeclass = null;
-        const count = ast.findDeclaration(self.loader.modules.items[constructor.module], constructor.declaration).kind.function_definition.signature.parameters.len;
-        const given = (try self.followGivenStruct(constructor, count)) orelse return .unseen;
+        const given = self.followGivenStruct(constructor, arguments, caller_module) catch |failure| {
+            if (failure == error.DeferredConstructorValue) return .undecided;
+            return failure;
+        } orelse return .unseen;
         const struct_type = given.struct_type;
         const position = findFunctionDeclaration(struct_type.functions, name) orelse return .missing;
         const signature = struct_type.functions[position].kind.function_definition.signature;
-        var declarations: std.ArrayList([]const u8) = .empty;
-        for (struct_type.types) |template| try declarations.append(allocator, extractName(template));
-        for (struct_type.functions) |declaration| try declarations.append(allocator, extractName(declaration));
-        var values: std.ArrayList([]const u8) = .empty;
+        var deferred_names: std.ArrayList([]const u8) = .empty;
+        for (struct_type.types) |template| try deferred_names.append(allocator, extractName(template));
+        for (struct_type.functions) |declaration| try deferred_names.append(allocator, extractName(declaration));
         for (signature.parameters) |parameter| {
-            if (parameter.kind == .compile_time) try values.append(allocator, parameter.name);
+            if (parameter.kind == .compile_time) try deferred_names.append(allocator, parameter.name);
         }
         const definition = ast.findDeclaration(self.loader.modules.items[given.function.module], given.function.declaration).kind.function_definition;
         var bindings: std.ArrayList(ast.Binding) = .empty;
         try bindings.appendSlice(allocator, try bindConstructorArguments(allocator, definition, given.arguments));
+        const values = try collectConstructorValues(allocator, definition.signature);
         const application = try self.types.addApplication(allocator, .{ .function = given.function }, given.arguments);
         try bindings.append(allocator, .{ .name = "Self", .target = .{ .type = .{ .application = application } } });
         for (signature.parameters, 0..) |parameter, index| {
-            if (parameter.kind != .type) continue;
+            if (parameter.kind != .type or findBinding(bindings.items, parameter.name) != null) continue;
             try bindings.append(allocator, .{ .name = parameter.name, .target = .{ .type = .{ .variable = .{ .scope = .instance, .index = index } } } });
         }
-        for (signature.declared, count..) |declared, index| {
+        for (signature.declared, arguments.len..) |declared, index| {
+            if (findBinding(bindings.items, declared.name) != null) continue;
             try bindings.append(allocator, .{ .name = declared.name, .target = .{ .type = .{ .variable = .{ .scope = .function, .index = index } } } });
         }
         self.module_index = given.function.module;
         self.bindings = bindings.items;
         const patterns = try allocator.alloc(?types.Type, signature.parameters.len);
+        const names: Names = .{ .roots = deferred_names.items };
+        const scope: Scope = .{ .constructor_values = values, .constructor_pattern = true };
         for (signature.parameters, patterns) |parameter, *pattern| {
             pattern.* = null;
+            if (parameter.kind == .type) {
+                const previous = findBinding(bindings.items, parameter.name) orelse continue;
+                if (previous.target != .type or !types.containsVariable(previous.target.type, .function)) continue;
+                pattern.* = try types.renameScope(allocator, self.types, previous.target.type, .function, .declared);
+                continue;
+            }
             if (parameter.kind != .run_time) continue;
-            if (isDependentExpression(.{ .roots = declarations.items }, parameter.type, true) or namesSelfMember(parameter.type)) return .nested;
-            if (isDependentExpression(.{ .roots = values.items }, parameter.type, true)) continue;
+            if (isDependentExpression(names, parameter.type, true) or namesSelfMember(parameter.type)) continue;
             var written = try ast.cloneExpression(allocator, parameter.type);
-            try self.resolveNamesInExpression(.{}, &written);
+            self.resolveNamesInExpression(scope, &written) catch |failure| {
+                if (failure == error.DeferredConstructorValue) continue;
+                return failure;
+            };
             const resolved = try self.expectRuntimeType(&written);
             pattern.* = try types.renameScope(allocator, self.types, resolved, .function, .declared);
         }
-        return .{ .found = .{ .patterns = patterns, .count = count + signature.declared.len } };
+        return .{ .found = .{ .parameters = signature.parameters, .patterns = patterns, .count = arguments.len + signature.declared.len } };
     }
 
-    fn followGivenStruct(self: *NameResolver, constructor: ast.Resolution.Function, count: usize) ResolveError!?GivenStruct {
+    fn followGivenStruct(self: *NameResolver, constructor: ast.Resolution.Function, written: []ast.Argument, caller_module: usize) ResolveError!?GivenStruct {
         const allocator = self.arena.allocator();
-        const variables = try allocator.alloc(types.Type, count);
-        for (variables, 0..) |*variable, index| variable.* = .{ .variable = .{ .scope = .function, .index = index } };
+        const initial = ast.findDeclaration(self.loader.modules.items[constructor.module], constructor.declaration).kind.function_definition.signature;
+        var variables: std.ArrayList(types.Type) = .empty;
+        for (initial.parameters, written, 0..) |parameter, argument, index| {
+            if (parameter.kind != .type) continue;
+            const scope: types.Scope = if (argument.value.kind == .inferred_type) .function else .instance;
+            try variables.append(allocator, .{ .variable = .{ .scope = scope, .index = index } });
+        }
         var function = constructor;
-        var arguments: []const types.Type = variables;
+        var arguments: []const types.Type = variables.items;
+        var selection: *ConstructorSelection = try allocator.create(ConstructorSelection);
+        selection.* = .{ .function = constructor, .arguments = written, .caller_module = caller_module };
         for (0..maximum_alias_depth) |_| {
             const definition = ast.findDeclaration(self.loader.modules.items[function.module], function.declaration).kind.function_definition;
-            var value = (try findGivenValue(allocator, definition.body)) orelse return null;
+            const returned = try self.findConstructorReturn(selection, null, definition.body, true);
+            const given = switch (returned) {
+                .absent, .hidden => return null,
+                .value => |value| value,
+            };
+            var value = given.expression;
             if (value.kind == .struct_type) return .{ .function = function, .arguments = arguments, .struct_type = value.kind.struct_type };
             if (value.kind != .call) return null;
             self.module_index = function.module;
             self.bindings = try bindConstructorArguments(allocator, definition, arguments);
             value = try ast.cloneExpression(allocator, value);
-            try self.resolveNamesInExpression(.{}, &value);
-            if (!self.isTypePattern(value)) return null;
-            const application = try self.expectType(&value);
-            if (application != .application or application.application.constructor != .function) return null;
-            function = application.application.constructor.function;
-            arguments = application.application.arguments;
+            const call = &value.kind.call;
+            if (call.callee == .member) return null;
+            try self.resolveCallee(.{}, value.location, call);
+            const resolution = switch (call.callee) {
+                inline .identifier, .path_expression => |callee| callee.resolution,
+                .member => unreachable,
+            } orelse return null;
+            if (resolution != .function) return null;
+            const target = ast.findDeclaration(self.loader.modules.items[resolution.function.module], resolution.function.declaration);
+            if (target.kind != .function_definition or !givesType(target.kind.function_definition.signature)) return null;
+            const parameters = target.kind.function_definition.signature.parameters;
+            const scope: Scope = .{ .constructor_values = try collectConstructorValues(allocator, definition.signature), .constructor_pattern = true };
+            const resolved = self.resolveConstructorTypeArguments(scope, parameters, call.arguments) catch |failure| {
+                if (failure == error.DeferredConstructorValue) return null;
+                return failure;
+            };
+            arguments = resolved orelse return null;
+            const next = try allocator.create(ConstructorSelection);
+            next.* = .{
+                .function = resolution.function,
+                .arguments = given.expression.kind.call.arguments,
+                .caller_module = function.module,
+                .previous = selection,
+                .blocks = given.blocks,
+            };
+            selection = next;
+            function = resolution.function;
         }
         return null;
+    }
+
+    fn findConstructorReturn(
+        self: *NameResolver,
+        selection: *ConstructorSelection,
+        outer: ?*const ConstructorBlock,
+        body: []const ast.Statement,
+        produces: bool,
+    ) ResolveError!ConstructorReturn {
+        const allocator = self.arena.allocator();
+        for (body, 0..) |statement, position| {
+            const last = produces and position + 1 == body.len;
+            const prefix: ConstructorBlock = .{ .outer = outer, .statements = body[0..position] };
+            switch (statement.kind) {
+                .@"return" => |returned| {
+                    const expression = returned orelse return .hidden;
+                    return self.findConstructorReturnValue(selection, prefix, expression);
+                },
+                .@"if" => |conditional| {
+                    if (!last and !try containsReturn(allocator, body[position..][0..1])) continue;
+                    const found = try self.findConstructorIfReturn(selection, &prefix, conditional, last);
+                    if (found != .absent) return found;
+                },
+                .match => |matching| {
+                    if (!last and !try containsReturn(allocator, body[position..][0..1])) continue;
+                    const found = try self.findConstructorMatchReturn(selection, &prefix, matching, last);
+                    if (found != .absent) return found;
+                },
+                .value, .call => |expression| {
+                    if (last) return self.findConstructorReturnValue(selection, prefix, expression);
+                    if (try containsReturn(allocator, body[position..][0..1])) return .hidden;
+                },
+                else => {
+                    if (try containsReturn(allocator, body[position..][0..1])) return .hidden;
+                },
+            }
+        }
+        return .absent;
+    }
+
+    fn findConstructorReturnValue(self: *NameResolver, selection: *ConstructorSelection, prefix: ConstructorBlock, expression: ast.Expression) ResolveError!ConstructorReturn {
+        const allocator = self.arena.allocator();
+        const stored = try allocator.create(ConstructorBlock);
+        stored.* = prefix;
+        if (prefix.outer) |outer| stored.outer = try copyConstructorBlocks(allocator, outer);
+        if (expression.kind != .branching) return .{ .value = .{ .expression = expression, .blocks = stored } };
+        const statement = expression.kind.branching;
+        return switch (statement.kind) {
+            .@"if" => |conditional| self.findConstructorIfReturn(selection, stored, conditional, true),
+            .match => |matching| self.findConstructorMatchReturn(selection, stored, matching, true),
+            else => .hidden,
+        };
+    }
+
+    fn findConstructorIfReturn(self: *NameResolver, selection: *ConstructorSelection, blocks: *const ConstructorBlock, conditional: ast.If, produces: bool) ResolveError!ConstructorReturn {
+        const caller_module = self.module_index;
+        const caller_bindings = self.bindings;
+        defer self.module_index = caller_module;
+        defer self.bindings = caller_bindings;
+        const scope = try self.prepareConstructorSelection(selection, blocks);
+        const alternative = conditional.else_body orelse &.{};
+        if (conditional.names.len == 0) {
+            const chosen = try self.evaluateConstructorCondition(scope, conditional.condition);
+            return self.findConstructorReturn(selection, blocks, if (chosen) conditional.body else alternative, produces);
+        }
+        const allocator = self.arena.allocator();
+        var known = conditional;
+        known.condition = try ast.cloneExpression(allocator, conditional.condition);
+        known.names = try allocator.dupe(ast.ElementName, conditional.names);
+        try self.resolveNamesInExpression(scope, &known.condition);
+        const checker = try self.prepareChecker();
+        const modules = self.loader.modules.items;
+        if (!checker.isKnown(modules, known.condition)) return error.DeferredConstructorValue;
+        const found = checker.chooseOptionalBranch(modules, self.module_index, &known) catch |failure| {
+            self.adoptCheckerFailure(checker);
+            return failure;
+        } orelse return error.DeferredConstructorValue;
+        if (!found.present) return self.findConstructorReturn(selection, blocks, alternative, produces);
+        const locals = try self.bindConstructorNames(known.names, found.bindings);
+        const branch: ConstructorBlock = .{ .outer = blocks, .statements = &.{}, .locals = locals };
+        return self.findConstructorReturn(selection, &branch, conditional.body, produces);
+    }
+
+    fn evaluateConstructorCondition(self: *NameResolver, scope: Scope, written: ast.Expression) ResolveError!bool {
+        if (written.kind == .binary) {
+            const binary = written.kind.binary;
+            if (binary.operator == .@"and" or binary.operator == .@"or") {
+                const left = try self.evaluateConstructorCondition(scope, binary.left.*);
+                if (left == (binary.operator == .@"or")) return left;
+                return self.evaluateConstructorCondition(scope, binary.right.*);
+            }
+        }
+        var condition = try ast.cloneExpression(self.arena.allocator(), written);
+        try self.resolveNamesInExpression(scope, &condition);
+        const checker = try self.prepareChecker();
+        const modules = self.loader.modules.items;
+        if (!checker.isKnown(modules, condition)) return error.DeferredConstructorValue;
+        const chosen = checker.chooseCondition(modules, self.module_index, &condition) catch |failure| {
+            self.adoptCheckerFailure(checker);
+            return failure;
+        } orelse return error.DeferredConstructorValue;
+        return chosen;
+    }
+
+    fn findConstructorMatchReturn(self: *NameResolver, selection: *ConstructorSelection, blocks: *const ConstructorBlock, written: ast.Match, produces: bool) ResolveError!ConstructorReturn {
+        const allocator = self.arena.allocator();
+        const caller_module = self.module_index;
+        const caller_bindings = self.bindings;
+        defer self.module_index = caller_module;
+        defer self.bindings = caller_bindings;
+        const scope = try self.prepareConstructorSelection(selection, blocks);
+        var matching: ast.Match = .{
+            .value = try ast.cloneExpression(allocator, written.value),
+            .branches = try allocator.dupe(ast.Branch, written.branches),
+            .names = try allocator.dupe(ast.ElementName, written.names),
+        };
+        try self.resolveNamesInExpression(scope, &matching.value);
+        for (matching.branches) |*branch| {
+            branch.body = &.{};
+            branch.cases = try allocator.dupe(ast.BranchCase, branch.cases);
+            for (branch.cases) |*case| {
+                case.pattern = try ast.cloneExpression(allocator, case.pattern);
+                if (case.end) |end| case.end = try ast.cloneExpression(allocator, end);
+                try self.resolveBranchCase(scope, case);
+            }
+        }
+        const checker = try self.prepareChecker();
+        const modules = self.loader.modules.items;
+        if (!checker.isKnown(modules, matching.value)) return error.DeferredConstructorValue;
+        const found = checker.chooseMatchBranch(modules, self.module_index, &matching) catch |failure| {
+            self.adoptCheckerFailure(checker);
+            return failure;
+        } orelse return error.DeferredConstructorValue;
+        const names = ast.extractBranchNames(matching, matching.branches[found.position]);
+        const locals = try self.bindConstructorNames(names, found.bindings);
+        const branch: ConstructorBlock = .{ .outer = blocks, .statements = &.{}, .locals = locals };
+        return self.findConstructorReturn(selection, &branch, written.branches[found.position].body, produces);
+    }
+
+    fn bindConstructorNames(self: *NameResolver, names: []const ast.ElementName, values: []const Value) ResolveError![]const Local {
+        const allocator = self.arena.allocator();
+        const module_index = self.module_index;
+        const module = &self.loader.modules.items[module_index];
+        var locals: std.ArrayList(Local) = .empty;
+        for (names, values) |name, value| {
+            if (ast.isDiscardedName(name.name)) continue;
+            const parameter: ast.TypedName = .{ .name = name.name, .type = .{ .kind = .undefined, .location = name.location }, .location = name.location };
+            const constant = try addBoundConstant(allocator, module, module_index, "selection", parameter, .{ .type = name.type.?, .value = value });
+            const declaration = ast.findDeclaration(module.*, constant.declaration).kind.constant_declaration;
+            const statement = try allocator.create(ast.Statement);
+            statement.* = .{ .kind = .{ .constant_declaration = declaration }, .location = name.location };
+            try locals.append(allocator, .{ .name = name.name, .statement = statement, .location = name.location, .target = .{ .constant = constant } });
+        }
+        return locals.items;
+    }
+
+    fn prepareConstructorSelection(self: *NameResolver, selection: *ConstructorSelection, blocks: ?*const ConstructorBlock) ResolveError!Scope {
+        const allocator = self.arena.allocator();
+        if (selection.bindings == null) selection.bindings = try self.bindConstructorSelection(selection);
+        const selected = selection.bindings.?;
+        self.module_index = selection.function.module;
+        self.bindings = selected.bindings;
+        var locals: std.ArrayList(Local) = .empty;
+        var unavailable: std.ArrayList([]const u8) = .empty;
+        try unavailable.appendSlice(allocator, selected.unavailable);
+        if (blocks) |block| try self.resolveConstructorLocals(block, &locals, &unavailable);
+        return .{ .locals = locals.items, .constructor_values = unavailable.items };
+    }
+
+    fn bindConstructorSelection(self: *NameResolver, selection: *ConstructorSelection) ResolveError!ConstructorBindings {
+        const allocator = self.arena.allocator();
+        const function = selection.function;
+        const definition = ast.findDeclaration(self.loader.modules.items[function.module], function.declaration).kind.function_definition;
+        const previous = selection.previous;
+        const scope = if (previous) |caller| try self.prepareConstructorSelection(caller, selection.blocks) else Scope{};
+        const caller_bindings = self.bindings;
+        var result: std.ArrayList(ast.Binding) = .empty;
+        try result.appendSlice(allocator, definition.bindings);
+        var unavailable: std.ArrayList([]const u8) = .empty;
+        for (definition.signature.parameters, selection.arguments) |parameter, *argument| {
+            const binding = self.resolveConstructorSelectionArgument(selection, scope, caller_bindings, result.items, unavailable.items, parameter, argument) catch |failure| {
+                if (failure != error.DeferredConstructorValue) return failure;
+                try unavailable.append(allocator, parameter.name);
+                continue;
+            };
+            try result.append(allocator, .{ .name = parameter.name, .target = binding });
+        }
+        return .{ .bindings = result.items, .unavailable = unavailable.items };
+    }
+
+    fn resolveConstructorSelectionArgument(
+        self: *NameResolver,
+        selection: *const ConstructorSelection,
+        scope: Scope,
+        caller_bindings: []const ast.Binding,
+        bindings: []const ast.Binding,
+        unavailable: []const []const u8,
+        parameter: ast.TypedName,
+        argument: *ast.Argument,
+    ) ResolveError!ast.Binding.Target {
+        if (argument.value.kind == .inferred_type) return error.DeferredConstructorValue;
+        const allocator = self.arena.allocator();
+        const module_index = selection.function.module;
+        const expected: types.Type = switch (parameter.kind) {
+            .type => .type,
+            .compile_time => value_type: {
+                self.module_index = module_index;
+                self.bindings = bindings;
+                var written = try ast.cloneExpression(allocator, parameter.type);
+                try self.resolveNamesInExpression(.{ .constructor_values = unavailable }, &written);
+                break :value_type try self.expectRuntimeType(&written);
+            },
+            .run_time, .any, .implicit => return error.DeferredConstructorValue,
+        };
+        self.module_index = selection.caller_module;
+        self.bindings = caller_bindings;
+        var resolved: ast.Expression = undefined;
+        const expression = if (selection.previous != null) argument: {
+            resolved = try ast.cloneExpression(allocator, argument.value);
+            try self.resolveNamesInExpression(scope, &resolved);
+            break :argument &resolved;
+        } else &argument.value;
+        const checker = try self.prepareChecker();
+        const modules = self.loader.modules.items;
+        if (!checker.isKnown(modules, expression.*)) return error.DeferredConstructorValue;
+        const value = checker.evaluateKnown(modules, self.module_index, expression, expected) catch |failure| {
+            self.adoptCheckerFailure(checker);
+            return failure;
+        };
+        if (parameter.kind == .type) return .{ .type = value.type };
+        const module = &modules[module_index];
+        const constant = try addBoundConstant(allocator, module, module_index, "selection", parameter, .{ .type = expected, .value = value });
+        return .{ .constant = constant };
+    }
+
+    fn resolveConstructorLocals(
+        self: *NameResolver,
+        block: *const ConstructorBlock,
+        locals: *std.ArrayList(Local),
+        unavailable: *std.ArrayList([]const u8),
+    ) ResolveError!void {
+        const allocator = self.arena.allocator();
+        if (block.outer) |outer| try self.resolveConstructorLocals(outer, locals, unavailable);
+        try locals.appendSlice(allocator, block.locals);
+        for (block.statements) |statement| {
+            switch (statement.kind) {
+                .constant_declaration => |constant| {
+                    const local = try allocator.create(ast.Statement);
+                    local.* = statement;
+                    local.kind.constant_declaration.value = try ast.cloneExpression(allocator, constant.value);
+                    if (constant.type) |written| local.kind.constant_declaration.type = try ast.cloneExpression(allocator, written);
+                    const scope: Scope = .{ .locals = locals.items, .constructor_values = unavailable.items };
+                    const target = self.resolveLocalConstant(scope, local, &local.kind.constant_declaration) catch |failure| {
+                        if (failure != error.DeferredConstructorValue) return failure;
+                        try unavailable.append(allocator, constant.name);
+                        continue;
+                    };
+                    try locals.append(allocator, .{ .name = constant.name, .target = target, .statement = local, .location = local.location });
+                },
+                .variable_declaration => |variable| try unavailable.append(allocator, variable.name),
+                else => {},
+            }
+        }
     }
 
     fn isTypePattern(self: *const NameResolver, expression: ast.Expression) bool {
@@ -1948,11 +2100,17 @@ pub const NameResolver = struct {
             .pointer_type => |pointer_type| self.isTypePattern(pointer_type.target.*),
             .optional_type => |optional_type| self.isTypePattern(optional_type.child.*),
             .slice_type => |slice_type| self.isTypePattern(slice_type.element.*),
-            .array_type => |array_type| self.isTypePattern(array_type.element.*) and (if (array_type.length) |length| length.kind == .integer_literal else true),
+            .array_type => |array_type| self.isTypePattern(array_type.element.*) and (if (array_type.length) |length|
+                length.kind == .integer_literal or array_type.value.?.array.length_pattern != null
+            else
+                true),
             .tuple_type => |tuple_type| for (tuple_type.elements) |element| {
                 if (!self.isTypePattern(element)) break false;
             } else true,
             .call => |call| {
+                if (expression.denoted) |denoted| {
+                    if (denoted == .application) return true;
+                }
                 const callee_resolution = switch (call.callee) {
                     inline .identifier, .path_expression => |callee| callee.resolution,
                     .member => null,
@@ -1972,6 +2130,114 @@ pub const NameResolver = struct {
         };
     }
 
+    fn resolveInstanceTypeApplication(self: *NameResolver, scope: Scope, expression: *ast.Expression) ResolveError!bool {
+        if (!hasVariableBindings(self.bindings)) return false;
+        const call = expression.kind.call;
+        const resolution = switch (call.callee) {
+            inline .identifier, .path_expression => |callee| callee.resolution,
+            .member => return false,
+        } orelse return false;
+        if (resolution != .function) return false;
+        const function = resolution.function;
+        const declaration = ast.findDeclaration(self.loader.modules.items[function.module], function.declaration);
+        if (declaration.kind != .function_definition or !givesType(declaration.kind.function_definition.signature)) return false;
+        const parameters = declaration.kind.function_definition.signature.parameters;
+        if (parameters.len != call.arguments.len) return false;
+        var mixed = false;
+        for (parameters) |parameter| {
+            if (parameter.kind == .compile_time) mixed = true else if (parameter.kind != .type) return false;
+        }
+        if (!mixed) return false;
+        const allocator = self.arena.allocator();
+        var dependent = false;
+        for (self.bindings) |binding| {
+            const variable = switch (binding.target) {
+                .compile_time => true,
+                .type => |value_type| types.containsVariable(value_type, .instance),
+                else => false,
+            };
+            if (variable and mentionsAny(&.{binding.name}, expression.*)) {
+                dependent = true;
+                break;
+            }
+        }
+        if (!dependent) return false;
+        var arguments: std.ArrayList(types.Type) = .empty;
+        var values: std.ArrayList(types.ValuePattern) = .empty;
+        const earlier = try allocator.alloc(Bound, parameters.len);
+        for (parameters, call.arguments, 0..) |parameter, *argument, position| {
+            if (parameter.kind == .type) {
+                try self.resolveNamesInExpression(scope, &argument.value);
+                const value_type = try self.expectType(&argument.value);
+                earlier[position] = .{ .type = .type, .value = .{ .type = value_type } };
+                try arguments.append(allocator, value_type);
+                continue;
+            }
+            const value = if (try self.instanceValuePattern(&argument.value)) |pattern|
+                pattern
+            else
+                try self.resolveFixedValue(scope, function, position, earlier[0..position], argument);
+            try values.append(allocator, value);
+        }
+        const application = try self.types.addMixedApplication(allocator, .{ .function = function }, arguments.items, values.items);
+        expression.denoted = .{ .application = application };
+        return true;
+    }
+
+    fn resolveFixedValue(
+        self: *NameResolver,
+        scope: Scope,
+        function: ast.Resolution.Function,
+        position: usize,
+        earlier: []const Bound,
+        argument: *ast.Argument,
+    ) ResolveError!types.ValuePattern {
+        const expected = try resolveParameterTypeForChecker(self, function, position, earlier);
+        if (isGenericType(expected)) return self.resolveComputation(&argument.value);
+        var expression = try ast.cloneExpression(self.arena.allocator(), argument.value);
+        try self.resolveNamesInExpression(scope, &expression);
+        const checker = try self.prepareChecker();
+        const value = checker.evaluateKnown(self.loader.modules.items, self.module_index, &expression, expected) catch |failure| {
+            self.adoptCheckerFailure(checker);
+            return failure;
+        };
+        return .{ .known = .{ .type = expected, .value = value } };
+    }
+
+    fn resolveConstructorTypeApplication(self: *NameResolver, scope: Scope, expression: *ast.Expression) ResolveError!bool {
+        const call = expression.kind.call;
+        const resolution = switch (call.callee) {
+            inline .identifier, .path_expression => |callee| callee.resolution,
+            .member => return false,
+        } orelse return false;
+        if (resolution != .function) return false;
+        const function = resolution.function;
+        const declaration = ast.findDeclaration(self.loader.modules.items[function.module], function.declaration);
+        if (declaration.kind != .function_definition or !givesType(declaration.kind.function_definition.signature)) return false;
+        const parameters = declaration.kind.function_definition.signature.parameters;
+        const mixed = for (parameters) |parameter| {
+            if (parameter.kind != .type) break true;
+        } else false;
+        if (!mixed) return false;
+        const arguments = (try self.resolveConstructorTypeArguments(scope, parameters, call.arguments)) orelse return false;
+        const allocator = self.arena.allocator();
+        expression.denoted = .{ .application = try self.types.addApplication(allocator, .{ .function = function }, arguments) };
+        return true;
+    }
+
+    fn resolveConstructorTypeArguments(self: *NameResolver, scope: Scope, parameters: []const ast.TypedName, written: []ast.Argument) ResolveError!?[]const types.Type {
+        if (parameters.len != written.len) return null;
+        const allocator = self.arena.allocator();
+        var arguments: std.ArrayList(types.Type) = .empty;
+        for (parameters, written) |parameter, *argument| {
+            if (parameter.kind != .type) continue;
+            try self.resolveNamesInExpression(scope, &argument.value);
+            if (!self.isTypePattern(argument.value)) return null;
+            try arguments.append(allocator, try self.expectType(&argument.value));
+        }
+        return arguments.items;
+    }
+
     fn resolveConstructorMemberForChecker(
         context: *anyopaque,
         caller: ?ast.Resolution.Function,
@@ -1984,12 +2250,10 @@ pub const NameResolver = struct {
         const self: *NameResolver = @ptrCast(@alignCast(context));
         const caller_module_index = self.module_index;
         const caller_self_type = self.self_type;
-        const caller_self_name = self.self_name;
         const caller_typeclass = self.typeclass;
         const caller_bindings = self.bindings;
         defer self.module_index = caller_module_index;
         defer self.self_type = caller_self_type;
-        defer self.self_name = caller_self_name;
         defer self.typeclass = caller_typeclass;
         defer self.bindings = caller_bindings;
         self.module_index = module_index;
@@ -2006,14 +2270,14 @@ pub const NameResolver = struct {
     fn resolveDeclaredPatternForChecker(
         context: *anyopaque,
         template: ast.Resolution.Function,
-        position: usize,
+        position: ?usize,
         arguments: []const Bound,
     ) AnalyzeError!types.Type {
         const self: *NameResolver = @ptrCast(@alignCast(context));
         const allocator = self.arena.allocator();
         const module = self.loader.modules.items[template.module];
         const definition = ast.findDeclaration(module, template.declaration).kind.function_definition;
-        const signature = definition.signature;
+        var signature = definition.signature;
         var bindings: std.ArrayList(ast.Binding) = .empty;
         try bindings.appendSlice(allocator, definition.bindings);
         var argument_index: usize = 0;
@@ -2030,22 +2294,23 @@ pub const NameResolver = struct {
         }
         const caller_module_index = self.module_index;
         const caller_self_type = self.self_type;
-        const caller_self_name = self.self_name;
         const caller_typeclass = self.typeclass;
         const caller_bindings = self.bindings;
         defer self.module_index = caller_module_index;
         defer self.self_type = caller_self_type;
-        defer self.self_name = caller_self_name;
         defer self.typeclass = caller_typeclass;
         defer self.bindings = caller_bindings;
         self.module_index = template.module;
         self.self_type = if (signature.receiver) |receiver| ast.extractType(receiver) else null;
-        self.self_name = "Self";
         self.typeclass = null;
         self.bindings = bindings.items;
-        var written = try ast.cloneExpression(allocator, signature.parameters[position].type);
+        const pattern = if (position) |index| signature.parameters[index].type else signature.return_type;
+        var written = try ast.cloneExpression(allocator, pattern);
         try self.resolveNamesInExpression(.{}, &written);
-        return self.expectRuntimeType(&written);
+        const value_type = try self.expectRuntimeType(&written);
+        if (position != null or signature.inferred_error_set == null) return value_type;
+        try self.beginInferredErrorSet(&signature, value_type);
+        return ast.extractType(signature.return_type);
     }
 
     fn instantiateForChecker(
@@ -2088,6 +2353,12 @@ pub const NameResolver = struct {
         for (instance.signature.declared, arguments[argument_index..]) |declared, argument| {
             try bindings.append(allocator, .{ .name = declared.name, .target = .{ .type = argument.value.type } });
         }
+        if (!pattern) {
+            const caller_module_index = self.module_index;
+            defer self.module_index = caller_module_index;
+            self.module_index = template.module;
+            instance.constraints = try self.specializeConstraints(instance.signature, arguments, instance.constraints);
+        }
         instance.signature.declared = &.{};
         const original = declaration.kind.function_definition;
         var all_bindings: std.ArrayList(ast.Binding) = .empty;
@@ -2106,6 +2377,71 @@ pub const NameResolver = struct {
         created.* = .{ .kind = .{ .function_definition = instance }, .location = declaration.location, .owner = declaration.owner };
         try module.instances.append(allocator, created);
         return .{ .module = template.module, .declaration = index };
+    }
+
+    fn specializeConstraints(
+        self: *NameResolver,
+        signature: ast.FunctionSignature,
+        arguments: []const Bound,
+        inherited: []const ast.Constraint,
+    ) ResolveError![]const ast.Constraint {
+        const allocator = self.arena.allocator();
+        const parameter_count = signature.parameters.len;
+        const assigned = try allocator.alloc(?types.Argument, parameter_count + signature.declared.len);
+        @memset(assigned, null);
+        var bound_index: usize = 0;
+        var constraints: std.ArrayList(ast.Constraint) = .empty;
+        try constraints.appendSlice(allocator, inherited);
+        for (signature.parameters, 0..) |parameter, index| {
+            if (parameter.kind == .run_time) continue;
+            const bound = arguments[bound_index];
+            bound_index += 1;
+            switch (parameter.kind) {
+                .type => assigned[index] = .{ .type = bound.value.type },
+                .implicit => {
+                    const target = if (parameter.type.kind == .pointer_type) bound.value.type.pointer.target else bound.value.type;
+                    assigned[index] = .{ .type = target };
+                },
+                .any, .compile_time => {},
+                .run_time => unreachable,
+            }
+        }
+        for (arguments[bound_index..], assigned[parameter_count..]) |bound, *argument| {
+            argument.* = .{ .type = bound.value.type };
+        }
+        for (signature.parameters, assigned[0..parameter_count]) |parameter, argument| {
+            const supplied = argument orelse continue;
+            if (parameter.kind == .implicit) {
+                const written = try ast.fillConstraintArguments(allocator, parameter, supplied.type);
+                const requirement: ast.Requirement = .{ .typeclass = parameter.constraint.?, .arguments = written };
+                try self.appendSpecializedConstraints(parameter.location, &constraints, &.{requirement}, supplied, assigned);
+                continue;
+            }
+            try self.appendSpecializedConstraints(parameter.location, &constraints, parameter.resolved_requirements, supplied, assigned);
+        }
+        for (signature.declared, assigned[parameter_count..]) |declared, argument| {
+            try self.appendSpecializedConstraints(declared.location, &constraints, declared.resolved_requirements, argument.?, assigned);
+        }
+        return self.expandConstraints(constraints.items);
+    }
+
+    fn appendSpecializedConstraints(
+        self: *NameResolver,
+        location: token.Location,
+        constraints: *std.ArrayList(ast.Constraint),
+        requirements: []const ast.Requirement,
+        supplied: types.Argument,
+        assigned: []const ?types.Argument,
+    ) ResolveError!void {
+        const allocator = self.arena.allocator();
+        for (requirements) |requirement| {
+            const decided = (ast.decideRequirement(allocator, self.types, requirement, supplied, assigned, .function) catch |failure| {
+                return self.failResult(location, failure);
+            }) orelse continue;
+            const arguments = try allocator.alloc(types.Argument, decided.len);
+            for (decided, arguments) |argument, *destination| destination.* = argument.?;
+            try constraints.append(allocator, .{ .typeclass = requirement.typeclass, .arguments = arguments });
+        }
     }
 
     fn createCheckCopyForChecker(context: *anyopaque, function: ast.Resolution.Function) AnalyzeError!ast.Resolution.Function {
@@ -2282,7 +2618,11 @@ pub const NameResolver = struct {
             const declaration = self.loader.modules.items[constraint.typeclass.module].declarations[constraint.typeclass.declaration];
             for (declaration.kind.typeclass_definition.parameters, constraint.arguments) |parameter, argument| {
                 for (parameter.resolved_requirements) |requirement| {
-                    try pending.append(allocator, .{ .typeclass = requirement.typeclass, .arguments = try self.fillTypeclassRequirement(requirement, argument, constraint.arguments) });
+                    const arguments = self.fillTypeclassRequirement(requirement, argument, constraint.arguments) catch |failure| switch (failure) {
+                        error.ErrorSetAsSuccess => return self.failIn(constraint.typeclass.module, parameter.location, error.ErrorSetAsSuccess),
+                        error.OutOfMemory => return failure,
+                    };
+                    try pending.append(allocator, .{ .typeclass = requirement.typeclass, .arguments = arguments });
                 }
             }
         }
@@ -2294,18 +2634,14 @@ pub const NameResolver = struct {
         requirement: ast.Requirement,
         argument: types.Argument,
         arguments: []const types.Argument,
-    ) ResolveError![]const types.Argument {
+    ) types.ResultError![]const types.Argument {
         const allocator = self.arena.allocator();
         if (requirement.arguments.len == 0) return allocator.dupe(types.Argument, &.{argument});
         const filled = try allocator.alloc(types.Argument, requirement.arguments.len);
-        for (requirement.arguments, filled, 0..) |written, *result, position| {
-            if (position == requirement.unknown_position) {
-                result.* = argument;
-                continue;
-            }
+        for (requirement.arguments, filled) |written, *result| {
             result.* = switch (written) {
                 .type => |value_type| .{ .type = try types.substitute(allocator, self.types, value_type, arguments, .typeclass) },
-                .constructor, .length => written,
+                .constructor, .value => written,
             };
         }
         return filled;
@@ -2326,6 +2662,8 @@ pub const NameResolver = struct {
             .resolveConstructorPatterns = resolveConstructorPatternsForChecker,
             .resolveConstructorMember = resolveConstructorMemberForChecker,
             .instantiate = instantiateForChecker,
+            .resolveInstanceHeader = resolveInstanceHeaderForChecker,
+            .expectSelectedInstanceMethodFields = expectSelectedInstanceMethodFieldsForChecker,
             .instantiateInstanceFunction = instantiateInstanceFunctionForChecker,
             .createCheckCopy = createCheckCopyForChecker,
             .createDefaultCheckCopy = createDefaultCheckCopyForChecker,
@@ -2341,12 +2679,12 @@ pub const NameResolver = struct {
     fn instantiateInstanceFunctionForChecker(
         context: *anyopaque,
         function: ast.Resolution.Function,
-        assigned: []const types.Argument,
+        found: ast.FoundInstance,
     ) AnalyzeError!ast.Resolution.Function {
         const self: *NameResolver = @ptrCast(@alignCast(context));
         const caller_module_index = self.module_index;
         defer self.module_index = caller_module_index;
-        return self.instantiateInstanceFunction(function, assigned);
+        return self.instantiateInstanceFunction(function, found);
     }
 
     fn beginStructForChecker(context: *anyopaque, struct_type: *const ast.StructType) AnalyzeError!types.Type {
@@ -2376,17 +2714,14 @@ pub const NameResolver = struct {
         const bindings = try bindSelf(allocator, struct_type.bindings, value_type);
         const caller_module_index = self.module_index;
         const caller_self_type = self.self_type;
-        const caller_self_name = self.self_name;
         const caller_typeclass = self.typeclass;
         const caller_bindings = self.bindings;
         defer self.module_index = caller_module_index;
         defer self.self_type = caller_self_type;
-        defer self.self_name = caller_self_name;
         defer self.typeclass = caller_typeclass;
         defer self.bindings = caller_bindings;
         self.module_index = struct_type.module;
         self.self_type = value_type;
-        self.self_name = "Self";
         self.typeclass = null;
         try self.createNestedTypes(struct_type, value_type, bindings);
         const fields = try cloneFields(allocator, struct_type.fields);
@@ -2607,8 +2942,14 @@ pub const NameResolver = struct {
                 parameter.type.denoted = .{ .variable = .{ .scope = .function, .index = index } };
                 continue;
             }
+            if (parameter.type.kind == .inferred_type) {
+                const module = self.loader.modules.items[self.module_index];
+                if (isReservedName(module.path, parameter.name)) return self.fail(parameter.location, error.ReservedName);
+                continue;
+            }
             try self.resolveTypedName(parameter.name, parameter.location, &parameter.type);
         }
+        if (signature.return_type.kind == .inferred_type) return;
         try self.resolveNamesInExpression(.{}, &signature.return_type);
         const return_type = try self.expectRuntimeType(&signature.return_type);
         if (signature.inferred_error_set != null) try self.beginInferredErrorSet(signature, return_type);
@@ -2619,7 +2960,9 @@ pub const NameResolver = struct {
         const error_set = try allocator.create(types.Enum);
         error_set.* = .{ .module = self.module_index, .name = signature.name, .kind = .error_set };
         signature.error_set = error_set;
-        const result = try self.types.addResult(allocator, error_set, value_type);
+        const result = self.types.addResult(allocator, error_set, value_type) catch |failure| {
+            return self.failResult(signature.return_type.location, failure);
+        };
         signature.return_type.denoted = .{ .result = result };
     }
 
@@ -2658,7 +3001,7 @@ pub const NameResolver = struct {
                 return switch (resolution) {
                     .type => |value_type| value_type,
                     .constant, .local => self.evaluateType(expression),
-                    .parameter, .function, .element, .typeclass_function, .typeclass_method, .case, .builtin => {
+                    .parameter, .function, .element, .field, .typeclass_function, .typeclass_method, .case, .builtin => {
                         return self.fail(expression.location, error.TypeMismatch);
                     },
                 };
@@ -2700,7 +3043,7 @@ pub const NameResolver = struct {
             .branching,
             .case_literal,
             => return self.fail(expression.location, error.TypeMismatch),
-            .inferred_type => return self.fail(expression.location, error.TypeMismatch),
+            .inferred_type, .lambda => return self.fail(expression.location, error.TypeMismatch),
         }
     }
 
@@ -2734,7 +3077,7 @@ pub const NameResolver = struct {
         var variable = constructor == .variable;
         for (call.arguments, arguments) |*argument, *argument_type| {
             argument_type.* = try self.expectType(&argument.value);
-            for ([_]types.Scope{ .typeclass, .instance, .function }) |scope| {
+            for ([_]types.Scope{ .typeclass, .instance, .function, .declared }) |scope| {
                 if (types.containsVariable(argument_type.*, scope)) variable = true;
             }
         }
@@ -2936,21 +3279,26 @@ pub const NameResolver = struct {
             .@"break", .@"continue" => try self.resolveJump(block.loops.items, statement),
             .@"unreachable" => {},
             .replacement => |*replacement| try self.resolveReplacement(scope, statement.location, replacement),
-            .function => |*nested| return try self.declareNestedFunction(block, statement, nested),
+            .function => |*nested| {
+                const name = nested.definition.signature.name;
+                const module = self.loader.modules.items[self.module_index];
+                if (isReservedName(module.path, name)) return self.fail(statement.location, error.ReservedName);
+                try self.declareNestedFunction(scope, statement.location, nested, name);
+                return .{ .name = name, .target = .{ .function = nested.function.? }, .statement = statement, .location = statement.location };
+            },
         }
         return null;
     }
 
     fn declareNestedFunction(
         self: *NameResolver,
-        block: Block,
-        statement: *ast.Statement,
+        scope: Scope,
+        location: token.Location,
         nested: *ast.NestedFunction,
-    ) ResolveError!Local {
+        name: ?[]const u8,
+    ) ResolveError!void {
         const allocator = self.arena.allocator();
         const module = &self.loader.modules.items[self.module_index];
-        const name = nested.definition.signature.name;
-        if (isReservedName(module.path, name)) return self.fail(statement.location, error.ReservedName);
         const function: ast.Resolution.Function = .{
             .module = self.module_index,
             .declaration = module.declarations.len + module.instances.items.len,
@@ -2959,30 +3307,32 @@ pub const NameResolver = struct {
         var captures: std.ArrayList(Capture) = .empty;
         try bindings.appendSlice(allocator, self.bindings);
         try captures.appendSlice(allocator, self.captures);
-        for (block.parameters) |parameter| {
+        for (scope.parameters) |parameter| {
             if (parameter.hidden or ast.isDiscardedName(parameter.name)) continue;
             try bindings.append(allocator, .{ .name = parameter.name, .target = .{ .enclosing_run_time = .parameter } });
         }
-        for (block.locals.items) |*local| try self.captureLocal(&bindings, &captures, local);
-        try bindings.append(allocator, .{ .name = name, .target = .{ .function = function } });
+        for (scope.locals) |*local| try self.captureLocal(&bindings, &captures, local);
+        if (name) |written| try bindings.append(allocator, .{ .name = written, .target = .{ .function = function } });
         var copy = try ast.cloneFunctionDefinition(allocator, nested.definition.*);
         copy.bindings = bindings.items;
         copy.nested = true;
         copy.check_only = self.resolving_template;
-        copy.enclosing_self_type = if (std.mem.eql(u8, self.self_name, "Self")) self.self_type else null;
+        copy.enclosing_self_type = self.self_type;
         const created = try allocator.create(ast.Declaration);
         created.* = .{
             .kind = .{ .function_definition = copy },
-            .location = statement.location,
+            .location = location,
             .enclosing = self.findEnclosingIndex(),
         };
         try module.instances.append(allocator, created);
         nested.function = function;
         const caller_offered_captures = self.offered_captures;
         defer self.offered_captures = caller_offered_captures;
-        self.offered_captures = .{ .function = function, .captures = try removeCaptures(allocator, captures.items, name) };
+        self.offered_captures = .{
+            .function = function,
+            .captures = if (name) |written| try removeCaptures(allocator, captures.items, written) else captures.items,
+        };
         try self.resolveFunctionBody(function.module, function.declaration);
-        return .{ .name = name, .target = .{ .function = function }, .statement = statement, .location = statement.location };
     }
 
     fn captureLocal(
@@ -3108,10 +3458,10 @@ pub const NameResolver = struct {
         if (containsFunctionVariable(named.arguments)) return self.fail(location, error.ReplacedInstanceType);
         const modules = self.loader.modules.items;
         const definition = modules[named.typeclass.module].declarations[named.typeclass.declaration].kind.typeclass_definition;
-        const position = findSignaturePosition(definition.functions, member.name) orelse {
+        if (findSignaturePosition(definition.functions, member.name) == null) {
             return self.failReplacedInstance(location, named, member.name, error.ReplacedUnknownFunction);
-        };
-        try self.expectReachableTypeclassFunction(location, named.typeclass, position, .{ .name = member.name, .crossed = member.crossing });
+        }
+        try self.expectNotCrossed(location, .{ .name = member.name, .crossed = member.crossing });
         const decided = try self.arena.allocator().alloc(?types.Argument, named.arguments.len);
         for (named.arguments, decided) |argument, *slot| slot.* = argument;
         const function = (try self.findInstanceFunction(self.module_index, location, named.typeclass, decided, member.name)) orelse {
@@ -3134,7 +3484,7 @@ pub const NameResolver = struct {
         for (named.arguments) |argument| {
             try parts.append(allocator, switch (argument) {
                 .type => |value_type| try ast.renderTypeName(allocator, modules, value_type),
-                .length => |length| try std.fmt.allocPrint(allocator, "{d}", .{length}),
+                .value => unreachable,
                 .constructor => "the type",
             });
         }
@@ -3317,7 +3667,7 @@ pub const NameResolver = struct {
                 const resolution = path_expression.resolution orelse return self.fail(pattern.location, error.NotCase);
                 switch (resolution) {
                     .case, .type, .constant => {},
-                    .parameter, .local, .function, .element, .typeclass_function, .typeclass_method, .builtin => {
+                    .parameter, .local, .function, .element, .field, .typeclass_function, .typeclass_method, .builtin => {
                         return self.fail(pattern.location, error.NotCase);
                     },
                 }
@@ -3333,19 +3683,11 @@ pub const NameResolver = struct {
         location: token.Location,
         identifier: *ast.Identifier,
     ) ResolveError!void {
+        try scope.expectKnownConstructorValue(identifier.name);
         if (!isVisibleName(scope, identifier.name)) {
             _ = try self.findDeclaredTarget(location, identifier.name) orelse return;
         }
         try self.resolveIdentifier(scope, location, identifier);
-    }
-
-    fn findDeclaredTarget(self: *NameResolver, location: token.Location, name: []const u8) ResolveError!?Target {
-        const target = self.resolveName(location, name) catch |resolve_error| {
-            if (resolve_error != error.UnknownName) return resolve_error;
-            self.failure = null;
-            return null;
-        };
-        return target;
     }
 
     fn resolveJump(self: *NameResolver, loops: []Loop, statement: *ast.Statement) NameError!void {
@@ -3400,12 +3742,10 @@ pub const NameResolver = struct {
         const modules = self.loader.modules.items;
         if (!self.type_checker.?.isKnown(modules, value.*)) return .{ .local = statement };
         const type_checker = try self.prepareChecker();
-        type_checker.early_call = false;
         _ = type_checker.checkKnownConstant(modules, self.module_index, constant) catch |type_error| {
             self.adoptCheckerFailure(type_checker);
             return type_error;
         };
-        constant.called_early = type_checker.early_call;
         return .{ .local = statement };
     }
 
@@ -3436,6 +3776,7 @@ pub const NameResolver = struct {
     fn findAlias(self: *NameResolver, scope: Scope, value: *ast.Expression) ResolveError!?Target {
         const target: Target = switch (value.kind) {
             .identifier => |identifier| target: {
+                try scope.expectKnownConstructorValue(identifier.name);
                 if (findLocal(scope.locals, identifier.name)) |local| {
                     local.use.used = true;
                     break :target local.target;
@@ -3443,7 +3784,10 @@ pub const NameResolver = struct {
                 if (findTypedName(scope.parameters, identifier.name) != null) return null;
                 break :target try self.resolveName(value.location, identifier.name);
             },
-            .path_expression => |path_expression| try self.resolvePath(scope, value.location, buildRoute(path_expression)),
+            .path_expression => |path_expression| target: {
+                try scope.expectKnownConstructorValue(path_expression.path[0]);
+                break :target try self.resolvePath(scope, value.location, buildRoute(path_expression));
+            },
             .array_type, .slice_type, .pointer_type, .optional_type, .tuple_type, .function_type => target: {
                 try self.resolveNamesInExpression(scope, value);
                 break :target .{ .type = ast.extractType(value.*) };
@@ -3514,6 +3858,7 @@ pub const NameResolver = struct {
             .composite_literal,
             .case_literal,
             .inferred_type,
+            .lambda,
             .slice_type,
             .slice,
             .pointer_type,
@@ -3625,21 +3970,25 @@ pub const NameResolver = struct {
         const location = expression.location;
         switch (expression.kind) {
             .integer_literal, .float_literal, .boolean_literal, .string_literal, .undefined, .null => {},
-            .identifier => |*identifier| try self.resolveIdentifier(scope, location, identifier),
+            .identifier => |*identifier| {
+                try scope.expectKnownConstructorValue(identifier.name);
+                try self.resolveIdentifier(scope, location, identifier);
+            },
             .path_expression => |*path_expression| {
+                try scope.expectKnownConstructorValue(path_expression.path[0]);
                 const target = try self.resolvePath(scope, location, buildRoute(path_expression.*));
                 try self.resolveValue(location, target, &path_expression.resolution);
             },
-            .member => |*member| member.resolution = try self.resolveMemberFunction(scope, location, member),
+            .member => |*member| try self.resolveMemberFunction(scope, location, member, null),
             .call => |*call| {
-                call.constructor = try self.findConstructorFunction(scope, location, call.callee);
-                if (call.constructor == null) try self.resolveCallee(scope, location, &call.callee);
+                try self.resolveCallee(scope, location, call);
+                if (scope.constructor_pattern and try self.resolveConstructorTypeApplication(scope, expression)) return;
+                if (try self.resolveInstanceTypeApplication(scope, expression)) return;
                 if (call.braces == .none) try self.expectBracedCaseValue(location, call.callee);
                 for (call.arguments) |*argument| {
                     try self.resolveNamesInExpression(scope, &argument.value);
                     recordModifiedVariable(scope, argument.value);
                 }
-                if (call.with_value) |value| try self.resolveNamesInExpression(scope, value);
             },
             .method_call => |*call| {
                 try self.resolveNamesInExpression(scope, call.receiver);
@@ -3648,7 +3997,6 @@ pub const NameResolver = struct {
                     try self.resolveNamesInExpression(scope, &argument.value);
                     recordModifiedVariable(scope, argument.value);
                 }
-                if (call.with_value) |value| try self.resolveNamesInExpression(scope, value);
             },
             .negation => |operand| try self.resolveNamesInExpression(scope, operand),
             .binary => |binary| {
@@ -3675,8 +4023,8 @@ pub const NameResolver = struct {
             },
             .case_literal => |literal| {
                 for (literal.arguments) |*argument| try self.resolveNamesInExpression(scope, &argument.value);
-                if (literal.with_value) |value| try self.resolveNamesInExpression(scope, value);
             },
+            .lambda => |*nested| try self.declareNestedFunction(scope, location, nested, null),
             .inferred_type => {},
             .slice_type => |*slice_type| try self.resolveSliceType(scope, slice_type),
             .index => |indexing| {
@@ -3745,7 +4093,7 @@ pub const NameResolver = struct {
                 };
                 switch (resolution) {
                     .type, .constant, .local => {},
-                    .parameter, .function, .element, .typeclass_function, .typeclass_method, .case, .builtin => {
+                    .parameter, .function, .element, .field, .typeclass_function, .typeclass_method, .case, .builtin => {
                         return self.fail(location, error.NotLiteralType);
                     },
                 }
@@ -3779,9 +4127,13 @@ pub const NameResolver = struct {
         try self.resolveNamesInExpression(scope.restrictToTypes(), array_type.element);
         const element = try self.expectType(array_type.element);
         if (array_type.length) |written| {
-            if (self.findLengthVariable(written.*)) |variable| {
-                const pattern = try self.types.addLengthVariableArray(self.arena.allocator(), variable, element);
-                array_type.value = .{ .array = pattern };
+            const deferred = if (scope.constructor_values) |values| scope.constructor_pattern and values.len != 0 and mentionsAny(values, written.*) else false;
+            const pattern: ?types.ValuePattern = if (deferred)
+                .{ .variable = .{ .scope = .instance, .index = 0 } }
+            else
+                try self.instanceValuePattern(written);
+            if (pattern) |value| {
+                array_type.value = .{ .array = try self.types.addPatternArray(self.arena.allocator(), value, element) };
                 return;
             }
         }
@@ -3792,16 +4144,40 @@ pub const NameResolver = struct {
         array_type.value = .{ .array = array };
     }
 
-    fn findLengthVariable(self: *const NameResolver, expression: ast.Expression) ?types.Variable {
-        if (expression.kind != .identifier) return null;
-        var binding_index = self.bindings.len;
-        while (binding_index > 0) {
-            binding_index -= 1;
-            const binding = self.bindings[binding_index];
-            if (!std.mem.eql(u8, binding.name, expression.kind.identifier.name)) continue;
-            return if (binding.target == .length) binding.target.length else null;
+    fn instanceValuePattern(self: *NameResolver, expression: *const ast.Expression) ResolveError!?types.ValuePattern {
+        for (self.bindings) |binding| {
+            switch (binding.target) {
+                .compile_time => |variable| {
+                    if (expression.kind == .identifier and std.mem.eql(u8, expression.kind.identifier.name, binding.name)) {
+                        return .{ .variable = variable };
+                    }
+                },
+                .type => |value_type| if (!types.containsVariable(value_type, .instance)) continue,
+                else => continue,
+            }
+            if (mentionsAny(&.{binding.name}, expression.*)) return try self.resolveComputation(expression);
         }
         return null;
+    }
+
+    fn resolveComputation(self: *NameResolver, written: *const ast.Expression) ResolveError!types.ValuePattern {
+        const allocator = self.arena.allocator();
+        var parameters: std.ArrayList(ast.TypedName) = .empty;
+        for (self.bindings) |binding| {
+            if (binding.target != .compile_time) continue;
+            try parameters.append(allocator, .{
+                .name = binding.name,
+                .type = .{ .kind = .undefined, .location = written.location },
+                .location = written.location,
+                .kind = .compile_time,
+            });
+        }
+        const uses = try allocator.alloc(ast.Use, parameters.items.len);
+        @memset(uses, .{});
+        const expression = try allocator.create(ast.Expression);
+        expression.* = try ast.cloneExpression(allocator, written.*);
+        try self.resolveNamesInExpression(.{ .parameters = parameters.items, .parameter_uses = uses }, expression);
+        return .{ .computed = expression };
     }
 
     fn expectLength(
@@ -4013,11 +4389,12 @@ pub const NameResolver = struct {
         self: *NameResolver,
         scope: Scope,
         location: token.Location,
-        callee: *ast.Name,
+        call: *ast.Call,
     ) ResolveError!void {
-        const target, const resolution = switch (callee.*) {
+        const target, const resolution = switch (call.callee) {
             .identifier => |*identifier| target: {
                 const name = identifier.name;
+                try scope.expectKnownConstructorValue(name);
                 if (findLocal(scope.locals, name)) |local| {
                     local.use.used = true;
                     break :target .{ local.target, &identifier.resolution };
@@ -4031,16 +4408,21 @@ pub const NameResolver = struct {
                     identifier.resolution = sibling;
                     return;
                 }
-                break :target .{ try self.resolveName(location, name), &identifier.resolution };
+                if (try self.findDeclaredTarget(location, name)) |declared| {
+                    break :target .{ declared, &identifier.resolution };
+                }
+                if (std.mem.eql(u8, name, "some")) {
+                    identifier.resolution = .{ .builtin = .some };
+                    return;
+                }
+                return self.fail(location, error.UnknownName);
             },
             .path_expression => |*path_expression| target: {
+                try scope.expectKnownConstructorValue(path_expression.path[0]);
                 const target = try self.resolvePath(scope, location, buildRoute(path_expression.*));
                 break :target .{ target, &path_expression.resolution };
             },
-            .member => |*member| {
-                member.resolution = try self.resolveMemberFunction(scope, location, member);
-                return;
-            },
+            .member => |*member| return self.resolveMemberFunction(scope, location, member, &call.constructor),
         };
         if (target == .constructor) return;
         if (target == .method) {
@@ -4055,71 +4437,22 @@ pub const NameResolver = struct {
         resolution.* = try self.expectCallee(location, target);
     }
 
-    fn findConstructorFunction(
-        self: *NameResolver,
-        scope: Scope,
-        location: token.Location,
-        callee: ast.Name,
-    ) ResolveError!?ast.Resolution.Function {
-        if (callee != .path_expression) return null;
-        const route = buildRoute(callee.path_expression);
-        const path = route.names;
-        if (path.len < 2) return null;
-        const end = path.len - 1;
-        const found = if (end == 1) try self.findShortPathFunction(scope, path[0]) else try self.findLongPathFunction(scope, location, route, end);
-        const function = found orelse return null;
+    fn findInferredConstructor(self: *const NameResolver, owner: ast.Expression) ?ast.Resolution.Function {
+        if (owner.kind != .call) return null;
+        const call = owner.kind.call;
+        const resolution = switch (call.callee) {
+            inline .identifier, .path_expression => |callee| callee.resolution,
+            .member => return null,
+        } orelse return null;
+        if (resolution != .function) return null;
+        const function = resolution.function;
         const declaration = ast.findDeclaration(self.loader.modules.items[function.module], function.declaration);
         if (declaration.kind != .function_definition) return null;
         if (!givesType(declaration.kind.function_definition.signature)) return null;
-        return function;
-    }
-
-    fn findShortPathFunction(self: *NameResolver, scope: Scope, name: []const u8) ResolveError!?ast.Resolution.Function {
-        if (findLocal(scope.locals, name) != null) return null;
-        if (findTypedName(scope.parameters, name) != null) return null;
-        if (std.mem.eql(u8, name, "Self")) return null;
-        var binding_index = self.bindings.len;
-        while (binding_index > 0) {
-            binding_index -= 1;
-            const binding = self.bindings[binding_index];
-            if (!std.mem.eql(u8, binding.name, name)) continue;
-            if (binding.target != .constructor or binding.target.constructor != .function) return null;
-            return binding.target.constructor.function;
+        for (call.arguments) |argument| {
+            if (argument.value.kind == .inferred_type) return function;
         }
-        if (self.self_type != null and std.mem.eql(u8, name, self.self_name)) return null;
-        const index = self.findScopedDeclaration(name) orelse return null;
-        const target = try self.resolveDeclaration(self.module_index, index);
-        if (target != .function) return null;
-        return target.function;
-    }
-
-    fn findLongPathFunction(
-        self: *NameResolver,
-        scope: Scope,
-        location: token.Location,
-        route: Route,
-        end: usize,
-    ) ResolveError!?ast.Resolution.Function {
-        const first = route.names[0];
-        if (try self.findShortPathOwner(scope, location, first) != null) return null;
-        var namespace = try self.resolveFirstNamespace(scope, location, first);
-        for (1..end - 1) |position| {
-            if (try self.findModuleType(location, namespace, route.at(position)) != null) return null;
-            namespace = try self.resolveMemberNamespace(location, namespace, route.at(position));
-        }
-        const module_index = namespace.module orelse return null;
-        const index = self.findMember(module_index, route.names[end - 1]) orelse return null;
-        switch (self.loader.modules.items[module_index].declarations[index].kind) {
-            .function_definition, .function_declaration => {},
-            .import => {
-                const target = try self.resolveDeclaration(module_index, index);
-                if (target != .function) return null;
-                return target.function;
-            },
-            .constant_declaration, .struct_definition, .enum_definition, .typeclass_definition, .instance_declaration => return null,
-        }
-        try self.expectReachable(location, module_index, index, route.at(end - 1));
-        return .{ .module = module_index, .declaration = index };
+        return null;
     }
 
     fn findSiblingFunction(self: *NameResolver, name: []const u8) ResolveError!?ast.Resolution {
@@ -4143,10 +4476,13 @@ pub const NameResolver = struct {
         }
         const assigned = try self.arena.allocator().alloc(types.Argument, parameters.len);
         for (assigned, definition.bindings[0..parameters.len]) |*argument, binding| argument.* = switch (binding.target) {
-            .constant => |constant| .{ .length = @intCast(ast.findDeclaration(modules[constant.module], constant.declaration).kind.constant_declaration.known.?.integer.unsigned) },
+            .constant => |constant| known: {
+                const declaration = ast.findDeclaration(modules[constant.module], constant.declaration).kind.constant_declaration;
+                break :known .{ .value = .{ .type = declaration.value.type.?, .value = declaration.known.?.* } };
+            },
             else => .{ .type = binding.target.type },
         };
-        return .{ .function = try self.instantiateInstanceFunction(function, assigned) };
+        return .{ .function = try self.instantiateInstanceFunction(function, .{ .reference = reference, .assigned = assigned }) };
     }
 
     fn expectCallee(
@@ -4173,17 +4509,20 @@ pub const NameResolver = struct {
         location: token.Location,
         name: []const u8,
     ) ResolveError!Target {
+        return try self.findDeclaredTarget(location, name) orelse self.fail(location, error.UnknownName);
+    }
+
+    fn findDeclaredTarget(self: *NameResolver, location: token.Location, name: []const u8) ResolveError!?Target {
         var binding_index = self.bindings.len;
         while (binding_index > 0) {
             binding_index -= 1;
             const binding = self.bindings[binding_index];
             if (!std.mem.eql(u8, binding.name, name)) continue;
-            if (binding.target == .constructor and std.mem.eql(u8, name, "Self")) return self.fail(location, error.SelfConstructor);
             if (binding.target != .enclosing_run_time) self.markCaptured(name);
             return switch (binding.target) {
                 .type => |value_type| .{ .type = value_type },
                 .constant => |constant| .{ .constant = constant },
-                .length => self.fail(location, error.LengthParameterOutsideArray),
+                .compile_time => self.fail(location, error.CannotEvaluate),
                 .constructor => |constructor| switch (constructor) {
                     .function => |function| .{ .function = function },
                     .variable => .{ .constructor = constructor },
@@ -4195,15 +4534,15 @@ pub const NameResolver = struct {
                 .enclosing_run_time => |kind| self.failEnclosingRunTime(location, name, kind),
             };
         }
-        if (self.self_type) |self_type| {
-            if (std.mem.eql(u8, name, self.self_name)) return .{ .type = self_type };
+        if (std.mem.eql(u8, name, "Self")) {
+            const self_type = self.self_type orelse return null;
+            return .{ .type = self_type };
         }
-        if (std.mem.eql(u8, name, "Self")) return self.fail(location, error.UnknownName);
         if (self.findScopedDeclaration(name)) |index| {
-            return self.resolveDeclaration(self.module_index, index);
+            return try self.resolveDeclaration(self.module_index, index);
         }
         if (types.findBuiltInType(name)) |built_in_type| return .{ .type = built_in_type };
-        return self.fail(location, error.UnknownName);
+        return null;
     }
 
     fn findScopedDeclaration(self: *const NameResolver, name: []const u8) ?usize {
@@ -4273,7 +4612,7 @@ pub const NameResolver = struct {
                     const position = findSignaturePosition(functions, route.names[last]) orelse {
                         return self.fail(location, error.UnknownMethod);
                     };
-                    try self.expectReachableTypeclassFunction(location, typeclass, position, route.at(last));
+                    try self.expectNotCrossed(location, route.at(last));
                     return .{ .typeclass_method = .{ .typeclass = typeclass, .function = position } };
                 },
                 .function, .namespace, .constant, .local, .element, .method, .typeclass_method, .constructor, .case, .builtin => unreachable,
@@ -4355,7 +4694,7 @@ pub const NameResolver = struct {
                     return self.findConstantOwner(try self.hoistCaptured(location, captured));
                 },
                 .enclosing_run_time => |kind| return self.failEnclosingRunTime(location, last, kind),
-                .constant, .constructor, .length, .function => {},
+                .constant, .constructor, .compile_time, .function => {},
             }
         }
         const index = self.findScopedDeclaration(last) orelse {
@@ -4645,7 +4984,6 @@ pub const NameResolver = struct {
         const location = declaration.location;
         const caller_module_index = self.module_index;
         const caller_self_type = self.self_type;
-        const caller_self_name = self.self_name;
         const caller_typeclass = self.typeclass;
         const caller_bindings = self.bindings;
         self.module_index = module_index;
@@ -4654,7 +4992,6 @@ pub const NameResolver = struct {
         self.bindings = &.{};
         defer self.module_index = caller_module_index;
         defer self.self_type = caller_self_type;
-        defer self.self_name = caller_self_name;
         defer self.typeclass = caller_typeclass;
         defer self.bindings = caller_bindings;
         if (import.public) try self.beginPublicImport(location, .{ .module = module_index, .declaration = index });
@@ -4711,7 +5048,6 @@ pub const NameResolver = struct {
         const constant = &declaration.kind.constant_declaration;
         const caller_module_index = self.module_index;
         const caller_self_type = self.self_type;
-        const caller_self_name = self.self_name;
         const caller_typeclass = self.typeclass;
         const caller_bindings = self.bindings;
         self.module_index = module_index;
@@ -4720,7 +5056,6 @@ pub const NameResolver = struct {
         self.bindings = &.{};
         defer self.module_index = caller_module_index;
         defer self.self_type = caller_self_type;
-        defer self.self_name = caller_self_name;
         defer self.typeclass = caller_typeclass;
         defer self.bindings = caller_bindings;
         const caller_owner_name = self.owner_name;
@@ -4733,6 +5068,19 @@ pub const NameResolver = struct {
         }
         const value = &constant.value;
         const own: Target = .{ .constant = .{ .module = module_index, .declaration = index } };
+        if (constant.tuple) |tuple| {
+            if (constant.resolved) return own;
+            switch (tuple) {
+                .initializer => try self.resolveNamesInExpression(.{}, value),
+                .element => |element| {
+                    const initializer = try self.resolveConstant(module_index, element.initializer);
+                    const projection = if (value.kind == .address_of) value.kind.address_of else value;
+                    projection.kind.index.value.kind.identifier.resolution = .{ .constant = initializer.constant };
+                },
+            }
+            constant.resolved = true;
+            return own;
+        }
         if (constant.type) |*written| {
             try self.resolveWrittenType(.{}, written, value.*);
             try self.resolveNamesInExpression(.{}, value);
@@ -4763,6 +5111,7 @@ pub const NameResolver = struct {
             .composite_literal,
             .case_literal,
             .inferred_type,
+            .lambda,
             .slice,
             .field_access,
             .index,
@@ -4827,7 +5176,6 @@ pub const NameResolver = struct {
         }
         const caller_module_index = self.module_index;
         const caller_self_type = self.self_type;
-        const caller_self_name = self.self_name;
         const caller_typeclass = self.typeclass;
         const caller_bindings = self.bindings;
         self.module_index = module_index;
@@ -4836,7 +5184,6 @@ pub const NameResolver = struct {
         self.bindings = &.{};
         defer self.module_index = caller_module_index;
         defer self.self_type = caller_self_type;
-        defer self.self_name = caller_self_name;
         defer self.typeclass = caller_typeclass;
         defer self.bindings = caller_bindings;
         const allocator = self.arena.allocator();
@@ -4856,7 +5203,6 @@ pub const NameResolver = struct {
         const value_type: types.Type = .{ .@"enum" = enumeration };
         definition.value = value_type;
         self.self_type = value_type;
-        self.self_name = "Self";
         const first_tag = if (definition.kind == .error_set) self.types.tags else 0;
         for (definition.cases, cases, 0..) |case, *resolved, position| {
             for (definition.cases[0..position]) |earlier| {
@@ -4893,7 +5239,6 @@ pub const NameResolver = struct {
         if (definition.value) |value_type| return value_type;
         const caller_module_index = self.module_index;
         const caller_self_type = self.self_type;
-        const caller_self_name = self.self_name;
         const caller_typeclass = self.typeclass;
         const caller_bindings = self.bindings;
         self.module_index = module_index;
@@ -4902,7 +5247,6 @@ pub const NameResolver = struct {
         self.bindings = &.{};
         defer self.module_index = caller_module_index;
         defer self.self_type = caller_self_type;
-        defer self.self_name = caller_self_name;
         defer self.typeclass = caller_typeclass;
         defer self.bindings = caller_bindings;
         self.struct_depth += 1;
@@ -4918,7 +5262,6 @@ pub const NameResolver = struct {
         const value_type: types.Type = .{ .@"struct" = struct_type };
         definition.value = value_type;
         self.self_type = value_type;
-        self.self_name = "Self";
         try self.resolveFields(definition.fields, resolved);
         if (definition.external) try self.expectExternalFields(module_index, definition.fields);
         if (definition.external) try self.expectNoPrivateFields(struct_type.name, definition.fields);
@@ -4961,7 +5304,7 @@ pub const NameResolver = struct {
         const value_type = ast.extractType(field.type);
         const failure = self.fail(field.type.location, error.NotExternalField);
         const inline_struct = findRefusedFieldInline(value_type) orelse return failure;
-        const format = "`{s}` is an inline struct over `{s}`, and an external struct's fields must be numbers, bool, pointers, optional pointers, function pointers, arrays of these or external structs";
+        const format = "`{s}` is an inline struct over `{s}`, and each field of an external struct must have a defined external layout";
         self.failure.?.message = try self.renderInlineRefusal(format, inline_struct);
         return failure;
     }
@@ -5052,20 +5395,6 @@ pub const NameResolver = struct {
         return self.failPrivate(location, name, function.module, crossing);
     }
 
-    fn expectReachableTypeclassFunction(
-        self: *NameResolver,
-        location: token.Location,
-        typeclass: ast.Resolution.Typeclass,
-        position: usize,
-        crossing: Crossing,
-    ) ResolveError!void {
-        const definition = self.loader.modules.items[typeclass.module].declarations[typeclass.declaration].kind.typeclass_definition;
-        const signature = definition.functions[position];
-        if (!try self.isRefused(location, typeclass.module, signature.private, crossing)) return;
-        const name = try std.mem.concat(self.arena.allocator(), u8, &.{ definition.name, "::", signature.name });
-        return self.failPrivate(location, name, typeclass.module, crossing);
-    }
-
     fn isRefused(self: *NameResolver, location: token.Location, module_index: usize, private: bool, crossing: Crossing) ResolveError!bool {
         const public = crossing.isPublic();
         const hidden = private and (public or module_index != self.module_index);
@@ -5109,6 +5438,13 @@ pub const NameResolver = struct {
         return failure;
     }
 
+    fn failResult(self: *NameResolver, location: token.Location, failure: types.ResultError) ResolveError {
+        return switch (failure) {
+            error.ErrorSetAsSuccess => self.fail(location, error.ErrorSetAsSuccess),
+            error.OutOfMemory => failure,
+        };
+    }
+
     fn failIn(self: *NameResolver, module_index: usize, location: token.Location, name_error: NameError) NameError {
         self.module_index = module_index;
         return self.fail(location, name_error);
@@ -5127,7 +5463,10 @@ pub const NameResolver = struct {
 pub const ResolveError = AnalyzeError;
 
 pub const NameError = error{
+    PrivateExposure,
+    InvalidExposure,
     MisplacedInferredErrorSet,
+    ErrorSetAsSuccess,
     ReplacementOutsideTest,
     ReplacedNotFunction,
     ReplacementForm,
@@ -5154,8 +5493,6 @@ pub const NameError = error{
     InlineValue,
     ReservedImport,
     ParenthesizedCaseValue,
-    LengthParameterOutsideArray,
-    SelfConstructor,
     NotExternalField,
     InternalStructInExternalFunction,
     InlineStructHoldsItself,
@@ -5186,11 +5523,13 @@ pub const NameError = error{
     RequirementWithoutArguments,
     RequirementWithArguments,
     RequirementArgumentCount,
-    RequirementUnknownCount,
+    MissingRequirementParameter,
+    RequirementPlaceholder,
     NoInstance,
     AmbiguousInstance,
     UndecidedInstance,
     ConstructorMismatch,
+    DeferredConstructorValue,
     MissingTypeclassFunction,
     DuplicateInstance,
     NotLiteralType,
@@ -5219,13 +5558,10 @@ pub const NameError = error{
     BuiltinUsedAsValue,
     MissingLanguageDeclaration,
     TupleInstance,
-    TypeclassParameterDefault,
-    GenericParameterDefault,
     DependencyLoop,
     PrivateDeclaration,
     PrivatePublicImport,
     PrivateExternalField,
-    PrivateInSignature,
     NeedlessPrivate,
     EnclosingRunTimeName,
     GenericNestedFunction,
@@ -5237,7 +5573,7 @@ const TypeCallEvaluation = struct {
     failure: ?ResolveError = null,
 
     fn build(self: *TypeCallEvaluation) ast.TypeEvaluator {
-        return .{ .context = self, .evaluate = evaluate };
+        return .{ .context = self, .evaluate = evaluate, .resolveInstanceHeader = resolveInstanceHeader };
     }
 
     fn evaluate(context: *anyopaque, call: *const types.Application) std.mem.Allocator.Error!?types.Type {
@@ -5251,43 +5587,24 @@ const TypeCallEvaluation = struct {
             },
         };
     }
+
+    fn resolveInstanceHeader(context: *anyopaque, reference: ast.InstanceReference, assigned: []const types.Argument) std.mem.Allocator.Error!?[]const types.Argument {
+        const self: *TypeCallEvaluation = @ptrCast(@alignCast(context));
+        if (self.failure != null) return null;
+        return self.name_resolver.resolveInstanceHeader(reference, assigned) catch |failure| switch (failure) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => {
+                self.failure = failure;
+                return null;
+            },
+        };
+    }
 };
 
 const StructCount = struct {
     module: usize,
     prefix: []const u8,
     count: usize = 1,
-};
-
-const Exposure = struct {
-    name: []const u8,
-    location: token.Location,
-};
-
-const WrittenScope = struct {
-    parent: ?*const WrittenScope = null,
-    owner: ?usize = null,
-    names: []const []const u8 = &.{},
-    locals: []const ast.ConstantDeclaration = &.{},
-    templates: ?[]const ast.Declaration = null,
-    template_owner: ?usize = null,
-};
-
-const Written = union(enum) {
-    none,
-    constant: WrittenConstant,
-    template: WrittenTemplate,
-    declaration: usize,
-};
-
-const WrittenConstant = struct {
-    scope: *const WrittenScope,
-    value: ast.Expression,
-};
-
-const WrittenTemplate = struct {
-    templates: []const ast.Declaration,
-    index: usize,
 };
 
 const PendingMethod = struct {
@@ -5311,14 +5628,21 @@ const Scope = struct {
     locals: []Local = &.{},
     measurable: []const ast.TypedName = &.{},
     measurable_uses: []ast.Use = &.{},
+    constructor_values: ?[]const []const u8 = null,
+    constructor_pattern: bool = false,
 
     fn restrictToTypes(self: Scope) Scope {
-        if (self.parameters.len == 0) return .{ .locals = self.locals, .measurable = self.measurable, .measurable_uses = self.measurable_uses };
-        return .{ .locals = self.locals, .measurable = self.parameters, .measurable_uses = self.parameter_uses };
+        if (self.parameters.len == 0) return self;
+        return .{ .locals = self.locals, .measurable = self.parameters, .measurable_uses = self.parameter_uses, .constructor_values = self.constructor_values, .constructor_pattern = self.constructor_pattern };
     }
 
     fn exposeMeasurable(self: Scope) Scope {
         return .{ .locals = self.locals, .parameters = self.measurable, .parameter_uses = self.measurable_uses };
+    }
+
+    fn expectKnownConstructorValue(self: Scope, name: []const u8) NameError!void {
+        const values = self.constructor_values orelse return;
+        if (containsName(values, name)) return error.DeferredConstructorValue;
     }
 };
 
@@ -5413,6 +5737,37 @@ const GivenStruct = struct {
     struct_type: *ast.StructType,
 };
 
+const ConstructorSelection = struct {
+    function: ast.Resolution.Function,
+    arguments: []ast.Argument,
+    caller_module: usize,
+    previous: ?*ConstructorSelection = null,
+    blocks: ?*const ConstructorBlock = null,
+    bindings: ?ConstructorBindings = null,
+};
+
+const ConstructorBindings = struct {
+    bindings: []const ast.Binding,
+    unavailable: []const []const u8,
+};
+
+const ConstructorReturn = union(enum) {
+    absent,
+    hidden,
+    value: ConstructorReturnValue,
+};
+
+const ConstructorReturnValue = struct {
+    expression: ast.Expression,
+    blocks: *const ConstructorBlock,
+};
+
+const ConstructorBlock = struct {
+    outer: ?*const ConstructorBlock,
+    statements: []const ast.Statement,
+    locals: []const Local = &.{},
+};
+
 const NamedInstance = struct {
     typeclass: ast.Resolution.Typeclass,
     arguments: []const types.Argument,
@@ -5458,6 +5813,8 @@ const Route = struct {
 
 fn describeError(name_error: NameError) []const u8 {
     return switch (name_error) {
+        error.PrivateExposure => "a library cannot expose a private function",
+        error.InvalidExposure => "a library cannot expose main, an inline function or a generic function",
         error.DuplicateFunction => "function is already defined",
         error.DuplicateConstant => "constant is already defined",
         error.DuplicateStruct => "struct is already defined",
@@ -5484,9 +5841,7 @@ fn describeError(name_error: NameError) []const u8 {
         error.CallInArrayLength => "the length of an array in a type cannot come from a call, since nothing runs there",
         error.ReservedImport => "an import cannot make a reserved name available, use 'as' to name it",
         error.ParenthesizedCaseValue => "a case's value is written in braces, not parentheses, e.g. `Token::Number{ 42 }`",
-        error.LengthParameterOutsideArray => "a length parameter of an instance is written alone as the length of an array in a signature",
-        error.SelfConstructor => "`Self` is not a type in an instance for a type constructor; write the constructor's name instead",
-        error.NotExternalField => "an external struct's fields must be numbers, bool, pointers, optional pointers, function pointers, arrays of these or external structs",
+        error.NotExternalField => "each field of an external struct must have a defined external layout",
         error.InternalStructInExternalFunction => "a struct in an external function's parameters or return type must be an external struct",
         error.InlineStructHoldsItself => "an inline struct cannot hold itself",
         error.ManyVoidPointer => "*[many]void is not allowed, use *void",
@@ -5513,14 +5868,16 @@ fn describeError(name_error: NameError) []const u8 {
         error.MissingRequiredInstance => "type has no instance of a typeclass that the typeclass requires",
         error.TypeclassArgumentCount => "wrong number of typeclass arguments",
         error.UnknownTypeCount => "a typeclass as the type of a parameter leaves exactly one type unknown, written _",
-        error.RequirementWithoutArguments => "a requirement on a typeclass with several parameters gives its arguments, with _ for the type it requires, e.g. Encode(_, E)",
+        error.RequirementWithoutArguments => "a requirement on a typeclass with several parameters must give its arguments, as in type T: Encode(T, E)",
         error.RequirementWithArguments => "a requirement on a typeclass with one parameter is written without arguments, e.g. Show",
-        error.RequirementArgumentCount => "a requirement gives one argument for each parameter of the typeclass, with _ for the type it requires, e.g. Encode(_, E)",
-        error.RequirementUnknownCount => "a requirement leaves exactly one type unknown, written _, for the type it requires, e.g. Encode(_, E)",
+        error.RequirementArgumentCount => "a requirement must give one argument for each typeclass parameter",
+        error.RequirementPlaceholder => "use the type parameter name instead of _ in a requirement, as in type T: Encode(T, E)",
+        error.MissingRequirementParameter => "the type parameter must appear as an argument of its requirement",
         error.NoInstance => "type has no instance of the typeclass",
         error.AmbiguousInstance => "more than one instance fits",
-        error.UndecidedInstance => "name the instance, the arguments do not decide it",
+        error.UndecidedInstance => "the arguments do not determine the instance and all its parameters",
         error.ConstructorMismatch => "argument does not match the type constructor",
+        error.DeferredConstructorValue => "the constructor value becomes available after type inference",
         error.MissingTypeclassFunction => "instance is missing a function of the typeclass",
         error.DuplicateInstance => "typeclass already has an instance for these arguments",
         error.NotLiteralType => "braces need an array, a tuple or a struct type",
@@ -5534,6 +5891,7 @@ fn describeError(name_error: NameError) []const u8 {
         error.CannotEvaluate => "cannot be evaluated at compile time",
         error.TypeMismatch => "value does not match the expected type",
         error.MisplacedInferredErrorSet => "an error set can be left out only in the return type of a function with a body, e.g. `fn load() -> !usize`",
+        error.ErrorSetAsSuccess => "the success type of a result cannot be an error set",
         error.FunctionWithoutPointer => "function types need a pointer",
         error.ManyFunctionPointer => "a function pointer is written *fn(...), not *[many]fn(...)",
         error.ConstantFunctionPointer => "a function pointer is written without const, e.g. *fn(i32) -> i32",
@@ -5542,7 +5900,7 @@ fn describeError(name_error: NameError) []const u8 {
         error.UnknownLabel => "label does not name an enclosing loop",
         error.BreakOutsideLoop => "break outside a loop",
         error.ContinueOutsideLoop => "continue outside a loop",
-        error.UnusedDeclaredType => "a declared type must appear in a parameter's type",
+        error.UnusedDeclaredType => "a declared type must appear in a parameter type, return type or requirement",
         error.UnusedLoopName => "loop name is unused, use _",
         error.UnusedValueName => "value name is unused, use _",
         error.NotCase => "not a case",
@@ -5550,13 +5908,10 @@ fn describeError(name_error: NameError) []const u8 {
         error.BuiltinUsedAsValue => "built-in functions can only be called",
         error.MissingLanguageDeclaration => "the library mn is missing a declaration the language needs, e.g. mn::range::Range for a range",
         error.TupleInstance => "the compiler provides the instances of mn::reflection::Tuple",
-        error.TypeclassParameterDefault => "a parameter whose type is a typeclass cannot have a default, since each call's argument chooses its type; only mn::reflection::Tuple takes one, a tuple literal such as {}",
-        error.GenericParameterDefault => "a parameter whose type depends on a type parameter cannot have a default, since the default would need a type for every instance",
         error.DependencyLoop => "value depends on itself at compile time",
         error.PrivateDeclaration => "the declaration is private to its module",
         error.PrivatePublicImport => "a private declaration cannot be publicly imported",
         error.PrivateExternalField => "a field of an external struct cannot be private",
-        error.PrivateInSignature => "a private type cannot appear in a declaration that is not private",
         error.NeedlessPrivate => "private at a use crosses into a private declaration or field of another module, and is written nowhere else",
         error.EnclosingRunTimeName => "a function inside a function sees only its own parameters and what is known at compile time, not the run-time values of the enclosing function",
         error.GenericNestedFunction => "a function inside a function cannot have type, comptime or any parameters, parameters whose type is a typeclass, or declared types for now",
@@ -5566,11 +5921,11 @@ fn describeError(name_error: NameError) []const u8 {
 fn isExternalFieldType(value_type: types.Type) bool {
     if (types.findUnwrappedField(value_type)) |field| return isExternalFieldType(field.type);
     return switch (value_type) {
-        .number, .boolean, .pointer => true,
+        .number, .boolean, .pointer, .slice => true,
         .optional => types.isPointerOptional(value_type),
         .array => |array| isExternalFieldType(array.element),
         .@"struct" => |struct_type| struct_type.external,
-        .void, .type, .@"enum", .slice, .result, .tuple, .function, .variable, .application => false,
+        .void, .type, .@"enum", .result, .tuple, .function, .variable, .application => false,
     };
 }
 
@@ -5579,29 +5934,6 @@ fn findRefusedFieldInline(value_type: types.Type) ?types.Struct {
     return switch (value_type) {
         .array => |array| findRefusedFieldInline(array.element),
         .number, .boolean, .void, .type, .@"struct", .@"enum", .slice, .pointer, .optional, .result, .tuple, .function, .variable, .application => null,
-    };
-}
-
-fn containsInternalStruct(value_type: types.Type) bool {
-    if (types.findUnwrappedField(value_type)) |field| return containsInternalStruct(field.type);
-    return switch (value_type) {
-        .@"struct" => |struct_type| !struct_type.external,
-        .pointer => |pointer| containsInternalStruct(pointer.target),
-        .array => |array| containsInternalStruct(array.element),
-        .slice => |slice| containsInternalStruct(slice.element),
-        .optional => |optional| types.isPointerOptional(value_type) and containsInternalStruct(optional.child),
-        .number, .boolean, .void, .type, .@"enum", .result, .tuple, .function, .variable, .application => false,
-    };
-}
-
-fn findInternalStructInline(value_type: types.Type) ?types.Struct {
-    if (types.findUnwrappedField(value_type) != null) return value_type.@"struct";
-    return switch (value_type) {
-        .pointer => |pointer| findInternalStructInline(pointer.target),
-        .array => |array| findInternalStructInline(array.element),
-        .slice => |slice| findInternalStructInline(slice.element),
-        .optional => |optional| findInternalStructInline(optional.child),
-        .number, .boolean, .void, .type, .@"struct", .@"enum", .result, .tuple, .function, .variable, .application => null,
     };
 }
 
@@ -5624,7 +5956,7 @@ fn hasKnownType(resolution: ?ast.Resolution) bool {
             .variable_declaration => |variable| variable.type != null or variable.value.type != null,
             else => false,
         },
-        .function, .type, .element, .typeclass_function, .typeclass_method, .case, .builtin => false,
+        .function, .type, .element, .field, .typeclass_function, .typeclass_method, .case, .builtin => false,
     };
 }
 
@@ -5697,62 +6029,6 @@ fn isReservedDeclarationName(module_path: ast.Path, kind: ast.DeclarationKind, n
         },
         .constant_declaration, .typeclass_definition, .instance_declaration, .import => isReservedName(module_path, name),
     };
-}
-
-fn isTypeFunction(signature: ast.FunctionSignature) bool {
-    const return_type = signature.return_type.kind;
-    return return_type == .identifier and std.mem.eql(u8, return_type.identifier.name, "type");
-}
-
-fn collectParameterNames(allocator: std.mem.Allocator, signature: ast.FunctionSignature) std.mem.Allocator.Error![]const []const u8 {
-    const names = try allocator.alloc([]const u8, signature.declared.len + signature.parameters.len);
-    for (signature.declared, names[0..signature.declared.len]) |declared, *name| name.* = declared.name;
-    for (signature.parameters, names[signature.declared.len..]) |parameter, *name| name.* = parameter.name;
-    return names;
-}
-
-fn collectLocalConstants(
-    allocator: std.mem.Allocator,
-    statements: []const ast.Statement,
-    constants: *std.ArrayList(ast.ConstantDeclaration),
-) std.mem.Allocator.Error!void {
-    for (statements) |statement| {
-        if (statement.kind == .constant_declaration) try constants.append(allocator, statement.kind.constant_declaration);
-        var blocks = ast.iterateBlocks(statement);
-        while (blocks.next()) |block| try collectLocalConstants(allocator, block, constants);
-    }
-}
-
-fn isHiddenTemplate(templates: []const ast.Declaration, index: usize) bool {
-    var current: ?usize = index;
-    while (current) |position| {
-        if (ast.isPrivate(templates[position])) return true;
-        current = templates[position].owner;
-    }
-    return false;
-}
-
-fn buildTemplateName(allocator: std.mem.Allocator, templates: []const ast.Declaration, index: usize) std.mem.Allocator.Error![]const u8 {
-    const template = templates[index];
-    const owner = template.owner orelse return extractName(template);
-    return std.mem.concat(allocator, u8, &.{ try buildTemplateName(allocator, templates, owner), "::", extractName(template) });
-}
-
-fn findTemplate(templates: []const ast.Declaration, owner: ?usize, name: []const u8) ?usize {
-    var current = owner;
-    while (true) {
-        if (findTemplateMember(templates, current, name)) |index| return index;
-        const position = current orelse return null;
-        current = templates[position].owner;
-    }
-}
-
-fn findTemplateMember(templates: []const ast.Declaration, owner: ?usize, name: []const u8) ?usize {
-    for (templates, 0..) |template, index| {
-        if (template.owner != owner or template.kind == .function_definition) continue;
-        if (std.mem.eql(u8, extractName(template), name)) return index;
-    }
-    return null;
 }
 
 fn findBareDeclaration(module: ast.Module, name: []const u8) ?usize {
@@ -5858,7 +6134,7 @@ fn dropResultLines(
             try collectStatementNames(allocator, dropped, last.*);
             return body[0 .. body.len - 1];
         },
-        .call => |expression| if (!ast.isComptimeErrorCall(module, expression)) {
+        .call => |expression| if (!ast.isEndingCall(module, expression)) {
             try collectStatementNames(allocator, dropped, last.*);
             return body[0 .. body.len - 1];
         },
@@ -6007,13 +6283,9 @@ fn isDependentExpression(names: Names, expression: ast.Expression, in_type: bool
                 .path_expression => |path_expression| if (isDependentName(names, path_expression.path[0], false)) return true,
                 .member => |member| if (isDependentExpression(names, member.owner.*, true)) return true,
             }
-            if (call.with_value) |value| {
-                if (isDependentExpression(names, value.*, true)) return true;
-            }
             return areDependentArguments(names, call.arguments, true);
         },
         .method_call => |call| isDependentExpression(names, call.receiver.*, in_type) or
-            (if (call.with_value) |value| isDependentExpression(names, value.*, true) else false) or
             areDependentArguments(names, call.arguments, true),
         .negation, .address_of, .dereference, .@"try" => |operand| isDependentExpression(names, operand.*, in_type),
         .unwrap => unreachable,
@@ -6032,8 +6304,8 @@ fn isDependentExpression(names: Names, expression: ast.Expression, in_type: bool
             isDependentExpression(names, function_type.return_type.*, true),
         .composite_literal => |literal| (if (literal.type) |literal_type| isDependentExpression(names, literal_type.*, true) else false) or
             areDependentArguments(names, literal.elements, in_type),
-        .case_literal => |literal| areDependentArguments(names, literal.arguments, in_type) or
-            (if (literal.with_value) |value| isDependentExpression(names, value.*, true) else false),
+        .case_literal => |literal| areDependentArguments(names, literal.arguments, in_type),
+        .lambda => true,
         .inferred_type => false,
         .index => |indexing| isDependentExpression(names, indexing.value.*, in_type) or
             isDependentExpression(names, indexing.index.*, in_type),
@@ -6061,16 +6333,11 @@ fn givesType(signature: ast.FunctionSignature) bool {
     return written.kind == .identifier and std.mem.eql(u8, written.kind.identifier.name, "type");
 }
 
-fn findGivenValue(allocator: std.mem.Allocator, body: []const ast.Statement) std.mem.Allocator.Error!?ast.Expression {
-    if (body.len == 0) return null;
-    const given: ?ast.Expression = switch (body[body.len - 1].kind) {
-        .@"return" => |returned| returned,
-        .value, .call => |value| value,
-        else => null,
-    };
-    const value = given orelse return null;
-    if (try containsReturn(allocator, body[0 .. body.len - 1])) return null;
-    return value;
+fn copyConstructorBlocks(allocator: std.mem.Allocator, blocks: *const ConstructorBlock) std.mem.Allocator.Error!*const ConstructorBlock {
+    const stored = try allocator.create(ConstructorBlock);
+    stored.* = blocks.*;
+    if (blocks.outer) |outer| stored.outer = try copyConstructorBlocks(allocator, outer);
+    return stored;
 }
 
 fn bindConstructorArguments(
@@ -6080,10 +6347,21 @@ fn bindConstructorArguments(
 ) std.mem.Allocator.Error![]const ast.Binding {
     var bindings: std.ArrayList(ast.Binding) = .empty;
     try bindings.appendSlice(allocator, definition.bindings);
-    for (definition.signature.parameters, arguments) |parameter, argument| {
-        try bindings.append(allocator, .{ .name = parameter.name, .target = .{ .type = argument } });
+    var index: usize = 0;
+    for (definition.signature.parameters) |parameter| {
+        if (parameter.kind != .type) continue;
+        try bindings.append(allocator, .{ .name = parameter.name, .target = .{ .type = arguments[index] } });
+        index += 1;
     }
     return bindings.items;
+}
+
+fn collectConstructorValues(allocator: std.mem.Allocator, signature: ast.FunctionSignature) std.mem.Allocator.Error![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    for (signature.parameters) |parameter| {
+        if (parameter.kind != .type) try names.append(allocator, parameter.name);
+    }
+    return names.items;
 }
 
 fn containsReturn(allocator: std.mem.Allocator, statements: []const ast.Statement) std.mem.Allocator.Error!bool {
@@ -6256,12 +6534,10 @@ fn collectExpressionNames(
                 .member => |member| try collectExpressionNames(allocator, names, member.owner.*),
             }
             for (call.arguments) |argument| try collectExpressionNames(allocator, names, argument.value);
-            if (call.with_value) |value| try collectExpressionNames(allocator, names, value.*);
         },
         .method_call => |call| {
             try collectExpressionNames(allocator, names, call.receiver.*);
             for (call.arguments) |argument| try collectExpressionNames(allocator, names, argument.value);
-            if (call.with_value) |value| try collectExpressionNames(allocator, names, value.*);
         },
         .negation, .address_of, .dereference, .@"try" => |operand| try collectExpressionNames(allocator, names, operand.*),
         .unwrap => unreachable,
@@ -6279,8 +6555,8 @@ fn collectExpressionNames(
         },
         .case_literal => |literal| {
             for (literal.arguments) |argument| try collectExpressionNames(allocator, names, argument.value);
-            if (literal.with_value) |value| try collectExpressionNames(allocator, names, value.*);
         },
+        .lambda => |nested| try collectFunctionNames(allocator, names, nested.definition.*),
         .inferred_type => {},
         .index => |indexing| {
             try collectExpressionNames(allocator, names, indexing.value.*);
@@ -6380,7 +6656,8 @@ fn hasVariableBindings(bindings: []const ast.Binding) bool {
         switch (binding.target) {
             .type => |value_type| if (value_type == .variable or value_type == .application) return true,
             .constructor => |constructor| if (constructor == .variable) return true,
-            .constant, .length, .function, .typeclass, .captured, .enclosing_run_time => {},
+            .compile_time => return true,
+            .constant, .function, .typeclass, .captured, .enclosing_run_time => {},
         }
     }
     return false;
@@ -6399,7 +6676,7 @@ fn isOwnParameters(arguments: []const types.Argument) bool {
         const variable = switch (argument) {
             .type => |value_type| if (value_type == .variable) value_type.variable else return false,
             .constructor => |constructor| if (constructor == .variable) constructor.variable else return false,
-            .length => return false,
+            .value => return false,
         };
         if (variable.scope != .typeclass or variable.index != index) return false;
     }
@@ -6479,14 +6756,6 @@ fn bindSelf(allocator: std.mem.Allocator, bindings: []const ast.Binding, value_t
     return bound;
 }
 
-fn buildSelfBinding(argument: types.Argument) ast.Binding {
-    return .{ .name = "Self", .target = switch (argument) {
-        .type => |value_type| .{ .type = value_type },
-        .constructor => |constructor| .{ .constructor = constructor },
-        .length => unreachable,
-    } };
-}
-
 fn cloneFields(allocator: std.mem.Allocator, fields: []const ast.Field) std.mem.Allocator.Error![]ast.Field {
     const cloned = try allocator.alloc(ast.Field, fields.len);
     for (fields, cloned) |*field, *clone| clone.* = try ast.cloneField(allocator, field.*);
@@ -6506,12 +6775,12 @@ fn describeFields(fields: []ast.Field, resolved: []types.Field) void {
     }
 }
 
-fn addLengthConstant(
+fn addInstanceConstant(
     allocator: std.mem.Allocator,
     module: *ast.Module,
     module_index: usize,
     parameter: ast.InstanceParameter,
-    length: u64,
+    bound: Bound,
 ) std.mem.Allocator.Error!ast.Resolution.Constant {
     const instance_name = try std.fmt.allocPrint(allocator, "instance_{d}", .{module.instances.items.len});
     const typed_name: ast.TypedName = .{
@@ -6519,7 +6788,6 @@ fn addLengthConstant(
         .type = .{ .kind = .undefined, .location = parameter.location },
         .location = parameter.location,
     };
-    const bound: Bound = .{ .type = .{ .number = .usize }, .value = .{ .integer = .{ .unsigned = length } } };
     return addBoundConstant(allocator, module, module_index, instance_name, typed_name, bound);
 }
 
@@ -6754,216 +7022,83 @@ test "NameResolver.resolve: resolves calls to external functions" {
     try std.testing.expectEqual(0, function.declaration);
 }
 
-test "expectVisibleSignatures: rejects a private type as a parameter of a function that is not private" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private struct Slot\n    value: u8\n\n\nfn find(slot: Slot) -> u8 = slot.value\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+test "resolveModule: public declarations can use private names in their own module" {
+    const declarations = [_][]const u8{
+        "private struct Slot\n    value: u8\n\n\nfn find(slot: Slot) -> u8 = slot.value\n",
+        "private struct Slot\n    value: u8\n\n\nfn find(_: *[]?const(*Slot)) -> u8 = 1\n",
+        "private struct Slot\n    value: u8\n\n\nfn make() -> ?[[2]Slot, u8] = null\n",
+        "private error Failure\n    Broken\n\n\nfn open() -> Failure!u8 = Failure::Broken\n\nfn read() -> !u8 = Failure::Broken\n",
+        "private struct Slot\n    value: u8\n\n\nfn Box(type T) -> type\n    return struct\n        value: T\n\n\nfn hold(_: const(*Box(Slot))) -> u8 = 1\n",
+        "private fn Box(type T) -> type\n    return struct\n        value: T\n\n\nfn hold(_: const(*Box(u8))) -> u8 = 1\n",
+        "private struct Slot\n    value: u8\n\n\nstruct Table\n    slots: *[]Slot\n\n\nprivate fn count(table: const(*Table)) -> usize = table.slots.length\n",
+        "private struct Slot\n    value: u8\n\n\nenum Found\n    Slot: Slot\n    None\n",
+        "private struct Slot\n    value: u8\n\n\nstruct Table\n    count: u8\n\n    fn first(self: const(*Self)) -> Slot = { value = self.count }\n",
+        "private struct Slot\n    value: u8\n\n\nprivate fn find(slot: Slot) -> u8 = slot.value\n\n\nstruct Table\n    private slots: *[]Slot\n\n    fn count(self: const(*Self)) -> usize = self.slots.length\n\n    private fn first(self: const(*Self)) -> u8 = find(self.slots[0])\n\n\nprivate struct Inner\n    slot: Slot\n\n    fn get(self: Self) -> Slot = self.slot\n",
+        "private struct Slot\n    value: u8\n\n\nstruct Table\n    slots: *[]Slot\n",
+        "private struct Slot\n    value: u8\n\n\nfn Box(type T) -> type\n    return struct\n        value: T\n        slot: Slot\n",
+        "private struct Slot\n    value: u8\n\n\nfn Box(type T) -> type\n    return struct\n        value: T\n\n        fn first(self: const(*Self)) -> Slot = { value = 1 }\n",
+        "fn Box(type T) -> type\n    return struct\n        value: T\n\n        private struct Slot\n            count: u8\n\n        struct Table\n            slots: *[]Slot\n",
+        "private struct Slot\n    value: u8\n\n\nfn find(type T, _: Slot) -> ?T = null\n",
+        "private enum Size\n    Small\n    Large\n\n\nfn pick(comptime size: Size) -> u8\n    _ = size\n    return 1\n",
+        "private typeclass Shape(type T)\n    fn area(shape: T) -> u8\n\n\nfn measure(_: Shape) -> u8 = 1\n",
+        "private typeclass Shape(type T)\n    fn area(shape: T) -> u8\n\n\nfn measure(type T: Shape, _: T) -> u8 = 1\n",
+        "private struct Slot\n    value: u8\n\n\nconst value: Slot = { value = 1 }\n",
+        "private struct Slot\n    value: u8\n\n\nconst Alias = Slot\n",
+        "private struct Slot\n    value: u8\n\n\nprivate const Alias = Slot\n\n\nfn find(slot: Alias) -> u8 = slot.value\n",
+        "private struct Slot\n    value: u8\n\n\ntypeclass Store(type T)\n    fn first(store: T) -> Slot\n",
+        "private struct Slot\n    value: u8\n\n\nfn Box(type T) -> type\n    return struct\n        value: T\n        private slot: Slot\n\n        private fn first(self: const(*Self)) -> Slot = self.slot\n\n        private struct Inner\n            slot: Slot\n\n\ntypeclass Store(type T)\n    fn count(store: T) -> u8\n    fn first(store: T) -> Slot\n\n\nprivate const Alias = Slot\n\n\nprivate fn find(slot: Alias) -> u8 = slot.value\n",
+    };
+    for (declarations) |source| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var program_directory = std.testing.tmpDir(.{});
+        defer program_directory.cleanup();
+        const program_path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &program_directory.sub_path });
+        var loader = @import("loader.zig").Loader.init(program_path, program_path);
+        try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = source });
+        try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
+        try loader.loadMainModule(&arena, std.testing.io, "main");
+        var type_registry: types.Registry = .{};
+        var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
 
-    try std.testing.expectError(error.PrivateInSignature, analyzer.analyze());
-    try std.testing.expectEqualDeep(@as(ast.Path, &.{"things"}), analyzer.failure.?.module.?);
-    try std.testing.expectEqual(token.Location{ .row = 5, .column = 1 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Slot` is private to this module and cannot appear in `find`, which is not", analyzer.failure.?.message);
+        _ = analyzer.analyze() catch |failure| {
+            std.debug.print("{s}\n{s}\n", .{ source, analyzer.failure.?.message });
+            return failure;
+        };
+    }
 }
 
-test "expectVisibleSignatures: rejects a private type inside a slice, an optional and a pointer" {
+test "resolveImport: a public alias of a private type can be publicly imported and used as the same type" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
     defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
+    const program_path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &program_directory.sub_path });
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private struct Slot\n    value: u8\n\n\nfn find(_: *[]?const(*Slot)) -> u8 = 1\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.PrivateInSignature, analyzer.analyze());
-    try std.testing.expectEqualDeep(@as(ast.Path, &.{"things"}), analyzer.failure.?.module.?);
-    try std.testing.expectEqual(token.Location{ .row = 5, .column = 1 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Slot` is private to this module and cannot appear in `find`, which is not", analyzer.failure.?.message);
-}
-
-test "expectVisibleSignatures: rejects a private type in an array, a tuple and a return type" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private struct Slot\n    value: u8\n\n\nfn make() -> ?[[2]Slot, u8] = null\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.PrivateInSignature, analyzer.analyze());
-    try std.testing.expectEqualDeep(@as(ast.Path, &.{"things"}), analyzer.failure.?.module.?);
-    try std.testing.expectEqual(token.Location{ .row = 5, .column = 1 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Slot` is private to this module and cannot appear in `make`, which is not", analyzer.failure.?.message);
-}
-
-test "expectVisibleSignatures: rejects a private error set in a result" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private error Failure\n    Broken\n\n\nfn open() -> Failure!u8 = 1\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.PrivateInSignature, analyzer.analyze());
-    try std.testing.expectEqualDeep(@as(ast.Path, &.{"things"}), analyzer.failure.?.module.?);
-    try std.testing.expectEqual(token.Location{ .row = 5, .column = 1 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Failure` is private to this module and cannot appear in `open`, which is not", analyzer.failure.?.message);
-}
-
-test "expectVisibleSignatures: rejects a private type as a type argument" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private struct Slot\n    value: u8\n\n\nfn Box(type T) -> type\n    return struct\n        value: T\n\n\nfn hold(_: const(*Box(Slot))) -> u8 = 1\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.PrivateInSignature, analyzer.analyze());
-    try std.testing.expectEqualDeep(@as(ast.Path, &.{"things"}), analyzer.failure.?.module.?);
-    try std.testing.expectEqual(token.Location{ .row = 10, .column = 1 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Slot` is private to this module and cannot appear in `hold`, which is not", analyzer.failure.?.message);
-}
-
-test "expectVisibleSignatures: rejects a private type function in a signature" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private fn Box(type T) -> type\n    return struct\n        value: T\n\n\nfn hold(_: const(*Box(u8))) -> u8 = 1\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.PrivateInSignature, analyzer.analyze());
-    try std.testing.expectEqualDeep(@as(ast.Path, &.{"things"}), analyzer.failure.?.module.?);
-    try std.testing.expectEqual(token.Location{ .row = 6, .column = 1 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Box` is private to this module and cannot appear in `hold`, which is not", analyzer.failure.?.message);
-}
-
-test "expectVisibleSignatures: rejects a private type as a field of a struct that is not private" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private struct Slot\n    value: u8\n\n\nstruct Table\n    slots: *[]Slot\n\n\nprivate fn count(table: const(*Table)) -> usize = table.slots.length\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.PrivateInSignature, analyzer.analyze());
-    try std.testing.expectEqualDeep(@as(ast.Path, &.{"things"}), analyzer.failure.?.module.?);
-    try std.testing.expectEqual(token.Location{ .row = 5, .column = 1 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Slot` is private to this module and cannot appear in `Table`, which is not", analyzer.failure.?.message);
-}
-
-test "expectVisibleSignatures: rejects a private type as the value of a case of an enum that is not private" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private struct Slot\n    value: u8\n\n\nenum Found\n    Slot: Slot\n    None\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.PrivateInSignature, analyzer.analyze());
-    try std.testing.expectEqualDeep(@as(ast.Path, &.{"things"}), analyzer.failure.?.module.?);
-    try std.testing.expectEqual(token.Location{ .row = 5, .column = 1 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Slot` is private to this module and cannot appear in `Found`, which is not", analyzer.failure.?.message);
-}
-
-test "expectVisibleSignatures: rejects a private type in a function of a struct's block that is not private" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private struct Slot\n    value: u8\n\n\nstruct Table\n    count: u8\n\n    fn first(self: const(*Self)) -> Slot = { value = self.count }\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.PrivateInSignature, analyzer.analyze());
-    try std.testing.expectEqualDeep(@as(ast.Path, &.{"things"}), analyzer.failure.?.module.?);
-    try std.testing.expectEqual(token.Location{ .row = 8, .column = 5 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Slot` is private to this module and cannot appear in `Table::first`, which is not", analyzer.failure.?.message);
-}
-
-test "expectVisibleSignatures: allows a private type in a private declaration and in a private field" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private struct Slot\n    value: u8\n\n\nprivate fn find(slot: Slot) -> u8 = slot.value\n\n\nstruct Table\n    private slots: *[]Slot\n\n    fn count(self: const(*Self)) -> usize = self.slots.length\n\n    private fn first(self: const(*Self)) -> u8 = find(self.slots[0])\n\n\nprivate struct Inner\n    slot: Slot\n\n    fn get(self: Self) -> Slot = self.slot\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
+    const declarations =
+        \\private struct Slot
+        \\    value: u8
+        \\
+        \\    fn empty() -> Self = { value = 0 }
+        \\
+        \\const Entry = Slot
+        \\const first: Slot = { value = 1 }
+        \\const second = Slot { value = 2 }
+        \\
+        \\fn read(slot: Slot) -> u8 = slot.value
+    ;
+    const source =
+        \\import gallery
+        \\
+        \\fn main
+        \\    const entry: gallery::Entry = ::empty()
+        \\    _ = gallery::read(entry)
+        \\    _ = gallery::read(gallery::first)
+        \\    _ = gallery::read(gallery::second)
+    ;
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = declarations });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "gallery.mn", .data = "public import things::{ Entry, first, second, read }\n" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = source });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -6971,290 +7106,7 @@ test "expectVisibleSignatures: allows a private type in a private declaration an
     _ = try analyzer.analyze();
 }
 
-test "expectVisibleSignatures: rejects a private type in a field of a struct that nothing uses" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private struct Slot\n    value: u8\n\n\nstruct Table\n    slots: *[]Slot\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.PrivateInSignature, analyzer.analyze());
-    try std.testing.expectEqualDeep(@as(ast.Path, &.{"things"}), analyzer.failure.?.module.?);
-    try std.testing.expectEqual(token.Location{ .row = 5, .column = 1 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Slot` is private to this module and cannot appear in `Table`, which is not", analyzer.failure.?.message);
-}
-
-test "expectVisibleSignatures: rejects a private type in a field of a struct without a name" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private struct Slot\n    value: u8\n\n\nfn Box(type T) -> type\n    return struct\n        value: T\n        slot: Slot\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.PrivateInSignature, analyzer.analyze());
-    try std.testing.expectEqualDeep(@as(ast.Path, &.{"things"}), analyzer.failure.?.module.?);
-    try std.testing.expectEqual(token.Location{ .row = 6, .column = 12 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Slot` is private to this module and cannot appear in `Box`, which is not", analyzer.failure.?.message);
-}
-
-test "expectVisibleSignatures: rejects a private type in a function of a struct without a name" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private struct Slot\n    value: u8\n\n\nfn Box(type T) -> type\n    return struct\n        value: T\n\n        fn first(self: const(*Self)) -> Slot = { value = 1 }\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.PrivateInSignature, analyzer.analyze());
-    try std.testing.expectEqualDeep(@as(ast.Path, &.{"things"}), analyzer.failure.?.module.?);
-    try std.testing.expectEqual(token.Location{ .row = 9, .column = 9 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Slot` is private to this module and cannot appear in `Box::first`, which is not", analyzer.failure.?.message);
-}
-
-test "expectVisibleSignatures: rejects a private nested type in a nested type of a struct without a name" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "fn Box(type T) -> type\n    return struct\n        value: T\n\n        private struct Slot\n            count: u8\n\n        struct Table\n            slots: *[]Slot\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.PrivateInSignature, analyzer.analyze());
-    try std.testing.expectEqualDeep(@as(ast.Path, &.{"things"}), analyzer.failure.?.module.?);
-    try std.testing.expectEqual(token.Location{ .row = 8, .column = 9 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Slot` is private to this module and cannot appear in `Box::Table`, which is not", analyzer.failure.?.message);
-}
-
-test "expectVisibleSignatures: rejects a private type beside a type parameter of a generic function" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private struct Slot\n    value: u8\n\n\nfn find(type T, _: Slot) -> ?T = null\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.PrivateInSignature, analyzer.analyze());
-    try std.testing.expectEqualDeep(@as(ast.Path, &.{"things"}), analyzer.failure.?.module.?);
-    try std.testing.expectEqual(token.Location{ .row = 5, .column = 1 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Slot` is private to this module and cannot appear in `find`, which is not", analyzer.failure.?.message);
-}
-
-test "expectVisibleSignatures: rejects a private type as the type of a compile-time parameter" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private enum Size\n    Small\n    Large\n\n\nfn pick(comptime size: Size) -> u8 = 1\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.PrivateInSignature, analyzer.analyze());
-    try std.testing.expectEqualDeep(@as(ast.Path, &.{"things"}), analyzer.failure.?.module.?);
-    try std.testing.expectEqual(token.Location{ .row = 6, .column = 1 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Size` is private to this module and cannot appear in `pick`, which is not", analyzer.failure.?.message);
-}
-
-test "expectVisibleSignatures: rejects a private typeclass as the type of a parameter" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private typeclass Shape(type T)\n    fn area(shape: T) -> u8\n\n\nfn measure(shape: Shape) -> u8 = 1\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.PrivateInSignature, analyzer.analyze());
-    try std.testing.expectEqualDeep(@as(ast.Path, &.{"things"}), analyzer.failure.?.module.?);
-    try std.testing.expectEqual(token.Location{ .row = 5, .column = 1 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Shape` is private to this module and cannot appear in `measure`, which is not", analyzer.failure.?.message);
-}
-
-test "expectVisibleSignatures: rejects a private typeclass as the requirement of a type parameter" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private typeclass Shape(type T)\n    fn area(shape: T) -> u8\n\n\nfn measure(type T: Shape, shape: T) -> u8 = 1\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.PrivateInSignature, analyzer.analyze());
-    try std.testing.expectEqualDeep(@as(ast.Path, &.{"things"}), analyzer.failure.?.module.?);
-    try std.testing.expectEqual(token.Location{ .row = 5, .column = 1 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Shape` is private to this module and cannot appear in `measure`, which is not", analyzer.failure.?.message);
-}
-
-test "expectVisibleSignatures: rejects a private type as the type of a constant that is not private" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private struct Slot\n    value: u8\n\n\nconst value: Slot = { value = 1 }\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.PrivateInSignature, analyzer.analyze());
-    try std.testing.expectEqualDeep(@as(ast.Path, &.{"things"}), analyzer.failure.?.module.?);
-    try std.testing.expectEqual(token.Location{ .row = 5, .column = 1 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Slot` is private to this module and cannot appear in `value`, which is not", analyzer.failure.?.message);
-}
-
-test "expectVisibleSignatures: rejects a constant that is not private naming a private type" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private struct Slot\n    value: u8\n\n\nconst Alias = Slot\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.PrivateInSignature, analyzer.analyze());
-    try std.testing.expectEqualDeep(@as(ast.Path, &.{"things"}), analyzer.failure.?.module.?);
-    try std.testing.expectEqual(token.Location{ .row = 5, .column = 1 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Slot` is private to this module and cannot appear in `Alias`, which is not", analyzer.failure.?.message);
-}
-
-test "expectVisibleSignatures: rejects a private type behind a private constant in a signature" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private struct Slot\n    value: u8\n\n\nprivate const Alias = Slot\n\n\nfn find(slot: Alias) -> u8 = slot.value\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.PrivateInSignature, analyzer.analyze());
-    try std.testing.expectEqualDeep(@as(ast.Path, &.{"things"}), analyzer.failure.?.module.?);
-    try std.testing.expectEqual(token.Location{ .row = 8, .column = 1 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Slot` is private to this module and cannot appear in `find`, which is not", analyzer.failure.?.message);
-}
-
-test "expectVisibleSignatures: rejects a private type in a function of a typeclass that is not private" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private struct Slot\n    value: u8\n\n\ntypeclass Store(type T)\n    fn first(store: T) -> Slot\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.PrivateInSignature, analyzer.analyze());
-    try std.testing.expectEqualDeep(@as(ast.Path, &.{"things"}), analyzer.failure.?.module.?);
-    try std.testing.expectEqual(token.Location{ .row = 5, .column = 1 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Slot` is private to this module and cannot appear in `Store::first`, which is not", analyzer.failure.?.message);
-}
-
-test "expectVisibleSignatures: allows a private type in the private members of a struct without a name and of a typeclass" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private struct Slot\n    value: u8\n\n\nfn Box(type T) -> type\n    return struct\n        value: T\n        private slot: Slot\n\n        private fn first(self: const(*Self)) -> Slot = self.slot\n\n        private struct Inner\n            slot: Slot\n\n\ntypeclass Store(type T)\n    fn count(store: T) -> u8\n    private fn first(store: T) -> Slot\n\n\nprivate const Alias = Slot\n\n\nprivate fn find(slot: Alias) -> u8 = slot.value\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things\n\nfn main = noop\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    _ = try analyzer.analyze();
-}
-
-test "isImportedTypeFunction: follows a public import to a function that gives a type, for a private type in a constant that is not private" {
+test "resolveImport: a public alias can pass a private type to a publicly imported type constructor" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -7271,10 +7123,7 @@ test "isImportedTypeFunction: follows a public import to a function that gives a
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
 
-    try std.testing.expectError(error.PrivateInSignature, analyzer.analyze());
-    try std.testing.expectEqualDeep(@as(ast.Path, &.{"main"}), analyzer.failure.?.module.?);
-    try std.testing.expectEqual(token.Location{ .row = 7, .column = 1 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Slot` is private to this module and cannot appear in `Alias`, which is not", analyzer.failure.?.message);
+    _ = try analyzer.analyze();
 }
 
 test "resolveModule: rejects a duplicate function" {
@@ -7740,7 +7589,7 @@ test "resolveTypeclass: gives a default implementation a copy for each set of co
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Sized(type T)\n\n    fn length(value: T) -> usize\n    fn size(value: T, comptime count: usize) -> usize = count * Sized::length(value)\nstruct Data\n    length: usize\ninstance Sized(Data)\n\n    fn length(value: Data) -> usize = value.length\nconst ONE = Sized::size(Data{ length = 3 }, 2)\nconst TWO = Data{ length = 3 }.size(4)" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Sized(type T)\n\n    fn length(value: T) -> usize\n    fn size(value: T, comptime count: usize) -> usize = count * Sized::length(value)\nstruct Data\n    count: usize\ninstance Sized(Data)\n\n    fn length(value: Data) -> usize = value.count\nconst ONE = Sized::size(Data{ count = 3 }, 2)\nconst TWO = Data{ count = 3 }.size(4)" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -7779,7 +7628,7 @@ test "resolveTypeclass: lets a default implementation call a function of its mod
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn twice(value: usize) -> usize = value * 2\ntypeclass Sized(type T)\n\n    fn length(value: T) -> usize\n    fn size(value: T) -> usize = twice(Sized::length(value))\nstruct Data\n    length: usize\ninstance Sized(Data)\n\n    fn length(value: Data) -> usize = value.length\nconst ONE = Data{ length = 3 }.size()" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn twice(value: usize) -> usize = value * 2\ntypeclass Sized(type T)\n\n    fn length(value: T) -> usize\n    fn size(value: T) -> usize = twice(Sized::length(value))\nstruct Data\n    count: usize\ninstance Sized(Data)\n\n    fn length(value: Data) -> usize = value.count\nconst ONE = Data{ count = 3 }.size()" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -7798,7 +7647,7 @@ test "resolveTypeclass: takes a value of any type with an instance in a typeclas
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::reflection\ntypeclass Sized(type T)\n\n    fn length(value: T) -> usize\n    fn size(value: T, values: mn::reflection::Tuple) -> usize = Sized::length(value) + values[0]\nstruct Data\n    length: usize\ninstance Sized(Data)\n\n    fn length(value: Data) -> usize = value.length\nconst ONE = Data{ length = 3 }.size([usize]{ 4 })" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::reflection\ntypeclass Sized(type T)\n\n    fn length(value: T) -> usize\n    fn size(value: T, values: mn::reflection::Tuple) -> usize = Sized::length(value) + values[0]\nstruct Data\n    count: usize\ninstance Sized(Data)\n\n    fn length(value: Data) -> usize = value.count\nconst ONE = Data{ count = 3 }.size([usize]{ 4 })" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -8293,13 +8142,13 @@ test "resolveInstance: compares next with the Element of the same instance" {
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "struct Countdown\n    count: u32\ntypeclass Source(type S)\n\n    fn Element() -> type\n    fn next(source: *S) -> ?Element()\ninstance Source(Countdown)\n\n    fn Element() -> type = return [u32]\n    fn next(iterator: *Countdown) -> ?Element()\n        if (iterator.count == 0) return null\n        iterator.count -= 1\n        return { iterator.count + 1 }\nconst Element = Source(Countdown)::Element()" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nstruct Countdown\n    count: u32\ntypeclass Source(type S)\n\n    fn Element() -> type\n    fn next(source: *S) -> ?Element()\ninstance Source(Countdown)\n\n    fn Element() -> type = return [u32]\n    fn next(iterator: *Countdown) -> ?Element()\n        if (iterator.count == 0) return null\n        iterator.count -= 1\n        return mn::some({ iterator.count + 1 })\nconst Element = Source(Countdown)::Element()" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
     _ = try analyzer.analyze();
 
-    const element = loader.modules.items[0].declarations[5].kind.constant_declaration.known.?.type;
+    const element = loader.modules.items[0].declarations[6].kind.constant_declaration.known.?.type;
     try std.testing.expectEqual(types.Type{ .number = .u32 }, element.tuple.elements[0]);
 }
 
@@ -8628,7 +8477,7 @@ test "resolveFunctionSignature: resolves Self in a method of mn::filesystem reac
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::filesystem\nimport mn::stream::Reader\n\nfn measure(path: filesystem::Path) -> filesystem::Error!usize\n    var file = filesystem::File::open(path) catch return 0\n    defer file.close()\n    var buffer: [64]u8 = undefined\n    const count = try file.read(&buffer)\n    return count + try file.size()" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::filesystem\nimport mn::stream::Reader\n\nfn measure(path: filesystem::Path) -> filesystem::Error!usize\n    var file = filesystem::File::open(path, {}) catch return 0\n    defer file.close()\n    var buffer: [64]u8 = undefined\n    const count = try file.read(&buffer)\n    return count + try file.size()" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -8766,7 +8615,7 @@ test "resolveFunctionSignature: rejects a signature that depends on itself at co
     try std.testing.expectEqual(token.Location{ .row = 6, .column = 12 }, analyzer.failure.?.location.?);
 }
 
-test "resolveParameterDefaults: rejects a default of a parameter whose type is a typeclass" {
+test "prepareInstanceFunction: resolves the concrete type in the instance signature" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -8776,83 +8625,7 @@ test "resolveParameterDefaults: rejects a default of a parameter whose type is a
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Show(type T)\n\n    fn show(value: T) -> i32\nfn report(value: Show = 1) -> i32 = return value.show()" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.TypeclassParameterDefault, name_resolver.resolve());
-    try std.testing.expectEqual(token.Location{ .row = 4, .column = 25 }, name_resolver.failure.?.location.?);
-}
-
-test "resolveParameterDefaults: rejects a default of a parameter whose type depends on a type parameter of the function" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn make(type T, value: T = 0) -> T = return value" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.GenericParameterDefault, name_resolver.resolve());
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 28 }, name_resolver.failure.?.location.?);
-}
-
-test "resolveParameterDefaults: rejects a default of a parameter whose type depends on a parameter of the instance" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Scale(type T)\n\n    fn scale(value: T, other: T) -> T\ninstance(type A) Scale(*[]A)\n\n    fn scale(value: *[]A, other: *[]A = {}) -> *[]A = value\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.GenericParameterDefault, name_resolver.resolve());
-    try std.testing.expectEqual(token.Location{ .row = 6, .column = 41 }, name_resolver.failure.?.location.?);
-}
-
-test "resolveParameterDefaults: rejects a default of a parameter whose type is built from a parameter of the typeclass" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Scale(type T)\n\n    fn scale(value: T, other: *[]T = {}) -> T\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.GenericParameterDefault, name_resolver.resolve());
-    try std.testing.expectEqual(token.Location{ .row = 3, .column = 38 }, name_resolver.failure.?.location.?);
-}
-
-test "prepareInstanceFunction: resolves Self to the type the instance is for" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Shape(type T)\n\n    fn merge(value: T, others: const(*[]T)) -> T\nstruct Data\n    side: i32\ninstance Shape(Data)\n\n    fn merge(value: Self, others: const(*[]Self)) -> Self\n        _ = others\n        return value" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Shape(type T)\n\n    fn merge(value: T, others: const(*[]T)) -> T\nstruct Data\n    side: i32\ninstance Shape(Data)\n\n    fn merge(value: Data, others: const(*[]Data)) -> Data\n        _ = others\n        return value" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
@@ -8866,7 +8639,7 @@ test "prepareInstanceFunction: resolves Self to the type the instance is for" {
     try std.testing.expectEqual(instance_type, ast.extractType(merge.return_type));
 }
 
-test "prepareInstanceFunction: resolves Self through the instance's own parameters" {
+test "prepareInstanceFunction: resolves a constructed type through the instance's parameters" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -8876,7 +8649,7 @@ test "prepareInstanceFunction: resolves Self through the instance's own paramete
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Shape(type T)\n\n    fn merge(value: T, others: const(*[]T)) -> T\nfn Box(type T) -> type\n    return struct\n        value: T\ninstance(type A) Shape(Box(A))\n\n    fn merge(value: Self, others: const(*[]Self)) -> Self\n        _ = others\n        return value" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Shape(type T)\n\n    fn merge(value: T, others: const(*[]T)) -> T\nfn Box(type T) -> type\n    return struct\n        value: T\ninstance(type A) Shape(Box(A))\n\n    fn merge(value: Box(A), others: const(*[]Box(A))) -> Box(A)\n        _ = others\n        return value" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
@@ -8891,7 +8664,7 @@ test "prepareInstanceFunction: resolves Self through the instance's own paramete
     try std.testing.expect(types.containsVariable(instance_type, .instance));
 }
 
-test "prepareInstanceFunction: resolves Self to a built-in type" {
+test "prepareInstanceFunction: resolves a built-in type in an instance signature" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -8901,7 +8674,7 @@ test "prepareInstanceFunction: resolves Self to a built-in type" {
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Shape(type T)\n\n    fn merge(value: T, others: const(*[]T)) -> T\nstruct Data\n    side: i32\ninstance Shape(u64)\n\n    fn merge(value: Self, others: const(*[]Self)) -> Self\n        _ = others\n        return value" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Shape(type T)\n\n    fn merge(value: T, others: const(*[]T)) -> T\nstruct Data\n    side: i32\ninstance Shape(u64)\n\n    fn merge(value: u64, others: const(*[]u64)) -> u64\n        _ = others\n        return value" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
@@ -8911,7 +8684,7 @@ test "prepareInstanceFunction: resolves Self to a built-in type" {
     try std.testing.expectEqual(types.Type{ .number = .u64 }, ast.extractType(merge.return_type));
 }
 
-test "prepareInstanceFunction: resolves Self to an array with the instance's length parameter" {
+test "prepareInstanceFunction: resolves an array with the instance's length parameter" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -8921,7 +8694,7 @@ test "prepareInstanceFunction: resolves Self to an array with the instance's len
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Shape(type T)\n\n    fn merge(value: T, others: const(*[]T)) -> T\nstruct Data\n    side: i32\ninstance(type A, comptime N: usize) Shape([N]A)\n\n    fn merge(value: Self, others: const(*[]Self)) -> Self\n        _ = others\n        return value" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Shape(type T)\n\n    fn merge(value: T, others: const(*[]T)) -> T\nstruct Data\n    side: i32\ninstance(type A, comptime N: usize) Shape([N]A)\n\n    fn merge(value: [N]A, others: const(*[][N]A)) -> [N]A\n        _ = others\n        return value" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
@@ -8936,7 +8709,7 @@ test "prepareInstanceFunction: resolves Self to an array with the instance's len
     try std.testing.expect(instance_type == .array);
 }
 
-test "prepareInstanceFunction: resolves Self to an optional type" {
+test "prepareInstanceFunction: resolves an optional type in an instance signature" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -8946,7 +8719,7 @@ test "prepareInstanceFunction: resolves Self to an optional type" {
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Shape(type T)\n\n    fn merge(value: T, others: const(*[]T)) -> T\nstruct Data\n    side: i32\ninstance(type A) Shape(?A)\n\n    fn merge(value: Self, others: const(*[]Self)) -> Self\n        _ = others\n        return value" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Shape(type T)\n\n    fn merge(value: T, others: const(*[]T)) -> T\nstruct Data\n    side: i32\ninstance(type A) Shape(?A)\n\n    fn merge(value: ?A, others: const(*[]?A)) -> ?A\n        _ = others\n        return value" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
@@ -8961,7 +8734,7 @@ test "prepareInstanceFunction: resolves Self to an optional type" {
     try std.testing.expect(instance_type == .optional);
 }
 
-test "prepareInstanceFunction: resolves Self to the first argument of a typeclass with two parameters" {
+test "prepareInstanceFunction: resolves both arguments of a typeclass with two parameters" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -8971,7 +8744,7 @@ test "prepareInstanceFunction: resolves Self to the first argument of a typeclas
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Join(type T, type U)\n\n    fn join(value: T, other: U) -> T\nstruct Data\n    side: i32\ninstance Join(Data, u8)\n\n    fn join(value: Self, other: u8) -> Self\n        _ = other\n        return value" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Join(type T, type U)\n\n    fn join(value: T, other: U) -> T\nstruct Data\n    side: i32\ninstance Join(Data, u8)\n\n    fn join(value: Data, other: u8) -> Data\n        _ = other\n        return value" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
@@ -8985,7 +8758,7 @@ test "prepareInstanceFunction: resolves Self to the first argument of a typeclas
     try std.testing.expectEqual(arguments[0].type, ast.extractType(join.return_type));
 }
 
-test "prepareInstanceFunction: resolves a function and a literal through Self in a body" {
+test "prepareInstanceFunction: resolves a struct function and literal in an instance body" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -8995,7 +8768,7 @@ test "prepareInstanceFunction: resolves a function and a literal through Self in
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Make(type T)\n\n    fn make() -> T\n    fn copy(value: T) -> T\nstruct Data\n    side: i32\n\n    fn init() -> Self = return Data{ side = 1 }\ninstance Make(Data)\n\n    fn make() -> Self = return Self::init()\n    fn copy(value: Self) -> Self = return Self{ side = value.side }" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Make(type T)\n\n    fn make() -> T\n    fn copy(value: T) -> T\nstruct Data\n    side: i32\n\n    fn init() -> Self = return Data{ side = 1 }\ninstance Make(Data)\n\n    fn make() -> Data = return Data::init()\n    fn copy(value: Data) -> Data = return Data{ side = value.side }" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
@@ -9193,7 +8966,7 @@ test "resolveUnknownConstraint: takes the unknown type from any position, throug
     try std.testing.expectEqual(types.Type{ .number = .u8 }, second.constraint_arguments[0].type);
 }
 
-test "resolveDeclaredTypes: rejects a declared type that appears in no parameter's type" {
+test "resolveDeclaredTypes: rejects a declared type that appears in no parameter type, return type or requirement" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -9221,7 +8994,7 @@ test "expectRequiredInstances: accepts an instance whose typeclass requires an i
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Monoid(type T, type Operation)\n\n    fn empty() -> T\n    fn combine(one: T, two: T) -> T\ntypeclass Named(type T: Monoid(_, Operation), type Operation)\n\n    fn name(value: T, type Operation) -> u8\nstruct Sum\nstruct Product\ninstance Monoid(u8, Sum)\n\n    fn empty() -> Self = 0\n    fn combine(one: Self, two: Self) -> Self = one + two\ninstance Named(u8, Sum)\n\n    fn name(value: Self, type Operation) -> u8 = value\nconst VALUE: u8 = 7\nconst RESULT = VALUE.name(Sum)\n" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Monoid(type T, type Operation)\n\n    fn empty() -> T\n    fn combine(one: T, two: T) -> T\ntypeclass Named(type T: Monoid(T, Operation), type Operation)\n\n    fn name(value: T, type Operation) -> u8\nstruct Sum\nstruct Product\ninstance Monoid(u8, Sum)\n\n    fn empty() -> u8 = 0\n    fn combine(one: u8, two: u8) -> u8 = one + two\ninstance Named(u8, Sum)\n\n    fn name(value: u8, type Operation) -> u8 = value\nconst VALUE: u8 = 7\nconst RESULT = VALUE.name(Sum)\n" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -9243,7 +9016,7 @@ test "expectRequiredInstances: rejects an instance whose typeclass requires an i
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Monoid(type T, type Operation)\n\n    fn empty() -> T\n    fn combine(one: T, two: T) -> T\ntypeclass Named(type T: Monoid(_, Operation), type Operation)\n\n    fn name(value: T, type Operation) -> u8\nstruct Sum\nstruct Product\ninstance Monoid(u8, Sum)\n\n    fn empty() -> Self = 0\n    fn combine(one: Self, two: Self) -> Self = one + two\ninstance Named(u8, Product)\n\n    fn name(value: Self, type Operation) -> u8 = value\n" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Monoid(type T, type Operation)\n\n    fn empty() -> T\n    fn combine(one: T, two: T) -> T\ntypeclass Named(type T: Monoid(T, Operation), type Operation)\n\n    fn name(value: T, type Operation) -> u8\nstruct Sum\nstruct Product\ninstance Monoid(u8, Sum)\n\n    fn empty() -> u8 = 0\n    fn combine(one: u8, two: u8) -> u8 = one + two\ninstance Named(u8, Product)\n\n    fn name(value: u8, type Operation) -> u8 = value\n" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -9293,7 +9066,7 @@ test "resolveRequirements: rejects a typeclass with two parameters after and" {
     try std.testing.expectEqual(token.Location{ .row = 10, .column = 31 }, name_resolver.failure.?.location.?);
 }
 
-test "resolveRequirement: resolves the arguments of a requirement through a later parameter and keeps the position of its unknown type" {
+test "resolveRequirement: resolves the required type parameter and a later type parameter" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -9303,7 +9076,7 @@ test "resolveRequirement: resolves the arguments of a requirement through a late
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Pair(type T, type U)\n\n    fn pair(value: T, type U) -> u8\ntypeclass Show(type T)\n\n    fn show(value: T) -> u8\nfn take(type T: Pair(_, U), type U) -> u8 = 0\n" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Pair(type T, type U)\n\n    fn pair(value: T, type U) -> u8\ntypeclass Show(type T)\n\n    fn show(value: T) -> u8\nfn take(type T: Pair(T, U), type U) -> u8 = 0\n" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
@@ -9311,7 +9084,7 @@ test "resolveRequirement: resolves the arguments of a requirement through a late
 
     const requirement = loader.modules.items[0].declarations[2].kind.function_definition.signature.parameters[0].resolved_requirements[0];
     try std.testing.expectEqual(ast.Resolution.Typeclass{ .module = 0, .declaration = 0 }, requirement.typeclass);
-    try std.testing.expectEqual(0, requirement.unknown_position);
+    try std.testing.expectEqual(types.Argument{ .type = .{ .variable = .{ .scope = .function, .index = 0 } } }, requirement.arguments[0]);
     try std.testing.expectEqual(types.Argument{ .type = .{ .variable = .{ .scope = .function, .index = 1 } } }, requirement.arguments[1]);
 }
 
@@ -9332,7 +9105,7 @@ test "resolveRequirement: rejects a typeclass with several parameters without ar
 
     try std.testing.expectError(error.RequirementWithoutArguments, analyzer.analyze());
     try std.testing.expectEqual(token.Location{ .row = 9, .column = 18 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("a requirement on a typeclass with several parameters gives its arguments, with _ for the type it requires, e.g. Encode(_, E)", analyzer.failure.?.message);
+    try std.testing.expectEqualStrings("a requirement on a typeclass with several parameters must give its arguments, as in type T: Encode(T, E)", analyzer.failure.?.message);
 }
 
 test "resolveRequirement: rejects arguments on a typeclass with one parameter" {
@@ -9345,7 +9118,7 @@ test "resolveRequirement: rejects arguments on a typeclass with one parameter" {
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Pair(type T, type U)\n\n    fn pair(value: T, type U) -> u8\ntypeclass Show(type T)\n\n    fn show(value: T) -> u8\nfn take(type T: Show(_)) -> u8 = 0\n" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Pair(type T, type U)\n\n    fn pair(value: T, type U) -> u8\ntypeclass Show(type T)\n\n    fn show(value: T) -> u8\nfn take(type T: Show(T)) -> u8 = 0\n" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -9365,17 +9138,17 @@ test "resolveRequirement: rejects fewer arguments than the typeclass has paramet
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Pair(type T, type U)\n\n    fn pair(value: T, type U) -> u8\ntypeclass Show(type T)\n\n    fn show(value: T) -> u8\nfn take(type T: Pair(_)) -> u8 = 0\n" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Pair(type T, type U)\n\n    fn pair(value: T, type U) -> u8\ntypeclass Show(type T)\n\n    fn show(value: T) -> u8\nfn take(type T: Pair(T)) -> u8 = 0\n" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
 
     try std.testing.expectError(error.RequirementArgumentCount, analyzer.analyze());
     try std.testing.expectEqual(token.Location{ .row = 7, .column = 17 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("a requirement gives one argument for each parameter of the typeclass, with _ for the type it requires, e.g. Encode(_, E)", analyzer.failure.?.message);
+    try std.testing.expectEqualStrings("a requirement must give one argument for each typeclass parameter", analyzer.failure.?.message);
 }
 
-test "resolveRequirement: rejects a requirement without an unknown type" {
+test "resolveRequirement: rejects a requirement that omits its type parameter" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -9390,12 +9163,12 @@ test "resolveRequirement: rejects a requirement without an unknown type" {
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
 
-    try std.testing.expectError(error.RequirementUnknownCount, analyzer.analyze());
+    try std.testing.expectError(error.MissingRequirementParameter, analyzer.analyze());
     try std.testing.expectEqual(token.Location{ .row = 7, .column = 17 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("a requirement leaves exactly one type unknown, written _, for the type it requires, e.g. Encode(_, E)", analyzer.failure.?.message);
+    try std.testing.expectEqualStrings("the type parameter must appear as an argument of its requirement", analyzer.failure.?.message);
 }
 
-test "resolveRequirement: rejects a requirement with two unknown types" {
+test "resolveRequirement: rejects a placeholder in a named requirement" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -9405,13 +9178,14 @@ test "resolveRequirement: rejects a requirement with two unknown types" {
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Pair(type T, type U)\n\n    fn pair(value: T, type U) -> u8\ntypeclass Show(type T)\n\n    fn show(value: T) -> u8\nfn take(type T: Pair(_, _)) -> u8 = 0\n" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Pair(type T, type U)\n\n    fn pair(value: T, type U) -> u8\ntypeclass Show(type T)\n\n    fn show(value: T) -> u8\nfn take(type T: Pair(_, u8)) -> u8 = 0\n" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
 
-    try std.testing.expectError(error.RequirementUnknownCount, analyzer.analyze());
-    try std.testing.expectEqual(token.Location{ .row = 7, .column = 25 }, analyzer.failure.?.location.?);
+    try std.testing.expectError(error.RequirementPlaceholder, analyzer.analyze());
+    try std.testing.expectEqual(token.Location{ .row = 7, .column = 22 }, analyzer.failure.?.location.?);
+    try std.testing.expectEqualStrings("use the type parameter name instead of _ in a requirement, as in type T: Encode(T, E)", analyzer.failure.?.message);
 }
 
 test "buildCheckCopy: gives a generic function the instance its requirement names with another of its types" {
@@ -9424,7 +9198,7 @@ test "buildCheckCopy: gives a generic function the instance its requirement name
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Monoid(type T, type Operation)\n\n    fn empty() -> T\n    fn combine(one: T, two: T) -> T\nstruct Sum\nstruct Product\ntypeclass Copy(type T)\n\n    fn copy(value: T) -> T\ninstance Copy(u8)\n\n    fn copy(value: u8) -> u8 = value\ninstance Copy(Sum)\n\n    fn copy(value: Sum) -> Sum = value\ninstance Monoid(u8, Sum)\n\n    fn empty() -> Self = 0\n    fn combine(one: Self, two: Self) -> Self = one + two\nfn(type T: Monoid(_, Operation) and Copy, type Operation: Copy) fold(values: const(*[]T), operation: Operation) -> T\n    _ = operation.copy()\n    var total = Monoid(T, Operation)::empty()\n    for value in values\n        total = Monoid(T, Operation)::combine(total, value.copy())\n    return total\nfn run() -> u8\n    const values: [3]u8 = { 2, 3, 4 }\n    return fold(&values, Sum{})\nconst RESULT = run()\n" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Monoid(type T, type Operation)\n\n    fn empty() -> T\n    fn combine(one: T, two: T) -> T\nstruct Sum\nstruct Product\ntypeclass Copy(type T)\n\n    fn copy(value: T) -> T\ninstance Copy(u8)\n\n    fn copy(value: u8) -> u8 = value\ninstance Copy(Sum)\n\n    fn copy(value: Sum) -> Sum = value\ninstance Monoid(u8, Sum)\n\n    fn empty() -> u8 = 0\n    fn combine(one: u8, two: u8) -> u8 = one + two\nfn(type T: Monoid(T, Operation) and Copy, type Operation: Copy) fold(values: const(*[]T), operation: Operation) -> T\n    _ = operation.copy()\n    var total = Monoid(T, Operation)::empty()\n    for value in values\n        total = Monoid(T, Operation)::combine(total, value.copy())\n    return total\nfn run() -> u8\n    const values: [3]u8 = { 2, 3, 4 }\n    return fold(&values, Sum{})\nconst RESULT = run()\n" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -9543,7 +9317,7 @@ test "resolveInstanceFunction: names each of two instances for one type that dif
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::iterator::Iterator\nstruct Random\n    state: u32\ninstance Iterator(Random, u32)\n\n    fn next(random: *Random) -> ?u32\n        random.state += 1\n        return random.state\ninstance Iterator(Random, f64)\n\n    fn next(random: *Random) -> ?f64\n        random.state += 2\n        return 0.5\nfn run() -> u32\n    var random = Random{ state = 0 }\n    const half = Iterator(Random, f64)::next(&random) orelse unreachable\n    const whole = Iterator(Random, u32)::next(&random) orelse unreachable\n    if (half == 0.5) return whole\n    return 0\nconst RESULT = run()\n" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::iterator::Iterator\nstruct Random\n    state: u32\ninstance Iterator(Random, u32)\n\n    fn next(random: *Random) -> ?u32\n        random.state += 1\n        return mn::some(random.state)\ninstance Iterator(Random, f64)\n\n    fn next(random: *Random) -> ?f64\n        random.state += 2\n        return mn::some(0.5)\nfn run() -> u32\n    var random = Random{ state = 0 }\n    const half = Iterator(Random, f64)::next(&random) orelse unreachable\n    const whole = Iterator(Random, u32)::next(&random) orelse unreachable\n    if (half == 0.5) return whole\n    return 0\nconst RESULT = run()\n" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -9635,7 +9409,7 @@ test "resolveInstanceFunction: rejects a function that the typeclass does not ha
     try std.testing.expectError(error.UnknownMethod, name_resolver.resolve());
     try std.testing.expectEqual(token.Location{ .row = 4, .column = 29 }, name_resolver.failure.?.location.?);
 }
-test "instantiateInstanceFunction: resolves Self to the type of each instance" {
+test "instantiateInstanceFunction: resolves the constructed type of each instance" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -9645,7 +9419,7 @@ test "instantiateInstanceFunction: resolves Self to the type of each instance" {
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Make(type T)\n\n    fn make() -> T\nfn Box(type T) -> type\n    return struct\n        count: u8\ninstance(type A) Make(Box(A))\n\n    fn make() -> Self = return Self{ count = 1 }\nfn use() -> Box(u8) = return Make(Box(u8))::make()\nfn main()\n    const made = use()\n    _ = made.count" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Make(type T)\n\n    fn make() -> T\nfn Box(type T) -> type\n    return struct\n        count: u8\ninstance(type A) Make(Box(A))\n\n    fn make() -> Box(A) = return Box(A){ count = 1 }\nfn use() -> Box(u8) = return Make(Box(u8))::make()\nfn main()\n    const made = use()\n    _ = made.count" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -9673,7 +9447,7 @@ test "instantiateInstanceFunction: resolves the known arguments of a typeclass p
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Measure(type T, type U)\n\n    fn measure(value: T, unit: U) -> u8\ntypeclass Unit(type U)\n\n    fn weigh(unit: U, value: Measure(_, U)) -> u8\nfn Box(type T) -> type\n    return struct\n        count: u8\ninstance(type A) Unit(Box(A))\n\n    fn weigh(unit: Self, value: Measure(_, Self)) -> u8 = Measure::measure(value, unit)\ninstance Measure(u8, Box(u16))\n\n    fn measure(value: u8, unit: Box(u16)) -> u8 = value + unit.count\nfn run() -> u8\n    const unit: Box(u16) = { count = 2 }\n    const value: u8 = 3\n    return unit.weigh(value)\nconst RESULT = run()" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Measure(type T, type U)\n\n    fn measure(value: T, unit: U) -> u8\ntypeclass Unit(type U)\n\n    fn weigh(unit: U, value: Measure(_, U)) -> u8\nfn Box(type T) -> type\n    return struct\n        count: u8\ninstance(type A) Unit(Box(A))\n\n    fn weigh(unit: Box(A), value: Measure(_, Box(A))) -> u8 = Measure::measure(value, unit)\ninstance Measure(u8, Box(u16))\n\n    fn measure(value: u8, unit: Box(u16)) -> u8 = value + unit.count\nfn run() -> u8\n    const unit: Box(u16) = { count = 2 }\n    const value: u8 = 3\n    return unit.weigh(value)\nconst RESULT = run()" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -9685,7 +9459,7 @@ test "instantiateInstanceFunction: resolves the known arguments of a typeclass p
     try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 5 } }, known);
 }
 
-test "resolveParameterTypeForChecker: resolves Self in the type of a comptime parameter of an instance function" {
+test "resolveParameterTypeForChecker: resolves the type of a comptime parameter of an instance function" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -9695,7 +9469,7 @@ test "resolveParameterTypeForChecker: resolves Self in the type of a comptime pa
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Scaled(type T)\n\n    fn scale(value: T, comptime factor: T) -> T\ninstance Scaled(usize)\n\n    fn scale(value: Self, comptime factor: Self) -> Self = value * factor\nconst THREE: usize = 3\nconst SIX = Scaled::scale(THREE, 2)" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Scaled(type T)\n\n    fn scale(value: T, comptime factor: T) -> T\ninstance(type A) Scaled(A)\n\n    fn scale(value: A, comptime factor: A) -> A = value * factor\nconst THREE: usize = 3\nconst SIX = Scaled::scale(THREE, 2)" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -15265,6 +15039,52 @@ test "resolveCallee: rejects an unknown call" {
     try std.testing.expectEqual(token.Location{ .row = 1, .column = 13 }, name_resolver.failure.?.location.?);
 }
 
+test "resolveCallee: some constructs an optional without an import" {
+    try expectSomeCall(
+        \\const outer: ??u8 = some(null)
+        \\const nested = some(some(3u8))
+        \\fn present(value: u8) -> ?u8 = some(value)
+    , null);
+}
+
+test "resolveCallee: declarations and imports named some take precedence" {
+    try expectSomeCall(
+        \\import mn
+        \\fn some(value: u8) -> u8 = value
+        \\const number: u8 = some(2)
+        \\const optional: ?u8 = mn::some(number)
+    , null);
+    try expectSomeCall("import mn::size as some\nconst count: usize = some(u8)", null);
+    try expectSomeCall("fn apply(some: *fn(u8) -> u8) -> u8 = some(2)", null);
+    try expectSomeCall("fn read -> u8\n    const some: *fn(u8) -> u8 = fn(x) = x\n    return some(2)", null);
+    try expectSomeCall("const some = 1u8\nconst result: ?u8 = some(2)", error.NotCallable);
+}
+
+test "resolveCallee: the optional constructor fallback applies to bare calls to some" {
+    try expectSomeCall("fn read -> u8 = some", error.UnknownName);
+    try expectSomeCall("const value = module::some(2u8)", error.UnknownName);
+    try expectSomeCall("fn apply(value: u8) -> ?u8 = value.some()", error.UnknownMethod);
+    try expectSomeCall("const value = size(u8)", error.UnknownName);
+}
+
+fn expectSomeCall(source: []const u8, expected: ?AnalyzeError) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &program_directory.sub_path });
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = source });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    if (expected) |failure| {
+        try std.testing.expectError(failure, analyzer.analyze());
+    } else {
+        _ = try analyzer.analyze();
+    }
+}
+
 test "resolveCallee: resolves a call of a parameter" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -15399,7 +15219,7 @@ test "resolveCallee: calls a function through a constant" {
     try std.testing.expectEqual(1, function.declaration);
 }
 
-test "findConstructorFunction: leaves a path through a function that gives no type to the rules for namespaces" {
+test "findInferredConstructor: leaves a path through a function that gives no type to the rules for namespaces" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -15418,7 +15238,7 @@ test "findConstructorFunction: leaves a path through a function that gives no ty
     try std.testing.expectEqual(token.Location{ .row = 2, .column = 17 }, analyzer.failure.?.location.?);
 }
 
-test "findConstructorFunction: marks a call through a function that gives a type with that function" {
+test "findInferredConstructor: marks a call through a function that gives a type with that function" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -15428,7 +15248,7 @@ test "findConstructorFunction: marks a call through a function that gives a type
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn Component(type T) -> type\n    return struct\n        value: T\n\n        fn init(value: T) -> Self = { value = value }\nfn main()\n    const component = Component::init(1u8)\n    _ = component\n" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn Component(type T) -> type\n    return struct\n        value: T\n\n        fn init(value: T) -> Self = { value = value }\nfn main()\n    const component = Component(_)::init(1u8)\n    _ = component\n" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
@@ -15437,10 +15257,10 @@ test "findConstructorFunction: marks a call through a function that gives a type
     const declarations = loader.modules.items[0].declarations;
     const call = declarations[1].kind.function_definition.body[0].kind.constant_declaration.value.kind.call;
     try std.testing.expectEqual(ast.Resolution.Function{ .module = 0, .declaration = 0 }, call.constructor.?);
-    try std.testing.expectEqual(null, call.callee.path_expression.resolution);
+    try std.testing.expectEqual(null, call.callee.member.resolution);
 }
 
-test "findConstructorFunction: leaves Self in an instance for a type constructor to its error" {
+test "findInferredConstructor: rejects a Self path in an instance for a type constructor" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -15455,7 +15275,7 @@ test "findConstructorFunction: leaves Self in an instance for a type constructor
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
 
-    try std.testing.expectError(error.SelfConstructor, analyzer.analyze());
+    try std.testing.expectError(error.UnknownName, analyzer.analyze());
     try std.testing.expectEqual(token.Location{ .row = 12, .column = 13 }, analyzer.failure.?.location.?);
 }
 
@@ -15518,7 +15338,7 @@ test "resolveName: resolves the typeclass parameter to the instance type in a de
     try std.testing.expect(ast.extractType(signature.return_type).slice.constant);
 }
 
-test "resolveName: rejects Self outside a struct" {
+test "resolveName: rejects Self outside a struct or enum" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -15537,6 +15357,56 @@ test "resolveName: rejects Self outside a struct" {
     try std.testing.expectEqual(token.Location{ .row = 1, .column = 16 }, name_resolver.failure.?.location.?);
 }
 
+test "resolveName: rejects Self in concrete and generic instance signatures and bodies" {
+    const declarations = "typeclass Shape(type T)\n    fn size(value: T) -> u8\n\n";
+    try expectInstanceSelf(declarations ++ "instance Shape(u8)\n    fn size(value: Self) -> u8 = value", error.UnknownName);
+    try expectInstanceSelf(declarations ++ "instance Shape(u8)\n    fn size(value: u8) -> u8\n        const copy: Self = value\n        return copy", error.UnknownName);
+    try expectInstanceSelf(declarations ++ "instance(type A) Shape(?A)\n    fn size(_: Self) -> u8 = 0", error.UnknownName);
+    try expectInstanceSelf(declarations ++ "instance(type A) Shape(?A)\n    fn size(value: ?A) -> u8\n        const copy: Self = value\n        _ = copy\n        return 0\nconst count = Shape(?u8)::size(null)", error.UnknownName);
+    try expectInstanceSelf("typeclass Join(type T, type U)\n    fn join(value: T, other: U) -> T\ninstance Join(u8, bool)\n    fn join(value: u8, _: bool) -> Self = value", error.UnknownName);
+}
+
+test "resolveName: an instance type parameter cannot introduce Self" {
+    try expectInstanceSelf("typeclass Shape(type T)\n    fn size(value: T) -> u8\ninstance(type Self) Shape(Self)\n    fn size(_: Self) -> u8 = 0", error.ReservedName);
+    try expectInstanceSelf("typeclass Shape(type T)\n    fn(type U) size(value: U) -> u8\ninstance Shape(u8)\n    fn(type Self) size(_: Self) -> u8 = 0", error.ReservedName);
+}
+
+test "resolveName: Self in a struct inside an instance names the struct" {
+    try expectInstanceSelf(
+        \\typeclass Shape(type T)
+        \\    fn size(value: T) -> u8
+        \\
+        \\instance Shape(u8)
+        \\    fn size(self: u8) -> u8
+        \\        const Small = struct
+        \\            value: u8
+        \\
+        \\            fn get(self: Self) -> u8 = self.value
+        \\        const item: Small = { value = self }
+        \\        return item.get()
+        \\
+        \\const count = Shape::size(1u8)
+    , null);
+}
+
+fn expectInstanceSelf(source: []const u8, expected: ?NameError) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &program_directory.sub_path });
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = source });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    if (expected) |failure| {
+        try std.testing.expectError(failure, analyzer.analyze());
+    } else {
+        _ = try analyzer.analyze();
+    }
+}
+
 test "resolveName: rejects Self in an instance for a type constructor" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -15552,7 +15422,7 @@ test "resolveName: rejects Self in an instance for a type constructor" {
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
 
-    try std.testing.expectError(error.SelfConstructor, analyzer.analyze());
+    try std.testing.expectError(error.UnknownName, analyzer.analyze());
     try std.testing.expectEqual(token.Location{ .row = 9, .column = 20 }, analyzer.failure.?.location.?);
 }
 
@@ -15566,7 +15436,7 @@ test "resolveName: rejects Self in a function after an instance" {
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Shape(type T)\n\n    fn area(value: T) -> i32\nstruct Data\n    side: i32\ninstance Shape(Data)\n\n    fn area(value: Self) -> i32 = return value.side\nfn show(value: Self) = _ = value" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Shape(type T)\n\n    fn area(value: T) -> i32\nstruct Data\n    side: i32\ninstance Shape(Data)\n\n    fn area(value: Data) -> i32 = return value.side\nfn show(value: Self) = _ = value" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
@@ -15585,7 +15455,7 @@ test "resolveName: rejects Self in a default of a typeclass that an instance use
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Shape(type T)\n\n    fn area(value: T) -> i32\n    fn copy(value: T, type U) -> T\n        const copied: Self = value\n        return copied\nstruct Data\n    side: i32\ninstance Shape(Data)\n\n    fn area(value: Self) -> i32 = return value.side\nfn use(value: Data) -> Data = return Shape::copy(value, u8)\nfn main()\n    const data = use(Data{ side = 1 })\n    _ = data.side" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "typeclass Shape(type T)\n\n    fn area(value: T) -> i32\n    fn copy(value: T, type U) -> T\n        const copied: Self = value\n        return copied\nstruct Data\n    side: i32\ninstance Shape(Data)\n\n    fn area(value: Data) -> i32 = return value.side\nfn use(value: Data) -> Data = return Shape::copy(value, u8)\nfn main()\n    const data = use(Data{ side = 1 })\n    _ = data.side" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -17703,6 +17573,8 @@ test "resolveImport: refuses a public import of a private declaration with or wi
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const cases = [_]struct { source: []const u8, row: usize, message: []const u8 }{
+        .{ .source = "public import things::private::Slot as Entry\n", .row = 1, .message = "`Slot` is private to `things` and cannot be publicly imported" },
+        .{ .source = "public import things::private::Slot::Inner\n", .row = 1, .message = "`Slot` is private to `things` and cannot be publicly imported" },
         .{ .source = "public import things::helper\n", .row = 1, .message = "`helper` is private to `things` and cannot be publicly imported" },
         .{ .source = "public import things::private::helper\n", .row = 1, .message = "`helper` is private to `things` and cannot be publicly imported" },
         .{ .source = "private fn hidden() -> u8 = 1\n\nfn open() -> u8 = hidden()\n\npublic import gallery::hidden as visible\n", .row = 5, .message = "`hidden` is private to `gallery` and cannot be publicly imported" },
@@ -17715,7 +17587,7 @@ test "resolveImport: refuses a public import of a private declaration with or wi
             &.{ ".zig-cache", "tmp", &program_directory.sub_path },
         );
         var loader = @import("loader.zig").Loader.init(program_path, program_path);
-        try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private fn helper() -> u8 = 1\n\nfn open() -> u8 = helper()\n" });
+        try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "private struct Slot\n    struct Inner\n\nprivate fn helper() -> u8 = 1\n\nfn open() -> u8 = helper()\n" });
         try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "gallery.mn", .data = case.source });
         try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import gallery\nimport things\n" });
         try loader.loadMainModule(&arena, std.testing.io, "main");
@@ -18287,6 +18159,98 @@ test "resolveExternalSignature: rejects a struct that is not external in an arra
     try std.testing.expectEqual(token.Location{ .row = 3, .column = 23 }, name_resolver.failure.?.location.?);
 }
 
+test "resolveExternalSignature: rejects internal structs inside values and callback signatures" {
+    const declarations = [_][]const u8{
+        "external fn take(value: ?Internal)",
+        "external fn take(value: ?*[]Internal)",
+        "external fn take(value: [u8, Internal])",
+        "external fn take(value: Envelope)",
+        "external fn read -> Failure!Internal",
+        "external fn read -> DetailedFailure!u8",
+        "external fn run(callback: *fn(u8, *Internal))",
+        "external fn run(callback: *fn() -> *Internal)",
+        "external fn read -> ?*fn() -> [u8, ?Internal]",
+    };
+    for (declarations) |declaration| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var program_directory = std.testing.tmpDir(.{});
+        defer program_directory.cleanup();
+        const program_path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &program_directory.sub_path });
+        var loader = @import("loader.zig").Loader.init(program_path, program_path);
+        const definitions =
+            \\struct Internal
+            \\    value: u8
+            \\enum Envelope
+            \\    Next: *Envelope
+            \\    Data: Internal
+            \\error Failure
+            \\    Missing
+            \\error DetailedFailure
+            \\    Invalid: Internal
+        ;
+        const source = try std.mem.join(arena.allocator(), "\n", &.{ definitions, declaration });
+        try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = source });
+        try loader.loadMainModule(&arena, std.testing.io, "main");
+        var type_registry: types.Registry = .{};
+        var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+        try std.testing.expectError(error.InternalStructInExternalFunction, analyzer.analyze());
+        try std.testing.expectEqual(10, analyzer.failure.?.location.?.row);
+    }
+}
+
+test "resolveExternalSignature: checks all enum cases after resolving a length inside the enum" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &program_directory.sub_path });
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    const source =
+        \\fn count -> usize = 2
+        \\struct Internal
+        \\    value: u8
+        \\enum Envelope
+        \\    Bytes: [count()]u8
+        \\    Data: Internal
+        \\external fn take(value: Envelope)
+    ;
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = source });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+
+    try std.testing.expectError(error.InternalStructInExternalFunction, analyzer.analyze());
+    try std.testing.expectEqual(7, analyzer.failure.?.location.?.row);
+}
+
+test "resolveExternalSignature: follows recursive enums and zero-sized inline fields but stops at external structs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &program_directory.sub_path });
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    const source =
+        \\struct Internal
+        \\    value: u8
+        \\external struct Handle
+        \\    target: *Internal
+        \\inline struct Empty
+        \\    bytes: [0]u8
+        \\enum Chain
+        \\    Next: *Chain
+        \\    End: Handle
+        \\external fn take(chain: Chain, empty: Empty, callback: *fn(Handle) -> *Chain) -> Handle
+    ;
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = source });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+    try name_resolver.resolve();
+}
+
 test "resolveExternalSignature: accepts external structs and other types" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -18447,7 +18411,21 @@ test "expectExternalFields: accepts numbers, bool, pointers, optional pointers, 
     try std.testing.expectEqual(8, outer.fields.len);
 }
 
-test "expectExternalFields: rejects a slice field" {
+test "expectExternalFields: accepts writable and read-only slices, arrays of slices and inline structs over slices" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &program_directory.sub_path });
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "external struct Record\n    buffer: *[]u8\n    name: const(*[]u8)\n    rows: [2]*[]u16\n    title: Text\ninline struct Text\n    private bytes: const(*[]u8)\nfn use(record: Record) = _ = record" });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
+    try name_resolver.resolve();
+}
+
+test "expectExternalFields: rejects an optional slice field" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -18457,7 +18435,7 @@ test "expectExternalFields: rejects a slice field" {
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "external struct Text\n    bytes: const(*[]u8)\nfn use(text: Text) = _ = text" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "external struct Text\n    bytes: ?const(*[]u8)\nfn use(text: Text) = _ = text" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
@@ -18545,7 +18523,7 @@ test "expectDeferredExternalFields: accepts an inline struct resolved first whos
     try std.testing.expect(record.fields[0].type.@"struct".@"inline");
 }
 
-test "failExternalField: rejects an inline struct over a slice and names it with its field's type" {
+test "failExternalField: rejects an inline struct over an optional slice and names it with its field's type" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
@@ -18555,14 +18533,14 @@ test "failExternalField: rejects an inline struct over a slice and names it with
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "inline struct Text\n    bytes: const(*[]u8)\nexternal struct Record\n    texts: [2]Text\nfn use(record: Record) = _ = record" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "inline struct Text\n    bytes: ?const(*[]u8)\nexternal struct Record\n    texts: [2]Text\nfn use(record: Record) = _ = record" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var name_resolver = NameResolver.init(&arena, std.testing.io, &loader, &type_registry);
 
     try std.testing.expectError(error.NotExternalField, name_resolver.resolve());
     try std.testing.expectEqual(token.Location{ .row = 4, .column = 12 }, name_resolver.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Text` is an inline struct over `const(*[]u8)`, and an external struct's fields must be numbers, bool, pointers, optional pointers, function pointers, arrays of these or external structs", name_resolver.failure.?.message);
+    try std.testing.expectEqualStrings("`Text` is an inline struct over `?const(*[]u8)`, and each field of an external struct must have a defined external layout", name_resolver.failure.?.message);
 }
 
 test "expectNotHeldByItself: rejects an inline struct that points to itself through an optional" {
@@ -19214,45 +19192,40 @@ test "expectReachableFunction: allows a private function of a struct without a n
     _ = try analyzer.analyze();
 }
 
-test "expectReachableTypeclassFunction: rejects a private function of a typeclass of another module reached by path" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var program_directory = std.testing.tmpDir(.{});
-    defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
-    var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "typeclass Shape(type T)\n\n    private fn area(value: T) -> u8\n    fn name(value: T) -> u8\n\n\ninstance Shape(u8)\n\n    fn area(value: u8) -> u8 = value\n    fn name(value: u8) -> u8 = value\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things::Shape\n\nfn main\n    _ = Shape::area(1u8)\n" });
-    try loader.loadMainModule(&arena, std.testing.io, "main");
-    var type_registry: types.Registry = .{};
-    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    try std.testing.expectError(error.PrivateDeclaration, analyzer.analyze());
-    try std.testing.expectEqualDeep(@as(ast.Path, &.{"main"}), analyzer.failure.?.module.?);
-    try std.testing.expectEqual(token.Location{ .row = 4, .column = 9 }, analyzer.failure.?.location.?);
-    try std.testing.expectEqualStrings("`Shape::area` is private to `things`; write `Shape::private::area` to use it anyway", analyzer.failure.?.message);
+test "expectReachable: private applies to the typeclass name" {
+    try expectTypeclassPrivacy("import things::Shape\nfn main = _ = Shape::area(1u8)", error.PrivateDeclaration);
+    try expectTypeclassPrivacy("import things::private::Shape\nfn main = _ = Shape::area(1u8) + Shape(u8)::area(2)", null);
 }
 
-test "expectReachableTypeclassFunction: allows a private function of a typeclass of another module after private" {
+test "expectNotCrossed: rejects private before a typeclass function" {
+    try expectTypeclassPrivacy("import things::private::Shape\nfn main = _ = Shape::private::area(1u8)", error.NeedlessPrivate);
+    try expectTypeclassPrivacy("import things::private::Shape\nfn main = _ = Shape(u8)::private::area(1)", error.NeedlessPrivate);
+}
+
+fn expectTypeclassPrivacy(source: []const u8, expected: ?NameError) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var program_directory = std.testing.tmpDir(.{});
     defer program_directory.cleanup();
-    const program_path = try std.fs.path.join(
-        arena.allocator(),
-        &.{ ".zig-cache", "tmp", &program_directory.sub_path },
-    );
+    const program_path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &program_directory.sub_path });
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = "typeclass Shape(type T)\n\n    private fn area(value: T) -> u8\n    fn name(value: T) -> u8\n\n\ninstance Shape(u8)\n\n    fn area(value: u8) -> u8 = value\n    fn name(value: u8) -> u8 = value\n" });
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import things::Shape\n\nfn main\n    _ = Shape::private::area(1u8) + Shape(u8)::private::area(2)\n" });
+    const declarations =
+        \\private typeclass Shape(type T)
+        \\    fn area(value: T) -> u8
+        \\
+        \\instance Shape(u8)
+        \\    fn area(value: u8) -> u8 = value
+    ;
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "things.mn", .data = declarations });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = source });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
-
-    _ = try analyzer.analyze();
+    if (expected) |failure| {
+        try std.testing.expectError(failure, analyzer.analyze());
+    } else {
+        _ = try analyzer.analyze();
+    }
 }
 
 test "isRefused: rejects private before a name that is not private" {

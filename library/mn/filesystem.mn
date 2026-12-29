@@ -53,7 +53,7 @@ error Error
 struct File
     private descriptor: i32
 
-    fn open(path: Path, options: Options = {}) -> Error!Self
+    fn open(path: Path, options: Options) -> Error!Self
         var name: [maximum_path_length]u8 = undefined
         const descriptor = mn_runtime_filesystem_open(try fill_name(path, &name), find_mode_code(options.mode))
         if (descriptor < 0) return find_error(descriptor)
@@ -83,9 +83,9 @@ struct File
 
 
 private fn fill_name(path: Path, buffer: *[]u8) -> Error!const(*[]u8)
-    const length = path.bytes.length
+    const length = path.private.bytes.length
     if (length >= buffer.length) return Error::NameTooLong
-    memory::copy(buffer[..length], path.bytes)
+    memory::copy(buffer[..length], path.private.bytes)
     buffer[length] = 0
     return buffer[..length + 1]
 
@@ -119,16 +119,16 @@ fn find_descriptor_error(code: isize) -> Error = match code
 
 instance stream::Reader(File)
 
-    fn read(file: const(*Self), buffer: *[]u8) -> !usize
-        const count = mn_runtime_io_read(file.descriptor, buffer)
+    fn read(file: const(*File), buffer: *[]u8) -> !usize
+        const count = mn_runtime_io_read(file.private.descriptor, buffer)
         if (count < 0) return find_descriptor_error(count)
         return mn::convert(usize, count)
 
 
 instance stream::Writer(File)
 
-    fn write(file: const(*Self), bytes: const(*[]u8)) -> !void
-        const code = mn_runtime_io_write(file.descriptor, bytes)
+    fn write(file: const(*File), bytes: const(*[]u8)) -> !void
+        const code = mn_runtime_io_write(file.private.descriptor, bytes)
         if (code < 0) return find_descriptor_error(code)
 
 
@@ -147,7 +147,7 @@ struct Directory
         const status = mn_runtime_filesystem_next_entry(self.handle, &entry)
         if (status < 0) return find_descriptor_error(mn::convert(isize, status))
         if (status == 0) return null
-        return { name = entry.name[0..entry.length], kind = find_kind(entry.kind) }
+        return mn::some({ name = entry.name[0..entry.length], kind = find_kind(entry.kind) })
 
 
     fn close(self: *Self) = mn_runtime_filesystem_close_directory(self.handle)
@@ -218,63 +218,63 @@ inline struct Path
 
 instance Hash(Path)
 
-    fn hash(path: const(*Self)) -> u64 = hash::splitmix64(hash::fnv1a64(path.bytes))
+    fn hash(path: const(*Path)) -> u64 = hash::splitmix64(hash::fnv1a64(path.private.bytes))
 
 
 instance Equal(Path)
 
-    fn equal(one: const(*Self), two: const(*Self)) -> bool = Equal::equal(&one.bytes, &two.bytes)
+    fn equal(one: const(*Path), two: const(*Path)) -> bool = Equal::equal(&one.private.bytes, &two.private.bytes)
 
 
 instance Clone(Path)
 
-    fn clone(path: const(*Self)) -> memory::Error!Self = { bytes = try path.bytes.clone() }
+    fn clone(path: const(*Path)) -> memory::Error!Path = { private.bytes = try path.private.bytes.clone() }
 
 
 instance Deinit(Path)
 
-    fn deinit(path: *Self) = memory::free(path.bytes)
+    fn deinit(path: *Path) = memory::free(path.private.bytes)
 
 
 instance To(const(*[]u8), Path)
 
-    fn to(text: Self, type U) -> !U = build_path(text)
+    fn to(text: const(*[]u8), type U) -> !U = build_path(text)
 
 
 instance To(Path, *[]u8)
 
-    fn to(path: Self, type U) -> !U
-        const text = try memory::allocate(u8, path.bytes.length)
-        memory::copy(text, path.bytes)
+    fn to(path: Path, type U) -> !U
+        const text = try memory::allocate(u8, path.private.bytes.length)
+        memory::copy(text, path.private.bytes)
         return text
 
 
 instance View(const(*[]u8), Path)
 
-    fn view_as(text: Self, type U) -> U = { bytes = text }
+    fn view_as(text: const(*[]u8), type U) -> U = { private.bytes = text }
 
 
 instance View(Path, const(*[]u8))
 
-    fn view_as(path: Self, type U) -> U = path.bytes
+    fn view_as(path: Path, type U) -> U = path.private.bytes
 
 
 instance(type E: Encoder) Encode(Path, E)
 
-    fn encode(path: const(*Self), encoder: *E) -> !void = encoder.byte_slice(path.bytes)
+    fn encode(path: const(*Path), encoder: *E) -> !void = encoder.byte_slice(path.private.bytes)
 
 
 instance(type D: Decoder) Decode(Path, D)
 
-    fn decode(decoder: *D) -> !Self
+    fn decode(decoder: *D) -> !Path
         const bytes = try decoder.byte_slice()
-        return { bytes = bytes }
+        return { private.bytes = bytes }
 
 
 private fn build_path(bytes: const(*[]u8)) -> memory::Error!Path
     const copied = try memory::allocate(u8, bytes.length)
     memory::copy(copied, bytes)
-    return { bytes = copied }
+    return { private.bytes = copied }
 
 
 private fn find_parent_length(bytes: const(*[]u8)) -> usize
@@ -311,7 +311,7 @@ fn exists(path: Path) -> Error!bool = match metadata(path)
 
 
 fn read(path: Path) -> !*[]u8
-    var file = try File::open(path)
+    var file = try File::open(path, {})
     defer file.close()
     const size = try file.size()
     var bytes = try memory::allocate(u8, size)
@@ -336,11 +336,11 @@ fn write(path: Path, bytes: const(*[]u8)) -> !void
     try file.write(bytes)
 
 
-fn create_directory(path: Path, options: CreateDirectoryOptions = {}) -> Error!void
+fn create_directory(path: Path, options: CreateDirectoryOptions) -> Error!void
     var name: [maximum_path_length]u8 = undefined
     const filled = try fill_name(path, &name)
     if options.create_ancestors
-        for index in 0..path.bytes.length
+        for index in 0..path.private.bytes.length
             if index > 0 and name[index] == separator and name[index - 1] != separator
                 name[index] = 0
                 const created = create_single_directory(name[..index + 1])
@@ -370,7 +370,7 @@ private fn is_directory(name: const(*[]u8)) -> bool
     return code == 0 and find_kind(kind) == File::Kind::Directory
 
 
-fn move(from: Path, to: Path, options: MoveOptions = {}) -> Error!void
+fn move(from: Path, to: Path, options: MoveOptions) -> Error!void
     var from_name: [maximum_path_length]u8 = undefined
     var to_name: [maximum_path_length]u8 = undefined
     const code = mn_runtime_filesystem_move(try fill_name(from, &from_name), try fill_name(to, &to_name), options.overwrite)

@@ -18,7 +18,7 @@ typeclass Writer(type W)
 
 instance Reader(SliceIterator(const(*[]u8)))
 
-    fn read(source: *Self, buffer: *[]u8) -> !usize
+    fn read(source: *SliceIterator(const(*[]u8)), buffer: *[]u8) -> !usize
         var count = source.remaining.length
         if (buffer.length < count) count = buffer.length
         memory::copy(buffer[..count], source.remaining[..count])
@@ -28,7 +28,7 @@ instance Reader(SliceIterator(const(*[]u8)))
 
 instance Reader(SliceIterator(*[]u8))
 
-    fn read(source: *Self, buffer: *[]u8) -> !usize
+    fn read(source: *SliceIterator(*[]u8), buffer: *[]u8) -> !usize
         var count = source.remaining.length
         if (buffer.length < count) count = buffer.length
         memory::copy(buffer[..count], source.remaining[..count])
@@ -43,7 +43,13 @@ fn BufferedReader(type R: Reader) -> type
         private start: usize
         private end: usize
 
-        fn init(reader: *R, buffer: *[]u8) -> Self = { reader = reader, buffer = buffer, start = 0, end = 0 }
+        fn init(reader: *R, buffer: *[]u8) -> Self
+            return {
+                reader = reader,
+                buffer = buffer,
+                start = 0,
+                end = 0,
+            }
 
 
         fn read_line(self: *Self) -> !const(*[]u8)
@@ -70,16 +76,16 @@ fn BufferedReader(type R: Reader) -> type
 
 instance(type R: Reader) Reader(BufferedReader(R))
 
-    fn read(self: *Self, destination: *[]u8) -> !usize
+    fn read(self: *BufferedReader(R), destination: *[]u8) -> !usize
         if (destination.length == 0) return 0
-        if self.start == self.end
-            if (destination.length >= self.buffer.length) return Reader::read(self.reader, destination)
-            const filled = try Reader::read(self.reader, self.buffer)
+        if self.private.start == self.private.end
+            if (destination.length >= self.private.buffer.length) return Reader::read(self.private.reader, destination)
+            const filled = try Reader::read(self.private.reader, self.private.buffer)
             if (filled == 0) return 0
-            self.start = 0
-            self.end = filled
-        var count = self.end - self.start
+            self.private.start = 0
+            self.private.end = filled
+        var count = self.private.end - self.private.start
         if (destination.length < count) count = destination.length
-        memory::copy(destination[..count], self.buffer[self.start..self.start + count])
-        self.start += count
+        memory::copy(destination[..count], self.private.buffer[self.private.start..self.private.start + count])
+        self.private.start += count
         return count

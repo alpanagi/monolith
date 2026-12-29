@@ -36,7 +36,7 @@ fn is_whitespace(byte: u8) -> bool = match byte
 fn has_prefix(bytes: const(*[]u8), prefix: const(*[]u8)) -> bool = prefix.length <= bytes.length and memory::equal(bytes[..prefix.length], prefix)
 
 
-fn split(bytes: const(*[]u8), separator: const(*[]u8)) -> SplitIterator = { remaining = bytes, separator = separator }
+fn split(bytes: const(*[]u8), separator: const(*[]u8)) -> SplitIterator = { private.remaining = mn::some(bytes), private.separator = separator }
 
 
 struct SplitIterator
@@ -46,14 +46,14 @@ struct SplitIterator
 
 instance Iterator(SplitIterator, const(*[]u8))
 
-    fn next(iterator: *Self) -> ?const(*[]u8)
-        const remaining = iterator.remaining orelse return null
+    fn next(iterator: *SplitIterator) -> ?const(*[]u8)
+        const remaining = iterator.private.remaining orelse return null
         for index in 0..remaining.length
-            if has_prefix(remaining[index..], iterator.separator)
-                iterator.remaining = remaining[index + iterator.separator.length..]
-                return remaining[..index]
-        iterator.remaining = null
-        return remaining
+            if has_prefix(remaining[index..], iterator.private.separator)
+                iterator.private.remaining = mn::some(remaining[index + iterator.private.separator.length..])
+                return mn::some(remaining[..index])
+        iterator.private.remaining = null
+        return mn::some(remaining)
 
 
 error Error
@@ -63,7 +63,7 @@ error Error
 
 typeclass Parser(type T, type U, type O)
 
-    fn parse_as(text: T, type U, options: O = {}) -> !U
+    fn parse_as(text: T, type U, options: O) -> !U
 
 
 struct IntegerOptions
@@ -125,87 +125,87 @@ enum BytesBase
 
 instance Parser(const(*[]u8), i8, IntegerOptions)
 
-    fn parse_as(text: Self, type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
+    fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), i16, IntegerOptions)
 
-    fn parse_as(text: Self, type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
+    fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), i32, IntegerOptions)
 
-    fn parse_as(text: Self, type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
+    fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), i64, IntegerOptions)
 
-    fn parse_as(text: Self, type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
+    fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), i128, IntegerOptions)
 
-    fn parse_as(text: Self, type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
+    fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), isize, IntegerOptions)
 
-    fn parse_as(text: Self, type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
+    fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), u8, IntegerOptions)
 
-    fn parse_as(text: Self, type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
+    fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), u16, IntegerOptions)
 
-    fn parse_as(text: Self, type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
+    fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), u32, IntegerOptions)
 
-    fn parse_as(text: Self, type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
+    fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), u64, IntegerOptions)
 
-    fn parse_as(text: Self, type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
+    fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), u128, IntegerOptions)
 
-    fn parse_as(text: Self, type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
+    fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), usize, IntegerOptions)
 
-    fn parse_as(text: Self, type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
+    fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), f16, [])
 
-    fn parse_as(text: Self, type U, _: []) -> !U = parse_float(U, text)
+    fn parse_as(text: const(*[]u8), type U, _: []) -> !U = parse_float(U, text)
 
 
 instance Parser(const(*[]u8), f32, [])
 
-    fn parse_as(text: Self, type U, _: []) -> !U = parse_float(U, text)
+    fn parse_as(text: const(*[]u8), type U, _: []) -> !U = parse_float(U, text)
 
 
 instance Parser(const(*[]u8), f64, [])
 
-    fn parse_as(text: Self, type U, _: []) -> !U = parse_float(U, text)
+    fn parse_as(text: const(*[]u8), type U, _: []) -> !U = parse_float(U, text)
 
 
 instance Parser(const(*[]u8), f128, [])
 
-    fn parse_as(text: Self, type U, _: []) -> !U = parse_float(U, text)
+    fn parse_as(text: const(*[]u8), type U, _: []) -> !U = parse_float(U, text)
 
 
 instance Parser(const(*[]u8), *[]u8, BytesOptions)
 
-    fn parse_as(text: Self, type U, options: BytesOptions) -> !U
+    fn parse_as(text: const(*[]u8), type U, options: BytesOptions) -> !U
         if options.base as base
             return parse_bytes(text, base)
         const bytes = try memory::allocate(u8, text.length)
@@ -497,9 +497,9 @@ private fn find_digits(text: const(*[]u8), base: Base) -> [const(*[]u8), u8]
 
 
 private fn find_prefix_radix(letter: u8) -> ?u8 = match letter
-    case ('x') 16
-    case ('o') 8
-    case ('b') 2
+    case ('x') mn::some(16)
+    case ('o') mn::some(8)
+    case ('b') mn::some(2)
     else null
 
 
@@ -552,12 +552,12 @@ private fn parse_bytes(text: const(*[]u8), base: BytesBase) -> (Error || memory:
 
 
 private fn find_bytes_radix(base: BytesBase) -> ?u8 = match base
-    case (Base2) 2
-    case (Base4) 4
-    case (Base8) 8
-    case (Base16) 16
-    case (Base32) 32
-    case (Base64) 64
+    case (Base2) mn::some(2)
+    case (Base4) mn::some(4)
+    case (Base8) mn::some(8)
+    case (Base16) mn::some(16)
+    case (Base32) mn::some(32)
+    case (Base64) mn::some(64)
     case (Prefixed) null
 
 
@@ -601,18 +601,18 @@ private fn find_width(radix: u8) -> usize
 
 
 private fn find_base64_value(digit: u8) -> ?u8
-    if (digit >= 'A' and digit <= 'Z') return digit - 'A'
-    if (digit >= 'a' and digit <= 'z') return digit - 'a' + 26
-    if (digit >= '0' and digit <= '9') return digit - '0' + 52
-    if (digit == '+') return 62
-    if (digit == '/') return 63
+    if (digit >= 'A' and digit <= 'Z') return mn::some(digit - 'A')
+    if (digit >= 'a' and digit <= 'z') return mn::some(digit - 'a' + 26)
+    if (digit >= '0' and digit <= '9') return mn::some(digit - '0' + 52)
+    if (digit == '+') return mn::some(62)
+    if (digit == '/') return mn::some(63)
     return null
 
 
 private fn find_value(digit: u8) -> ?u8
-    if (digit >= '0' and digit <= '9') return digit - '0'
-    if (digit >= 'a' and digit <= 'z') return digit - 'a' + 10
-    if (digit >= 'A' and digit <= 'Z') return digit - 'A' + 10
+    if (digit >= '0' and digit <= '9') return mn::some(digit - '0')
+    if (digit >= 'a' and digit <= 'z') return mn::some(digit - 'a' + 10)
+    if (digit >= 'A' and digit <= 'Z') return mn::some(digit - 'A' + 10)
     return null
 
 

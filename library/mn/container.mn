@@ -19,7 +19,11 @@ fn ArrayList(type T) -> type
         private storage: *[]T
         private count: usize
 
-        fn init -> Self = { storage = {}, count = 0 }
+        fn init -> Self
+            return {
+                storage = {},
+                count = 0,
+            }
 
 
         fn length(self: const(*Self)) -> usize = self.count
@@ -41,7 +45,7 @@ fn ArrayList(type T) -> type
         fn pop(self: *Self) -> ?T
             if (self.count == 0) return null
             self.count -= 1
-            return self.storage[self.count]
+            return mn::some(self.storage[self.count])
 
 
         fn shift_remove(self: *Self, index: usize) -> T
@@ -77,53 +81,53 @@ fn ArrayList(type T) -> type
 
 instance(type E) Deinit(ArrayList(E))
 
-    fn deinit(list: *Self) = memory::free(list.storage)
+    fn deinit(list: *ArrayList(E)) = memory::free(list.private.storage)
 
 
 instance(type E) ToOwned(ArrayList(E), *[]E)
 
-    fn to_owned(list: *Self) -> !*[]E
-        const length = list.count
+    fn to_owned(list: *ArrayList(E)) -> !*[]E
+        const length = list.private.count
         if length == 0
-            memory::free(list.storage)
+            memory::free(list.private.storage)
             return {}
-        if (length < list.storage.length) try shrink(E, &list.storage, length)
-        return list.storage
+        if (length < list.private.storage.length) try shrink(E, &list.private.storage, length)
+        return list.private.storage
 
 
 instance(type T) View(const(*ArrayList(T)), const(*[]T))
 
-    fn view_as(list: Self, type U) -> U = list.storage[0..list.count]
+    fn view_as(list: const(*ArrayList(T)), type U) -> U = list.private.storage[0..list.private.count]
 
 
 instance(type T) View(*ArrayList(T), *[]T)
 
-    fn view_as(list: Self, type U) -> U = list.storage[0..list.count]
+    fn view_as(list: *ArrayList(T), type U) -> U = list.private.storage[0..list.private.count]
 
 
 instance stream::Writer(ArrayList(u8))
 
-    fn write(list: *Self, bytes: const(*[]u8)) -> !void
+    fn write(list: *ArrayList(u8), bytes: const(*[]u8)) -> !void
         try list.append_slice(bytes)
 
 
-instance(type A: Encode(_, E), type E: Encoder) Encode(ArrayList(A), E)
+instance(type A: Encode(A, E), type E: Encoder) Encode(ArrayList(A), E)
 
-    fn encode(list: const(*Self), encoder: *E) -> !void
+    fn encode(list: const(*ArrayList(A)), encoder: *E) -> !void
         try encoder.begin_sequence()
         for *element in list.view_as(const(*[]A))
             try encoder.encode(element)
         try encoder.end_sequence()
 
 
-instance(type A: Decode(_, D) and Deinit, type D: Decoder) Decode(ArrayList(A), D)
+instance(type A: Decode(A, D) and Deinit, type D: Decoder) Decode(ArrayList(A), D)
 
-    fn decode(decoder: *D) -> !Self
+    fn decode(decoder: *D) -> !ArrayList(A)
         try decoder.sequence()
-        var list = Self::init()
+        var list = ArrayList(A)::init()
         errdefer drain_list(A, &list)
         while !try decoder.has_sequence_ended()
-            var element = try decoder.decode(A)
+            var element = try Decoder::decode(decoder, A)
             errdefer element.deinit()
             try list.append(element)
         return list
@@ -142,7 +146,13 @@ fn HashMap(type K: Hash, type V) -> type
         private table: *[]usize
         private count: usize
 
-        fn init -> Self = { key_storage = {}, value_storage = {}, table = {}, count = 0 }
+        fn init -> Self
+            return {
+                key_storage = {},
+                value_storage = {},
+                table = {},
+                count = 0,
+            }
 
 
         fn length(self: const(*Self)) -> usize = self.count
@@ -150,7 +160,7 @@ fn HashMap(type K: Hash, type V) -> type
 
         fn put(self: *Self, key: K, value: V) -> memory::Error!?V
             if find_table_slot(self.table, self.key_storage, &key) as slot
-                return memory::replace(&self.value_storage[self.table[slot] - 1], value)
+                return mn::some(memory::replace(&self.value_storage[self.table[slot] - 1], value))
             if (self.count == self.key_storage.length) try self.grow()
             self.key_storage[self.count] = key
             self.value_storage[self.count] = value
@@ -172,7 +182,7 @@ fn HashMap(type K: Hash, type V) -> type
 
         fn get(self: const(*Self), key: const(*K)) -> ?*V
             const slot = find_table_slot(self.table, self.key_storage, key) orelse return null
-            return &self.value_storage[self.table[slot] - 1]
+            return mn::some(&self.value_storage[self.table[slot] - 1])
 
 
         fn contains(self: const(*Self), key: const(*K)) -> bool = find_table_slot(self.table, self.key_storage, key) != null
@@ -189,7 +199,7 @@ fn HashMap(type K: Hash, type V) -> type
                 self.key_storage[position] = self.key_storage[last]
                 self.value_storage[position] = self.value_storage[last]
             self.count = last
-            return removed
+            return mn::some(removed)
 
 
         fn pop(self: *Self) -> ?[K, V]
@@ -199,7 +209,7 @@ fn HashMap(type K: Hash, type V) -> type
             const removed: [K, V] = { self.key_storage[last], self.value_storage[last] }
             remove_table_slot(self.table, self.key_storage, slot)
             self.count = last
-            return removed
+            return mn::some(removed)
 
 
         fn keys(self: const(*Self)) -> const(*[]K) = self.key_storage[0..self.count]
@@ -243,15 +253,15 @@ fn HashMap(type K: Hash, type V) -> type
 
 instance(type K: Hash, type V) Deinit(HashMap(K, V))
 
-    fn deinit(map: *Self)
-        memory::free(map.key_storage)
-        memory::free(map.value_storage)
-        memory::free(map.table)
+    fn deinit(map: *HashMap(K, V))
+        memory::free(map.private.key_storage)
+        memory::free(map.private.value_storage)
+        memory::free(map.private.table)
 
 
-instance(type K: Hash and Encode(_, E), type V: Encode(_, E), type E: Encoder) Encode(HashMap(K, V), E)
+instance(type K: Hash and Encode(K, E), type V: Encode(V, E), type E: Encoder) Encode(HashMap(K, V), E)
 
-    fn encode(map: const(*Self), encoder: *E) -> !void
+    fn encode(map: const(*HashMap(K, V)), encoder: *E) -> !void
         try encoder.begin_map()
         for { *key, *value } in map.iterator()
             try encoder.encode(key)
@@ -259,16 +269,16 @@ instance(type K: Hash and Encode(_, E), type V: Encode(_, E), type E: Encoder) E
         try encoder.end_map()
 
 
-instance(type K: Hash and Decode(_, D) and Deinit, type V: Decode(_, D) and Deinit, type D: Decoder) Decode(HashMap(K, V), D)
+instance(type K: Hash and Decode(K, D) and Deinit, type V: Decode(V, D) and Deinit, type D: Decoder) Decode(HashMap(K, V), D)
 
-    fn decode(decoder: *D) -> !Self
+    fn decode(decoder: *D) -> !HashMap(K, V)
         try decoder.map()
-        var map = Self::init()
+        var map = HashMap(K, V)::init()
         errdefer drain_map(K, V, &map)
         while !try decoder.has_map_ended()
-            var key = try decoder.decode(K)
+            var key = try Decoder::decode(decoder, K)
             errdefer key.deinit()
-            var value = try decoder.decode(V)
+            var value = try Decoder::decode(decoder, V)
             errdefer value.deinit()
             const slot = try map.get_or_put(&key)
             if (slot.found) return codec::Error::Malformed
@@ -290,14 +300,19 @@ fn HashSet(type T: Hash) -> type
         private table: *[]usize
         private count: usize
 
-        fn init -> Self = { value_storage = {}, table = {}, count = 0 }
+        fn init -> Self
+            return {
+                value_storage = {},
+                table = {},
+                count = 0,
+            }
 
 
         fn length(self: const(*Self)) -> usize = self.count
 
 
         fn insert(self: *Self, value: T) -> memory::Error!?T
-            if (self.contains(&value)) return value
+            if (self.contains(&value)) return mn::some(value)
             if (self.count == self.value_storage.length) try self.grow()
             self.value_storage[self.count] = value
             self.count += 1
@@ -318,7 +333,7 @@ fn HashSet(type T: Hash) -> type
                 self.table[find_position_table_slot(self.table, self.value_storage, last)] = position + 1
                 self.value_storage[position] = self.value_storage[last]
             self.count = last
-            return removed
+            return mn::some(removed)
 
 
         fn pop(self: *Self) -> ?T
@@ -328,7 +343,7 @@ fn HashSet(type T: Hash) -> type
             const removed = self.value_storage[last]
             remove_table_slot(self.table, self.value_storage, slot)
             self.count = last
-            return removed
+            return mn::some(removed)
 
 
         fn values(self: const(*Self)) -> const(*[]T) = self.value_storage[0..self.count]
@@ -358,41 +373,41 @@ fn HashSet(type T: Hash) -> type
 
 instance(type T: Hash) Deinit(HashSet(T))
 
-    fn deinit(set: *Self)
-        memory::free(set.value_storage)
-        memory::free(set.table)
+    fn deinit(set: *HashSet(T))
+        memory::free(set.private.value_storage)
+        memory::free(set.private.table)
 
 
 instance(type T: Hash) ToOwned(HashSet(T), *[]T)
 
-    fn to_owned(set: *Self) -> !*[]T
-        const length = set.count
+    fn to_owned(set: *HashSet(T)) -> !*[]T
+        const length = set.private.count
         if length == 0
-            memory::free(set.table)
-            memory::free(set.value_storage)
+            memory::free(set.private.table)
+            memory::free(set.private.value_storage)
             return {}
-        try shrink(T, &set.value_storage, length)
-        memory::free(set.table)
-        return set.value_storage
+        try shrink(T, &set.private.value_storage, length)
+        memory::free(set.private.table)
+        return set.private.value_storage
 
 
-instance(type T: Hash and Encode(_, E), type E: Encoder) Encode(HashSet(T), E)
+instance(type T: Hash and Encode(T, E), type E: Encoder) Encode(HashSet(T), E)
 
-    fn encode(set: const(*Self), encoder: *E) -> !void
+    fn encode(set: const(*HashSet(T)), encoder: *E) -> !void
         try encoder.begin_sequence()
         for *value in set.values()
             try encoder.encode(value)
         try encoder.end_sequence()
 
 
-instance(type T: Hash and Decode(_, D) and Deinit, type D: Decoder) Decode(HashSet(T), D)
+instance(type T: Hash and Decode(T, D) and Deinit, type D: Decoder) Decode(HashSet(T), D)
 
-    fn decode(decoder: *D) -> !Self
+    fn decode(decoder: *D) -> !HashSet(T)
         try decoder.sequence()
-        var set = Self::init()
+        var set = HashSet(T)::init()
         errdefer drain_set(T, &set)
         while !try decoder.has_sequence_ended()
-            var value = try decoder.decode(T)
+            var value = try Decoder::decode(decoder, T)
             errdefer value.deinit()
             if (set.contains(&value)) return codec::Error::Malformed
             _ = try set.insert(value)
@@ -419,7 +434,7 @@ private fn(type K: Hash) find_table_slot(table: const(*[]usize), keys: const(*[]
     const mask = table.length - 1
     var slot = mn::truncate(usize, Hash::hash(key)) & mask
     while table[slot] != 0
-        if (Equal::equal(&keys[table[slot] - 1], key)) return slot
+        if (Equal::equal(&keys[table[slot] - 1], key)) return mn::some(slot)
         slot = (slot + 1) & mask
     return null
 

@@ -41,7 +41,15 @@ pub const Analyzer = struct {
             self.recordFailure(self.name_resolver.failure orelse self.type_checker.failure);
             return resolve_error;
         };
-        const program: ast.Program = .{ .modules = self.loader.modules.items, .types = self.type_checker.program.types };
+        const exposed_functions = self.name_resolver.resolveExposures() catch |resolve_error| {
+            self.recordFailure(self.name_resolver.failure);
+            return resolve_error;
+        };
+        const program: ast.Program = .{
+            .modules = self.loader.modules.items,
+            .types = self.type_checker.program.types,
+            .exposed_functions = exposed_functions,
+        };
         self.type_checker.program = program;
         self.type_checker.failure = null;
         self.type_checker.check() catch |type_error| {
@@ -100,6 +108,196 @@ pub const CallNote = struct {
 };
 
 pub const AnalyzeError = NameError || LoadError || CheckError || EvaluationError;
+
+test "analyze: rejects an error set as the success type of a result" {
+    const declarations = "error First\n    Missing\nerror Second\n    Invalid\n";
+    const examples = [_]struct { source: []const u8, row: usize, column: usize }{
+        .{ .source = "fn read -> First!First = First::Missing", .row = 5, .column = 18 },
+        .{ .source = "fn read -> First!Second = Second::Invalid", .row = 5, .column = 18 },
+        .{ .source = "error Empty\nconst Response = Empty!Second", .row = 6, .column = 24 },
+        .{ .source = "const Alias = Second\nconst Response = First!Alias", .row = 6, .column = 24 },
+        .{ .source = "const Response = First!(First || Second)", .row = 5, .column = 25 },
+        .{ .source = "const Callback = fn(u8) -> First!Second\nfn run(_: *Callback) = noop", .row = 5, .column = 34 },
+        .{ .source = "struct Record\n    field: ?(First!Second)\nfn run(_: Record) = noop", .row = 6, .column = 20 },
+        .{ .source = "fn read -> !Second = Second::Invalid", .row = 5, .column = 13 },
+        .{ .source = "fn Response(type T) -> type = First!T\nconst Answer = Response(Second)", .row = 5, .column = 37 },
+        .{ .source = "fn copy(type T, value: T) -> First!T = value\nfn run -> !void\n    _ = try copy(Second, Second::Invalid)", .row = 5, .column = 36 },
+        .{ .source = "fn(type T) copy(value: T) -> !T = value\nfn run -> !void\n    _ = try copy(Second::Invalid)", .row = 5, .column = 31 },
+        .{ .source = "typeclass Copy(type T)\n    fn copy(value: T) -> First!T = value\ninstance Copy(Second)", .row = 6, .column = 32 },
+        .{ .source = "typeclass Copy(type T)\n    fn copy(value: T) -> !T = value\ninstance Copy(Second)", .row = 6, .column = 27 },
+        .{ .source = "typeclass Pair(type A, type B)\nfn run(value: Pair(_, First!T), type T) = _ = value\nfn check = run(1u8, Second)", .row = 7, .column = 16 },
+    };
+    for (examples) |example| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var program_directory = std.testing.tmpDir(.{});
+        defer program_directory.cleanup();
+        const program_path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &program_directory.sub_path });
+        var loader = Loader.init(program_path, program_path);
+        const source = try std.mem.concat(arena.allocator(), u8, &.{ declarations, example.source });
+        try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = source });
+        try loader.loadMainModule(&arena, std.testing.io, "main");
+        var type_registry: types.Registry = .{};
+        var analyzer = Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+        try std.testing.expectError(error.ErrorSetAsSuccess, analyzer.analyze());
+        try std.testing.expectEqualStrings("the success type of a result cannot be an error set", analyzer.failure.?.message);
+        try std.testing.expectEqual(token.Location{ .row = example.row, .column = example.column }, analyzer.failure.?.location.?);
+    }
+}
+
+test "analyze: accepts plain error sets and results containing optional error sets" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &program_directory.sub_path });
+    var loader = Loader.init(program_path, program_path);
+    const source =
+        \\error First
+        \\    Missing
+        \\error Second
+        \\    Invalid
+        \\fn read -> Second = Second::Invalid
+        \\fn copy(type T, value: T) -> First!T = value
+        \\fn run -> First!?Second = copy(?Second, some(read()))
+        \\fn check -> First!?First = some(First::Missing)
+        \\fn fail -> First!?First = First::Missing
+    ;
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = source });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+}
+
+test "analyze: leaves conditions on local constants that need the current allocator for runtime" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &program_directory.sub_path });
+    var loader = Loader.init(program_path, "library");
+    const source =
+        \\import mn::memory
+        \\fn main
+        \\    var heap = memory::Heap::init()
+        \\    with &heap
+        \\    const number = memory::create(i32) catch unreachable
+        \\    defer memory::destroy(number)
+        \\    number.* = 1
+        \\    if (number.* != 1) unreachable
+        \\    const other = create_number()
+        \\    defer memory::destroy(other)
+        \\    other.* = 2
+        \\    if (other.* != 2) unreachable
+        \\    if (other.* == 1) unreachable
+        \\    if (twice(2) != 4) unknown()
+        \\fn create_number -> *i32 = memory::create(i32) catch unreachable
+        \\fn twice(value: i32) -> i32 = value * 2
+    ;
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = source });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+    const body = loader.modules.items[0].declarations[1].kind.function_definition.body;
+    try std.testing.expectEqual(null, body[5].kind.@"if".known);
+    try std.testing.expectEqual(null, body[9].kind.@"if".known);
+    try std.testing.expectEqual(null, body[10].kind.@"if".known);
+    try std.testing.expectEqual(false, body[11].kind.@"if".known);
+}
+
+test "analyze: a call in a condition uses the wrapper's allocator parameter" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &program_directory.sub_path });
+    var loader = Loader.init(program_path, "library");
+    const source =
+        \\import mn::memory
+        \\fn check -> bool
+        \\    const number = memory::create(i32) catch unreachable
+        \\    defer memory::destroy(number)
+        \\    number.* = 1
+        \\    return number.* != 1
+        \\fn wrapper
+        \\    if (check()) unreachable
+        \\fn main
+        \\    var heap = memory::Heap::init()
+        \\    with &heap
+        \\    wrapper()
+    ;
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = source });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+    const module = loader.modules.items[0];
+    const call = module.declarations[3].kind.function_definition.body[2].kind.call.kind.call;
+    const wrapper = ast.extractResolution(call.callee).function;
+    const body = ast.findDeclaration(module, wrapper.declaration).kind.function_definition.body;
+    const condition = body[0].kind.@"if".condition.kind.call;
+    try std.testing.expectEqual(1, condition.arguments.len);
+    try std.testing.expectEqual(ast.Resolution{ .parameter = 0 }, condition.arguments[0].value.kind.identifier.resolution.?);
+}
+
+test "analyze: rejects invalid shared library functions and conflicting exposed names" {
+    const cases: []const struct { source: []const u8, function: []const u8 = "first::value", modules: []const []const u8 = &.{}, failure: AnalyzeError } = &.{
+        .{ .source = "private fn value -> i32 = 1", .failure = error.PrivateExposure },
+        .{ .source = "const value = 1", .failure = error.NotAFunction },
+        .{ .source = "external fn value -> i32", .failure = error.NotAFunction },
+        .{ .source = "fn value(type T, number: T) -> T = number", .failure = error.InvalidExposure },
+        .{ .source = "inline fn value -> i32 = 1", .failure = error.InvalidExposure },
+        .{ .source = "struct Data\n    number: i32\nfn value(data: Data) -> i32 = data.number", .failure = error.InternalStructInExternalFunction },
+        .{ .source = "import mn::memory\nfn value -> memory::Error!usize\n    const bytes = try memory::allocate(u8, 2)\n    defer memory::free(bytes)\n    return bytes.length", .failure = error.MissingAllocator },
+        .{ .source = "fn main = noop", .function = "first::main", .failure = error.InvalidExposure },
+        .{ .source = "fn value -> i32 = 2", .modules = &.{"second"}, .failure = error.DuplicateFunction },
+        .{ .source = "external fn value -> i32", .function = "second::value", .modules = &.{"first"}, .failure = error.DuplicateFunction },
+    };
+    for (cases) |example| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var program_directory = std.testing.tmpDir(.{});
+        defer program_directory.cleanup();
+        const program_path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &program_directory.sub_path });
+        var loader = Loader.init(program_path, "library");
+        try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "first.mn", .data = example.source });
+        try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "second.mn", .data = "fn value -> i32 = 1" });
+        try loader.loadLibraryModules(&arena, std.testing.io, &.{example.function}, example.modules);
+        var type_registry: types.Registry = .{};
+        var analyzer = Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+        try std.testing.expectError(example.failure, analyzer.analyze());
+        try std.testing.expect(analyzer.failure != null);
+    }
+}
+
+test "analyze: validates every module tuple constant declaration" {
+    const cases: []const struct { source: []const u8, failure: AnalyzeError } = &.{
+        .{ .source = "const { _, _ } = 1u8", .failure = error.NotTuple },
+        .{ .source = "const { _, _ } = { 1u8, true, 3u8 }", .failure = error.WrongNameCount },
+        .{ .source = "const { item, item } = { 1u8, true }", .failure = error.DuplicateConstant },
+        .{ .source = "const item = 0u8\nconst { _, item } = { 1u8, true }", .failure = error.DuplicateConstant },
+        .{ .source = "const { Self, _ } = { 1u8, true }", .failure = error.ReservedName },
+        .{ .source = "const { *item, _ } = { 1u8, true }", .failure = error.NotAddressable },
+        .{ .source = "const { item, _ } = pair\nconst pair = { item, true }", .failure = error.ConstantRefersToItself },
+        .{ .source = "external fn number() -> u8\nconst { _, _ } = { 1u8, number() }", .failure = error.ExternalCall },
+        .{ .source = "const pair = { 1u8, true }\nconst { *item, _ } = pair\nfn main = item.* = 2", .failure = error.NotWritable },
+    };
+    for (cases) |example| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var program_directory = std.testing.tmpDir(.{});
+        defer program_directory.cleanup();
+        const program_path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &program_directory.sub_path });
+        var loader = Loader.init(program_path, program_path);
+        try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = example.source });
+        try loader.loadMainModule(&arena, std.testing.io, "main");
+        var type_registry: types.Registry = .{};
+        var analyzer = Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+        try std.testing.expectError(example.failure, analyzer.analyze());
+    }
+}
 
 test "collectCallTrace: lists the calls that created nested instances in order" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

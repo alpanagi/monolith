@@ -13,9 +13,23 @@ pub const case_without_known_enum_message = "a leading :: names a case or a func
 pub const Program = struct {
     modules: []Module,
     types: *types.Registry,
+    exposed_functions: []const ExposedFunction = &.{},
+
+    pub fn isExposed(self: Program, function: Resolution.Function) bool {
+        for (self.exposed_functions) |exposed| {
+            if (std.meta.eql(exposed.function, function)) return true;
+        }
+        return false;
+    }
+};
+
+pub const ExposedFunction = struct {
+    name: []const u8,
+    function: Resolution.Function,
 };
 
 pub const Module = struct {
+    source_file: []const u8 = "",
     path: Path = &.{},
     declarations: []Declaration,
     paths: []const Path = &.{},
@@ -94,7 +108,7 @@ pub const Binding = struct {
         type: types.Type,
         constant: Resolution.Constant,
         constructor: types.Constructor,
-        length: types.Variable,
+        compile_time: types.Variable,
         function: Resolution.Function,
         typeclass: Resolution.Typeclass,
         captured: *Captured,
@@ -131,6 +145,7 @@ pub const FunctionSignature = struct {
     parameters: []TypedName,
     return_type: Expression,
     self_parameter: SelfParameter = .none,
+    typeclass_receiver: ?usize = null,
     progress: Progress = .pending,
     @"inline": bool = false,
     inferred_error_set: ?token.Location = null,
@@ -184,6 +199,22 @@ pub const ConstantDeclaration = struct {
     context: bool = false,
     context_used: bool = false,
     called_early: bool = false,
+    tuple: ?TupleConstant = null,
+};
+
+pub const TupleConstant = union(enum) {
+    initializer: Initializer,
+    element: Element,
+
+    pub const Initializer = struct {
+        names: []ElementName,
+        place: ?Value.Pointer = null,
+    };
+
+    pub const Element = struct {
+        initializer: usize,
+        position: usize,
+    };
 };
 
 pub const TupleDeclaration = struct {
@@ -245,7 +276,6 @@ pub const Constraint = struct {
 pub const Requirement = struct {
     typeclass: Resolution.Typeclass,
     arguments: []const types.Argument = &.{},
-    unknown_position: usize = 0,
 };
 
 pub const Default = struct {
@@ -267,7 +297,8 @@ pub const InstanceDeclaration = struct {
 
 pub const InstanceParameter = struct {
     name: []const u8,
-    is_length: bool = false,
+    value_type: ?Expression = null,
+    bound_type: ?types.Type = null,
     requirements: []Expression = &.{},
     resolved_requirements: []Requirement = &.{},
     location: token.Location,
@@ -451,6 +482,7 @@ pub const ExpressionKind = union(enum) {
     composite_literal: CompositeLiteral,
     case_literal: CaseLiteral,
     inferred_type: InferredType,
+    lambda: NestedFunction,
     slice_type: SliceType,
     index: Index,
     slice: Slice,
@@ -474,7 +506,6 @@ pub const CaseLiteral = struct {
     arguments: []Argument = &.{},
     called: bool = false,
     braced: bool = false,
-    with_value: ?*Expression = null,
     expected: ?types.Type = null,
 };
 
@@ -484,12 +515,18 @@ pub const InferredType = struct {
 
 pub const Call = struct {
     callee: Name,
+    pointer_signature: ?*const types.Function = null,
     arguments: []Argument,
     typeclass_arguments: []const types.Argument = &.{},
     @"inline": bool = false,
-    with_value: ?*Expression = null,
     braces: Braces = .none,
     constructor: ?Resolution.Function = null,
+
+    pub fn findField(self: Call) ?*Expression {
+        if (self.callee != .identifier) return null;
+        const resolution = self.callee.identifier.resolution orelse return null;
+        return if (resolution == .field) resolution.field else null;
+    }
 };
 
 pub const Name = union(enum) {
@@ -531,7 +568,6 @@ pub const MethodCall = struct {
     name_location: token.Location,
     crossing: bool = false,
     arguments: []Argument,
-    with_value: ?*Expression = null,
 };
 
 pub const Resolution = union(enum) {
@@ -541,6 +577,7 @@ pub const Resolution = union(enum) {
     constant: Resolution.Constant,
     local: *const Statement,
     element: Resolution.Element,
+    field: *Expression,
     typeclass_function: Resolution.TypeclassFunction,
     typeclass_method: Resolution.TypeclassFunction,
     case: Resolution.Case,
@@ -578,6 +615,8 @@ pub const Resolution = union(enum) {
 };
 
 pub const Builtin = enum {
+    some,
+    panic,
     size,
     alignment,
     convert,
@@ -729,6 +768,8 @@ pub const TypedName = struct {
     type: Expression,
     location: token.Location,
     kind: ParameterKind = .run_time,
+    declared_position: ?usize = null,
+    bound_type: ?types.Type = null,
     requirements: []Expression = &.{},
     resolved_requirements: []Requirement = &.{},
     constraint: ?Resolution.Typeclass = null,
@@ -736,14 +777,6 @@ pub const TypedName = struct {
     unknown_position: usize = 0,
     measured: bool = false,
     hidden: bool = false,
-    default: ?*Expression = null,
-    default_constant: ?Resolution.Constant = null,
-    inherited_default: ?InheritedDefault = null,
-};
-
-pub const InheritedDefault = struct {
-    constant: Resolution.Constant,
-    typeclass: Resolution.Typeclass,
 };
 
 pub fn fillConstraintArguments(
@@ -761,11 +794,9 @@ pub fn fillRequirementArguments(
     allocator: std.mem.Allocator,
     requirement: Requirement,
     value_type: types.Type,
-) std.mem.Allocator.Error![]types.Argument {
+) std.mem.Allocator.Error![]const types.Argument {
     if (requirement.arguments.len == 0) return allocator.dupe(types.Argument, &.{.{ .type = value_type }});
-    const arguments = try allocator.dupe(types.Argument, requirement.arguments);
-    arguments[requirement.unknown_position] = .{ .type = value_type };
-    return arguments;
+    return requirement.arguments;
 }
 
 pub fn decideRequirement(
@@ -775,7 +806,7 @@ pub fn decideRequirement(
     value: types.Argument,
     assigned: []const ?types.Argument,
     scope: types.Scope,
-) std.mem.Allocator.Error!?[]const ?types.Argument {
+) types.ResultError!?[]const ?types.Argument {
     const decided = try decideRequirementArguments(allocator, registry, requirement, value, assigned, scope);
     for (decided) |argument| {
         if (argument == null) return null;
@@ -792,7 +823,7 @@ pub fn decideThroughRequirement(
     value: types.Argument,
     assigned: []?types.Argument,
     scope: types.Scope,
-) std.mem.Allocator.Error!?RequirementDecision {
+) types.ResultError!?RequirementDecision {
     const decided = try decideRequirementArguments(allocator, registry, requirement, value, assigned, scope);
     for (decided) |argument| {
         if (argument == null) break;
@@ -818,8 +849,13 @@ fn substituteInstanceArguments(
     registry: *types.Registry,
     evaluator: ?TypeEvaluator,
     found: FoundInstance,
-) std.mem.Allocator.Error!?[]types.Argument {
+) types.ResultError!?[]const types.Argument {
     const instance_declaration = modules[found.reference.module].declarations[found.reference.declaration].kind.instance_declaration;
+    if (evaluator) |one| {
+        if (hasValuePatterns(instance_declaration)) {
+            return one.resolveInstanceHeader(one.context, found.reference, found.assigned);
+        }
+    }
     const arguments = try allocator.alloc(types.Argument, instance_declaration.resolved_arguments.len);
     for (instance_declaration.resolved_arguments, arguments) |pattern, *argument| {
         argument.* = switch (pattern) {
@@ -832,7 +868,7 @@ fn substituteInstanceArguments(
                 if (constructor != .variable or constructor.variable.scope != .instance) break :constructor pattern;
                 break :constructor found.assigned[constructor.variable.index];
             },
-            .length => pattern,
+            .value => pattern,
         };
     }
     return arguments;
@@ -845,28 +881,24 @@ fn decideRequirementArguments(
     value: types.Argument,
     assigned: []const ?types.Argument,
     scope: types.Scope,
-) std.mem.Allocator.Error![]?types.Argument {
+) types.ResultError![]?types.Argument {
     if (requirement.arguments.len == 0) return allocator.dupe(?types.Argument, &.{value});
     const known = try fillUnassigned(allocator, assigned, scope);
     const decided = try allocator.alloc(?types.Argument, requirement.arguments.len);
-    for (requirement.arguments, decided, 0..) |argument, *slot, position| {
-        if (position == requirement.unknown_position) {
-            slot.* = value;
-            continue;
-        }
+    for (requirement.arguments, decided) |argument, *slot| {
         slot.* = switch (argument) {
             .type => |value_type| decided: {
                 const substituted = try types.substitute(allocator, registry, value_type, known, scope);
                 if (types.containsVariable(substituted, scope)) break :decided null;
                 break :decided .{ .type = substituted };
             },
-            .constructor, .length => argument,
+            .constructor, .value => argument,
         };
     }
     return decided;
 }
 
-fn fillUnassigned(allocator: std.mem.Allocator, assigned: []const ?types.Argument, scope: types.Scope) std.mem.Allocator.Error![]types.Argument {
+pub fn fillUnassigned(allocator: std.mem.Allocator, assigned: []const ?types.Argument, scope: types.Scope) std.mem.Allocator.Error![]types.Argument {
     const known = try allocator.alloc(types.Argument, assigned.len);
     for (assigned, known, 0..) |optional_argument, *argument, index| {
         argument.* = optional_argument orelse .{ .type = .{ .variable = .{ .scope = scope, .index = index } } };
@@ -879,13 +911,14 @@ pub fn evaluateTypeCalls(
     registry: *types.Registry,
     evaluator: TypeEvaluator,
     value_type: types.Type,
-) std.mem.Allocator.Error!?types.Type {
+) types.ResultError!?types.Type {
     if (!containsTypeCall(value_type)) return value_type;
     for ([_]types.Scope{ .typeclass, .instance, .function, .declared }) |scope| {
         if (types.containsVariable(value_type, scope)) return value_type;
     }
     return switch (value_type) {
         .application => |application| {
+            if (application.values.len != 0) return value_type;
             const arguments = try allocator.alloc(types.Type, application.arguments.len);
             for (application.arguments, arguments) |argument, *evaluated| {
                 evaluated.* = (try evaluateTypeCalls(allocator, registry, evaluator, argument)) orelse return null;
@@ -902,7 +935,10 @@ pub fn evaluateTypeCalls(
         .slice => |slice| .{ .slice = try registry.addSlice(allocator, (try evaluateTypeCalls(allocator, registry, evaluator, slice.element)) orelse return null, slice.constant) },
         .array => |array| .{ .array = try registry.addArray(allocator, array.length, (try evaluateTypeCalls(allocator, registry, evaluator, array.element)) orelse return null) },
         .optional => |optional| .{ .optional = try registry.addOptional(allocator, (try evaluateTypeCalls(allocator, registry, evaluator, optional.child)) orelse return null) },
-        .result => |result| .{ .result = try registry.addResult(allocator, result.error_set, (try evaluateTypeCalls(allocator, registry, evaluator, result.value)) orelse return null) },
+        .result => |result| {
+            const value = try evaluateTypeCalls(allocator, registry, evaluator, result.value) orelse return null;
+            return .{ .result = try registry.addResult(allocator, result.error_set, value) };
+        },
         .tuple => |tuple| {
             const elements = try allocator.alloc(types.Type, tuple.elements.len);
             for (tuple.elements, elements) |element, *evaluated| {
@@ -964,6 +1000,7 @@ pub fn buildTypeCall(
 pub const TypeEvaluator = struct {
     context: *anyopaque,
     evaluate: *const fn (context: *anyopaque, call: *const types.Application) std.mem.Allocator.Error!?types.Type,
+    resolveInstanceHeader: *const fn (context: *anyopaque, reference: InstanceReference, assigned: []const types.Argument) std.mem.Allocator.Error!?[]const types.Argument,
 };
 
 pub const RequirementDecision = union(enum) {
@@ -1043,6 +1080,80 @@ pub fn findDeclaration(module: Module, index: usize) *Declaration {
     return module.instances.items[index - module.declarations.len];
 }
 
+pub fn sameComputation(one: *const Expression, two: *const Expression) bool {
+    if (one == two) return true;
+    if (one.kind == .identifier or one.kind == .path_expression) {
+        const first = if (one.kind == .identifier) one.kind.identifier.resolution else one.kind.path_expression.resolution;
+        const second = switch (two.kind) {
+            inline .identifier, .path_expression => |name| name.resolution,
+            else => return false,
+        };
+        return first != null and std.meta.eql(first, second);
+    }
+    if (std.meta.activeTag(one.kind) != std.meta.activeTag(two.kind)) return false;
+    return switch (one.kind) {
+        inline .integer_literal, .float_literal => |number, kind| {
+            const other = @field(two.kind, @tagName(kind));
+            return std.mem.eql(u8, number.text, other.text) and std.mem.eql(u8, number.suffix orelse "", other.suffix orelse "");
+        },
+        .boolean_literal => |value| value == two.kind.boolean_literal,
+        .string_literal => |text| std.mem.eql(u8, text, two.kind.string_literal),
+        .null, .undefined, .inferred_type => true,
+        .lambda => |nested| nested.definition == two.kind.lambda.definition,
+        .call => |call| {
+            const other = two.kind.call;
+            const first = switch (call.callee) {
+                inline else => |name| name.resolution,
+            };
+            const second = switch (other.callee) {
+                inline else => |name| name.resolution,
+            };
+            if (call.findField()) |field| {
+                const other_field = other.findField() orelse return false;
+                return sameComputation(field, other_field) and sameArguments(call.arguments, other.arguments);
+            }
+            return first != null and std.meta.eql(first, second) and sameArguments(call.arguments, other.arguments);
+        },
+        .method_call => |call| {
+            const other = two.kind.method_call;
+            return std.mem.eql(u8, call.name, other.name) and sameComputation(call.receiver, other.receiver) and sameArguments(call.arguments, other.arguments);
+        },
+        .unary => |unary| unary.operator == two.kind.unary.operator and sameComputation(unary.operand, two.kind.unary.operand),
+        .binary => |binary| {
+            const other = two.kind.binary;
+            return binary.operator == other.operator and sameComputation(binary.left, other.left) and sameComputation(binary.right, other.right);
+        },
+        inline .negation, .address_of, .dereference, .unwrap, .@"try" => |operand, kind| sameComputation(operand, @field(two.kind, @tagName(kind))),
+        .index => |index| sameComputation(index.value, two.kind.index.value) and sameComputation(index.index, two.kind.index.index),
+        .slice => |slice| {
+            const other = two.kind.slice;
+            return sameComputation(slice.value, other.value) and sameOptionalExpression(slice.start, other.start) and sameOptionalExpression(slice.end, other.end);
+        },
+        .field_access => |access| std.mem.eql(u8, access.field, two.kind.field_access.field) and sameComputation(access.value, two.kind.field_access.value),
+        .composite_literal => |literal| sameOptionalExpression(literal.type, two.kind.composite_literal.type) and sameArguments(literal.elements, two.kind.composite_literal.elements),
+        .case_literal => |literal| std.mem.eql(u8, literal.name, two.kind.case_literal.name) and sameArguments(literal.arguments, two.kind.case_literal.arguments),
+        .array_type, .pointer_type, .slice_type, .tuple_type, .optional_type, .function_type => std.meta.eql(extractType(one.*), extractType(two.*)),
+        .member => |member| std.mem.eql(u8, member.name, two.kind.member.name) and sameComputation(member.owner, two.kind.member.owner),
+        .identifier, .path_expression => unreachable,
+        .range, .struct_type, .jump, .branching => false,
+    };
+}
+
+fn sameArguments(one: []const Argument, two: []const Argument) bool {
+    if (one.len != two.len) return false;
+    for (one, two) |*left, *right| {
+        if (!std.mem.eql(u8, left.name orelse "", right.name orelse "")) return false;
+        if (!sameComputation(&left.value, &right.value)) return false;
+    }
+    return true;
+}
+
+fn sameOptionalExpression(one: ?*const Expression, two: ?*const Expression) bool {
+    const first = one orelse return two == null;
+    const second = two orelse return false;
+    return sameComputation(first, second);
+}
+
 pub fn extractResolution(name: Name) Resolution {
     return switch (name) {
         inline else => |named| named.resolution.?,
@@ -1063,20 +1174,19 @@ pub fn extractFunctionSignature(declaration: Declaration) FunctionSignature {
     };
 }
 
+pub fn matchesFunctionSignature(signature: FunctionSignature, function: types.Function) bool {
+    if (signature.parameters.len != function.parameters.len) return false;
+    if (!std.meta.eql(extractType(signature.return_type), function.return_type)) return false;
+    for (signature.parameters, function.parameters) |parameter, expected| {
+        if (!std.meta.eql(extractType(parameter.type), expected)) return false;
+    }
+    return true;
+}
+
 pub fn isGeneric(signature: FunctionSignature) bool {
     if (signature.declared.len > 0) return true;
     for (signature.parameters) |parameter| {
         if (parameter.kind != .run_time) return true;
-    }
-    return false;
-}
-
-pub fn isHidden(module: Module, index: usize) bool {
-    var current: ?usize = index;
-    while (current) |position| {
-        const declaration = module.declarations[position];
-        if (isPrivate(declaration)) return true;
-        current = declaration.owner;
     }
     return false;
 }
@@ -1281,12 +1391,30 @@ fn searchInstance(
                 later.* = true;
             } else true;
             if (!fits) continue;
-            const decision = try decideFromRequirements(allocator, modules, registry, evaluator, instance_declaration, assigned);
+            const decision = decideFromRequirements(allocator, modules, registry, evaluator, instance_declaration, assigned) catch |failure| switch (failure) {
+                error.ErrorSetAsSuccess => continue,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
             if (decision == .missing) continue;
-            if (!try matchDeferredArguments(allocator, modules, registry, evaluator, typeclass, instance_declaration, decided, deferred, assigned, relaxed)) continue;
-            if (!try satisfiesRequirements(allocator, modules, registry, evaluator, instance_declaration, assigned)) continue;
+            const reference: InstanceReference = .{ .module = module_index, .declaration = index };
+            if (evaluator != null and allAssigned(assigned) and hasValuePatterns(instance_declaration)) {
+                const known = try fillUnassigned(allocator, assigned, .instance);
+                const concrete = (try evaluator.?.resolveInstanceHeader(evaluator.?.context, reference, known)) orelse continue;
+                const matches = for (concrete, decided, 0..) |argument, expected, position| {
+                    const supplied = expected orelse continue;
+                    const reads_only = relaxed and !isTargetParameter(modules, typeclass, position);
+                    if (!types.matchArgument(argument, supplied, .instance, assigned, reads_only)) break false;
+                } else true;
+                if (!matches) continue;
+            } else {
+                const matches = matchDeferredArguments(allocator, modules, registry, evaluator, typeclass, instance_declaration, decided, deferred, assigned, relaxed);
+                if (!try isApplicable(matches)) continue;
+            }
+            var requirements: std.ArrayList(FoundInstance) = .empty;
+            const satisfied = satisfiesRequirements(allocator, modules, registry, evaluator, instance_declaration, assigned, &requirements);
+            if (!try isApplicable(satisfied)) continue;
             const ambiguous: ?[2]InstanceReference = if (decision == .ambiguous) decision.ambiguous else null;
-            try candidates.append(allocator, .{ .reference = .{ .module = module_index, .declaration = index }, .assigned = assigned, .ambiguous = ambiguous });
+            try candidates.append(allocator, .{ .reference = reference, .assigned = assigned, .ambiguous = ambiguous, .requirements = requirements });
         }
     }
     if (candidates.items.len == 0) return .missing;
@@ -1296,14 +1424,60 @@ fn searchInstance(
     };
     if (chosen.ambiguous) |pair| return .{ .ambiguous = pair };
     const instance_declaration = modules[chosen.reference.module].declarations[chosen.reference.declaration].kind.instance_declaration;
+    var requirements = chosen.requirements;
     if (instance_declaration.parameters.len > 0) {
-        if (!try hasRequiredInstances(allocator, modules, registry, evaluator, typeclass, decided)) return .missing_requirement;
+        const satisfied = hasRequiredInstances(allocator, modules, registry, evaluator, typeclass, decided, &requirements);
+        if (!try isApplicable(satisfied)) return .missing_requirement;
     }
     const assigned = try allocator.alloc(types.Argument, chosen.assigned.len);
     for (chosen.assigned, assigned) |optional_argument, *argument| {
         argument.* = optional_argument orelse return .undecided;
     }
-    return .{ .found = .{ .reference = chosen.reference, .assigned = assigned } };
+    return .{ .found = .{ .reference = chosen.reference, .assigned = assigned, .requirements = requirements.items } };
+}
+
+fn isApplicable(match: types.ResultError!bool) std.mem.Allocator.Error!bool {
+    return match catch |failure| switch (failure) {
+        error.ErrorSetAsSuccess => false,
+        error.OutOfMemory => error.OutOfMemory,
+    };
+}
+
+fn hasValuePatterns(instance: InstanceDeclaration) bool {
+    for (instance.parameters) |parameter| {
+        if (parameter.value_type != null) return true;
+    }
+    for (instance.resolved_arguments) |argument| {
+        if (argument == .type and containsValuePattern(argument.type)) return true;
+    }
+    return false;
+}
+
+fn containsValuePattern(value_type: types.Type) bool {
+    return switch (value_type) {
+        .application => |application| application.values.len != 0 or for (application.arguments) |argument| {
+            if (containsValuePattern(argument)) break true;
+        } else false,
+        .array => |array| array.length_pattern != null or containsValuePattern(array.element),
+        .slice => |slice| containsValuePattern(slice.element),
+        .pointer => |pointer| containsValuePattern(pointer.target),
+        .optional => |optional| containsValuePattern(optional.child),
+        .result => |result| containsValuePattern(result.value),
+        .tuple => |tuple| for (tuple.elements) |element| {
+            if (containsValuePattern(element)) break true;
+        } else false,
+        .function => |function| containsValuePattern(function.return_type) or for (function.parameters) |parameter| {
+            if (containsValuePattern(parameter)) break true;
+        } else false,
+        else => false,
+    };
+}
+
+pub fn allAssigned(assigned: []const ?types.Argument) bool {
+    for (assigned) |argument| {
+        if (argument == null) return false;
+    }
+    return true;
 }
 
 fn matchDeferredArguments(
@@ -1317,7 +1491,7 @@ fn matchDeferredArguments(
     deferred: []const bool,
     assigned: []?types.Argument,
     relaxed: bool,
-) std.mem.Allocator.Error!bool {
+) types.ResultError!bool {
     for (instance_declaration.resolved_arguments, decided, deferred, 0..) |pattern, optional_argument, later, position| {
         if (!later) continue;
         const known = try fillUnassigned(allocator, assigned, .instance);
@@ -1374,7 +1548,7 @@ pub fn renderInstance(allocator: std.mem.Allocator, modules: []const Module, ref
                 .function => |function| extractFunctionSignature(findDeclaration(modules[function.module], function.declaration).*).name,
                 .typeclass_function => "the type",
             },
-            .length => |length| try std.fmt.allocPrint(allocator, "{d}", .{length}),
+            .value => unreachable,
         });
     }
     const module_name = try std.mem.join(allocator, "::", modules[reference.module].path);
@@ -1404,7 +1578,10 @@ fn renderInstanceType(
         .slice => |slice| renderPointer(allocator, .slice, slice.constant, try renderInstanceType(allocator, modules, parameters, slice.element)),
         .array => |array| name: {
             const element = try renderInstanceType(allocator, modules, parameters, array.element);
-            if (array.length_variable) |variable| break :name std.fmt.allocPrint(allocator, "[{s}]{s}", .{ parameters[variable.index].name, element });
+            if (array.length_pattern) |pattern| {
+                const length = if (pattern == .variable) parameters[pattern.variable.index].name else "...";
+                break :name std.fmt.allocPrint(allocator, "[{s}]{s}", .{ length, element });
+            }
             break :name std.fmt.allocPrint(allocator, "[{d}]{s}", .{ array.length, element });
         },
         else => renderTypeName(allocator, modules, value_type),
@@ -1415,6 +1592,7 @@ const Candidate = struct {
     reference: InstanceReference,
     assigned: []?types.Argument,
     ambiguous: ?[2]InstanceReference = null,
+    requirements: std.ArrayList(FoundInstance),
 };
 
 const Choice = union(enum) {
@@ -1426,7 +1604,8 @@ fn isTargetParameter(modules: []const Module, typeclass: Resolution.Typeclass, p
     const definition = modules[typeclass.module].declarations[typeclass.declaration].kind.typeclass_definition;
     for (definition.functions) |signature| {
         for (signature.parameters) |parameter| {
-            if (parameter.kind == .type and std.mem.eql(u8, parameter.name, definition.parameters[position].name)) return true;
+            const bound = parameter.bound_type orelse continue;
+            if (bound.variable.index == position) return true;
         }
     }
     return false;
@@ -1461,6 +1640,7 @@ pub const InstanceSearch = union(enum) {
 pub const FoundInstance = struct {
     reference: InstanceReference,
     assigned: []const types.Argument,
+    requirements: []const FoundInstance = &.{},
 };
 
 pub fn findInstanceMember(modules: []const Module, reference: InstanceReference, name: []const u8) ?Resolution.Function {
@@ -1487,13 +1667,16 @@ fn hasRequiredInstances(
     evaluator: ?TypeEvaluator,
     typeclass: Resolution.Typeclass,
     decided: []const ?types.Argument,
-) std.mem.Allocator.Error!bool {
+    requirements: *std.ArrayList(FoundInstance),
+) types.ResultError!bool {
     const definition = modules[typeclass.module].declarations[typeclass.declaration].kind.typeclass_definition;
     for (definition.parameters, decided) |parameter, optional_argument| {
         const argument = optional_argument orelse continue;
         for (parameter.resolved_requirements) |requirement| {
             const required = try decideRequirement(allocator, registry, requirement, argument, decided, .typeclass) orelse continue;
-            if (try findInstance(allocator, modules, registry, evaluator, requirement.typeclass, required) != .found) return false;
+            const selected = try findInstance(allocator, modules, registry, evaluator, requirement.typeclass, required);
+            if (selected != .found) return false;
+            try requirements.append(allocator, selected.found);
         }
     }
     return true;
@@ -1506,7 +1689,7 @@ fn decideFromRequirements(
     evaluator: ?TypeEvaluator,
     instance_declaration: InstanceDeclaration,
     assigned: []?types.Argument,
-) std.mem.Allocator.Error!RequirementDecision {
+) types.ResultError!RequirementDecision {
     var progress = true;
     while (progress) {
         progress = false;
@@ -1533,14 +1716,16 @@ fn satisfiesRequirements(
     evaluator: ?TypeEvaluator,
     instance_declaration: InstanceDeclaration,
     assigned: []const ?types.Argument,
-) std.mem.Allocator.Error!bool {
+    requirements: *std.ArrayList(FoundInstance),
+) types.ResultError!bool {
     for (instance_declaration.parameters, assigned) |parameter, optional_argument| {
         const argument = optional_argument orelse continue;
         for (parameter.resolved_requirements) |requirement| {
             const decided = try decideRequirement(allocator, registry, requirement, argument, assigned, .instance) orelse continue;
             switch (try findInstance(allocator, modules, registry, evaluator, requirement.typeclass, decided)) {
                 .missing, .missing_requirement => return false,
-                .found, .ambiguous, .undecided => {},
+                .found => |found| try requirements.append(allocator, found),
+                .ambiguous, .undecided => {},
             }
         }
     }
@@ -1613,7 +1798,7 @@ pub fn isEndingBlock(module: Module, statements: []const Statement) bool {
 fn isEndingStatement(module: Module, statement: Statement) bool {
     return switch (statement.kind) {
         .@"return", .@"break", .@"continue", .@"unreachable" => true,
-        .call => |expression| isComptimeErrorCall(module, expression),
+        .call => |expression| isEndingCall(module, expression),
         .@"if" => |conditional| {
             const else_body = conditional.else_body orelse return false;
             return isEndingBlock(module, conditional.body) and isEndingBlock(module, else_body);
@@ -1679,6 +1864,7 @@ pub fn collectJumps(
         => {},
         .member => |member| try collectJumps(allocator, jumps, member.owner),
         .call => |call| {
+            if (call.findField()) |field| try collectJumps(allocator, jumps, field);
             if (call.callee == .member) try collectJumps(allocator, jumps, call.callee.member.owner);
             for (call.arguments) |*argument| try collectJumps(allocator, jumps, &argument.value);
         },
@@ -1692,7 +1878,7 @@ pub fn collectJumps(
         .case_literal => |literal| {
             for (literal.arguments) |*argument| try collectJumps(allocator, jumps, &argument.value);
         },
-        .inferred_type => {},
+        .inferred_type, .lambda => {},
         .binary => |binary| {
             try collectJumps(allocator, jumps, binary.left);
             try collectJumps(allocator, jumps, binary.right);
@@ -1747,6 +1933,7 @@ pub fn collectBranchings(
         => {},
         .member => |member| try collectBranchings(allocator, branchings, member.owner),
         .call => |call| {
+            if (call.findField()) |field| try collectBranchings(allocator, branchings, field);
             if (call.callee == .member) try collectBranchings(allocator, branchings, call.callee.member.owner);
             for (call.arguments) |*argument| try collectBranchings(allocator, branchings, &argument.value);
         },
@@ -1760,7 +1947,7 @@ pub fn collectBranchings(
         .case_literal => |literal| {
             for (literal.arguments) |*argument| try collectBranchings(allocator, branchings, &argument.value);
         },
-        .inferred_type => {},
+        .inferred_type, .lambda => {},
         .binary => |binary| {
             try collectBranchings(allocator, branchings, binary.left);
             try collectBranchings(allocator, branchings, binary.right);
@@ -1813,7 +2000,7 @@ pub fn findWrappingOperator(builtin: Builtin) ?BinaryOperator {
         .add_wrapping => .add,
         .subtract_wrapping => .subtract,
         .multiply_wrapping => .multiply,
-        .size, .alignment, .convert, .truncate, .cast, .@"align", .length, .join, .@"error", .is_supported, .allocator => null,
+        .some, .panic, .size, .alignment, .convert, .truncate, .cast, .@"align", .length, .join, .@"error", .is_supported, .allocator => null,
         .load, .store, .exchange, .exchange_if_equal, .exchange_if_equal_weak, .add, .subtract, .bit_and, .bit_or, .bit_xor => null,
     };
 }
@@ -1821,7 +2008,7 @@ pub fn findWrappingOperator(builtin: Builtin) ?BinaryOperator {
 pub fn isAtomicOperation(builtin: Builtin) bool {
     return switch (builtin) {
         .load, .store, .exchange, .exchange_if_equal, .exchange_if_equal_weak, .add, .subtract, .bit_and, .bit_or, .bit_xor => true,
-        .size, .alignment, .convert, .truncate, .cast, .@"align", .length, .join, .@"error" => false,
+        .some, .panic, .size, .alignment, .convert, .truncate, .cast, .@"align", .length, .join, .@"error" => false,
         .add_wrapping, .subtract_wrapping, .multiply_wrapping, .is_supported, .allocator => false,
     };
 }
@@ -1830,22 +2017,36 @@ pub fn countAtomicOrderings(builtin: Builtin) usize {
     return if (builtin == .exchange_if_equal or builtin == .exchange_if_equal_weak) 2 else 1;
 }
 
-pub fn isComptimeErrorCall(module: Module, expression: Expression) bool {
+pub fn isJumpExpression(expression: Expression) bool {
+    return expression.kind == .jump or isBuiltinCall(expression, .panic);
+}
+
+pub fn isBuiltinCall(expression: Expression, builtin: Builtin) bool {
     if (expression.kind != .call) return false;
-    const path = switch (expression.kind.call.callee) {
-        .identifier, .member => return false,
-        .path_expression => |path_expression| path_expression,
+    const resolution = switch (expression.kind.call.callee) {
+        inline else => |name| name.resolution orelse return false,
     };
-    if (path.resolution) |resolution| return resolution == .builtin and resolution.builtin == .@"error";
+    return resolution == .builtin and resolution.builtin == builtin;
+}
+
+pub fn isEndingCall(module: Module, expression: Expression) bool {
+    if (expression.kind != .call) return false;
+    if (isBuiltinCall(expression, .panic) or isBuiltinCall(expression, .@"error")) return true;
+    if (expression.kind.call.callee != .path_expression) return false;
+    const path = expression.kind.call.callee.path_expression;
+    if (path.resolution != null) return false;
     const names = path.path;
-    if (!std.mem.eql(u8, names[names.len - 1], "error")) return false;
-    if (names.len == 3) return std.mem.eql(u8, names[0], "mn") and std.mem.eql(u8, names[1], "comptime");
+    const panic = std.mem.eql(u8, names[names.len - 1], "panic");
+    if (!panic and !std.mem.eql(u8, names[names.len - 1], "error")) return false;
+    if (!panic and names.len == 3) return std.mem.eql(u8, names[0], "mn") and std.mem.eql(u8, names[1], "comptime");
     if (names.len != 2) return false;
+    if (panic and std.mem.eql(u8, names[0], "mn")) return true;
     for (module.declarations) |declaration| {
         if (declaration.kind != .import) continue;
         const import = declaration.kind.import;
-        if (!std.mem.eql(u8, import.name, names[0]) or import.path.len != 2) continue;
-        if (std.mem.eql(u8, import.path[0], "mn") and std.mem.eql(u8, import.path[1], "comptime")) return true;
+        if (!std.mem.eql(u8, import.name, names[0]) or !std.mem.eql(u8, import.path[0], "mn")) continue;
+        if (panic) return import.path.len == 1;
+        return import.path.len == 2 and std.mem.eql(u8, import.path[1], "comptime");
     }
     return false;
 }
@@ -1984,7 +2185,7 @@ pub fn isDiscardedName(name: []const u8) bool {
 }
 
 pub fn isAlias(constant: ConstantDeclaration) bool {
-    if (constant.context) return false;
+    if (constant.context or constant.tuple != null) return false;
     return switch (constant.value.kind) {
         inline .identifier, .path_expression => |name| name.resolution == null,
         .array_type, .slice_type, .pointer_type, .optional_type, .tuple_type, .function_type => {
@@ -2011,7 +2212,7 @@ pub fn findConstantRoot(expression: Expression) ?Resolution.Constant {
     return switch (expression.kind) {
         inline .identifier, .path_expression => |name| switch (name.resolution.?) {
             .constant => |constant| constant,
-            .parameter, .function, .type, .local, .element, .typeclass_function, .typeclass_method, .case, .builtin => null,
+            .parameter, .function, .type, .local, .element, .field, .typeclass_function, .typeclass_method, .case, .builtin => null,
         },
         .field_access => |access| {
             if (access.value.type.? == .pointer) return null;
@@ -2056,7 +2257,17 @@ pub fn cloneExpression(allocator: std.mem.Allocator, expression: Expression) std
             .name = member.name,
             .crossing = member.crossing,
         } },
-        .call => |*call| .{ .call = try cloneCall(allocator, call) },
+        .call => |*call| kind: {
+            const field = call.findField() orelse break :kind .{ .call = try cloneCall(allocator, call) };
+            const access = field.kind.field_access;
+            break :kind .{ .method_call = try cloneMethodCall(allocator, &.{
+                .receiver = access.value,
+                .name = access.field,
+                .name_location = access.field_location,
+                .crossing = access.crossing,
+                .arguments = call.arguments,
+            }) };
+        },
         .method_call => |*call| .{ .method_call = try cloneMethodCall(allocator, call) },
         .negation => |operand| .{ .negation = try cloneExpressionPointer(allocator, operand) },
         .binary => |binary| .{ .binary = .{
@@ -2078,6 +2289,7 @@ pub fn cloneExpression(allocator: std.mem.Allocator, expression: Expression) std
             .type = try cloneOptionalExpressionPointer(allocator, literal.type),
             .elements = try cloneArguments(allocator, literal.elements),
         } },
+        .lambda => |nested| .{ .lambda = .{ .definition = nested.definition } },
         .inferred_type => |inferred| .{ .inferred_type = inferred },
         .case_literal => |literal| .{ .case_literal = .{
             .name = literal.name,
@@ -2085,7 +2297,6 @@ pub fn cloneExpression(allocator: std.mem.Allocator, expression: Expression) std
             .arguments = try cloneArguments(allocator, literal.arguments),
             .called = literal.called,
             .braced = literal.braced,
-            .with_value = try cloneWithValue(allocator, literal.with_value),
             .expected = literal.expected,
         } },
         .slice_type => |slice_type| .{ .slice_type = .{
@@ -2158,7 +2369,6 @@ fn cloneCall(allocator: std.mem.Allocator, call: *const Call) std.mem.Allocator.
             } },
         },
         .arguments = try cloneArguments(allocator, call.arguments),
-        .with_value = try cloneWithValue(allocator, call.with_value),
         .braces = call.braces,
         .constructor = call.constructor,
     };
@@ -2171,13 +2381,7 @@ fn cloneMethodCall(allocator: std.mem.Allocator, call: *const MethodCall) std.me
         .name_location = call.name_location,
         .crossing = call.crossing,
         .arguments = try cloneArguments(allocator, call.arguments),
-        .with_value = try cloneWithValue(allocator, call.with_value),
     };
-}
-
-fn cloneWithValue(allocator: std.mem.Allocator, value: ?*Expression) std.mem.Allocator.Error!?*Expression {
-    const present = value orelse return null;
-    return try cloneExpressionPointer(allocator, present);
 }
 
 fn cloneFunctionSignature(
@@ -2193,12 +2397,11 @@ fn cloneFunctionSignature(
             .kind = parameter.kind,
             .requirements = parameter.requirements,
             .resolved_requirements = parameter.resolved_requirements,
+            .bound_type = parameter.bound_type,
+            .declared_position = parameter.declared_position,
             .constraint = parameter.constraint,
             .constraint_arguments = parameter.constraint_arguments,
             .unknown_position = parameter.unknown_position,
-            .default = parameter.default,
-            .default_constant = parameter.default_constant,
-            .inherited_default = parameter.inherited_default,
         };
     }
     return .{
@@ -2209,6 +2412,7 @@ fn cloneFunctionSignature(
         .parameters = parameters,
         .return_type = try cloneExpression(allocator, signature.return_type),
         .self_parameter = signature.self_parameter,
+        .typeclass_receiver = signature.typeclass_receiver,
         .@"inline" = signature.@"inline",
         .inferred_error_set = signature.inferred_error_set,
         .private = signature.private,

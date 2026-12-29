@@ -4,13 +4,22 @@ import mn::memory::{ self, Deinit }
 
 struct Build
     executables: ArrayList(Executable)
+    libraries: ArrayList(Library)
     test_suites: ArrayList(TestSuite)
     commands: ArrayList(Command)
 
-    fn init -> Self = { executables = ::init(), test_suites = ::init(), commands = ::init() }
+    fn init -> Self
+        return {
+            executables = ::init(),
+            libraries = ::init(),
+            test_suites = ::init(),
+            commands = ::init(),
+        }
 
 
     fn add_executable(self: *Self, executable: Executable) -> memory::Error!void = self.executables.append(executable)
+
+    fn add_library(self: *Self, library: Library) -> memory::Error!void = self.libraries.append(library)
 
     fn add_test_suite(self: *Self, suite: TestSuite) -> memory::Error!void = self.test_suites.append(suite)
 
@@ -25,10 +34,13 @@ struct Build
 
 instance Deinit(Build)
 
-    fn deinit(build: *Self)
+    fn deinit(build: *Build)
         while build.executables.pop() as var executable
             executable.deinit()
         build.executables.deinit()
+        while build.libraries.pop() as var library
+            library.deinit()
+        build.libraries.deinit()
         while build.test_suites.pop() as var suite
             suite.deinit()
         build.test_suites.deinit()
@@ -42,7 +54,12 @@ struct Executable
     main: const(*[]u8)
     libraries: ArrayList(const(*[]u8))
 
-    fn init(options: Options = {}) -> Self = { name = options.name orelse find_module_name(options.main), main = options.main, libraries = ::init() }
+    fn init(options: Options) -> Self
+        return {
+            name = options.name orelse find_module_name(options.main),
+            main = options.main,
+            libraries = ::init(),
+        }
 
 
     fn link_system_library(self: *Self, name: const(*[]u8)) -> memory::Error!void = self.libraries.append(name)
@@ -54,7 +71,7 @@ struct Executable
 
 instance Deinit(Executable)
 
-    fn deinit(executable: *Self) = executable.libraries.deinit()
+    fn deinit(executable: *Executable) = executable.libraries.deinit()
 
 
 private fn find_module_name(path: const(*[]u8)) -> const(*[]u8)
@@ -68,12 +85,53 @@ private fn find_module_name(path: const(*[]u8)) -> const(*[]u8)
     return file_name
 
 
+struct Library
+    name: const(*[]u8)
+    source_directory: const(*[]u8)
+    exposed_functions: ArrayList(const(*[]u8))
+    exposed_modules: ArrayList(const(*[]u8))
+    libraries: ArrayList(const(*[]u8))
+
+    fn init(options: Options) -> Self
+        return {
+            name = options.name,
+            source_directory = options.source_directory,
+            exposed_functions = ::init(),
+            exposed_modules = ::init(),
+            libraries = ::init(),
+        }
+
+
+    fn expose_function(self: *Self, path: const(*[]u8)) -> memory::Error!void = self.exposed_functions.append(path)
+
+    fn expose_module(self: *Self, path: const(*[]u8)) -> memory::Error!void = self.exposed_modules.append(path)
+
+    fn link_system_library(self: *Self, name: const(*[]u8)) -> memory::Error!void = self.libraries.append(name)
+
+    struct Options
+        name: const(*[]u8)
+        source_directory: const(*[]u8) = "source"
+
+
+instance Deinit(Library)
+
+    fn deinit(library: *Library)
+        library.exposed_functions.deinit()
+        library.exposed_modules.deinit()
+        library.libraries.deinit()
+
+
 struct TestSuite
     source_directory: const(*[]u8)
     tests_directory: const(*[]u8)
     libraries: ArrayList(const(*[]u8))
 
-    fn init(options: Options = {}) -> Self = { source_directory = options.source_directory, tests_directory = options.tests_directory, libraries = ::init() }
+    fn init(options: Options) -> Self
+        return {
+            source_directory = options.source_directory,
+            tests_directory = options.tests_directory,
+            libraries = ::init(),
+        }
 
 
     fn link_system_library(self: *Self, name: const(*[]u8)) -> memory::Error!void = self.libraries.append(name)
@@ -85,7 +143,7 @@ struct TestSuite
 
 instance Deinit(TestSuite)
 
-    fn deinit(suite: *Self) = suite.libraries.deinit()
+    fn deinit(suite: *TestSuite) = suite.libraries.deinit()
 
 
 struct Command
@@ -96,4 +154,4 @@ struct Command
 
 instance Deinit(Command)
 
-    fn deinit(command: *Self) = command.arguments.deinit()
+    fn deinit(command: *Command) = command.arguments.deinit()

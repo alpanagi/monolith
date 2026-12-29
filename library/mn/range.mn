@@ -1,3 +1,4 @@
+import mn
 import mn::iterator::Iterable
 import mn::iterator::Iterator
 
@@ -9,7 +10,7 @@ struct Range
 
 instance Iterable(Range, RangeCursor)
 
-    fn iterator(range: Self) -> RangeCursor = { position = range.start, end = range.end }
+    fn iterator(range: Range) -> RangeCursor = { position = range.start, end = range.end }
 
 
 struct RangeCursor
@@ -19,8 +20,8 @@ struct RangeCursor
 
 instance Iterator(RangeCursor, usize)
 
-    fn next(cursor: *Self) -> ?usize
+    fn next(cursor: *RangeCursor) -> ?usize
         if (cursor.end != null and cursor.position >= cursor.end orelse unreachable) return null
         const value = cursor.position
         cursor.position += 1
-        return value
+        return mn::some(value)

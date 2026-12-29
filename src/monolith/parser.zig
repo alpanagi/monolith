@@ -70,6 +70,10 @@ pub const Parser = struct {
             offset.* = position;
             return true;
         }
+        if (try self.parseModuleTuple(allocator, &position)) {
+            offset.* = position;
+            return true;
+        }
         const declaration = (try self.parseDeclaration(allocator, &position)) orelse return false;
         try self.declarations.append(allocator, declaration);
         try self.declarations.appendSlice(allocator, self.methods.items);
@@ -123,6 +127,62 @@ pub const Parser = struct {
             .constant_declaration, .struct_definition, .enum_definition, .typeclass_definition, .instance_declaration, .import => {},
         }
         return .{ .kind = kind, .location = location, .private = private };
+    }
+
+    fn parseModuleTuple(
+        self: *Parser,
+        allocator: std.mem.Allocator,
+        offset: *usize,
+    ) ParseError!bool {
+        var position = offset.*;
+        const location = self.tokens[position].location;
+        const private = try self.matchPrivate(&position);
+        if (self.tokens[position].kind != .keyword_const) return false;
+        const tuple = try self.parseTupleDeclaration(allocator, &position, 0) orelse return false;
+        offset.* = position;
+        const initializer = self.declarations.items.len;
+        try self.declarations.append(allocator, .{
+            .kind = .{ .constant_declaration = .{
+                .name = "",
+                .value = tuple.value,
+                .tuple = .{ .initializer = .{ .names = tuple.names } },
+            } },
+            .location = location,
+            .private = true,
+        });
+        for (tuple.names, 0..) |name, element_position| {
+            if (ast.isDiscardedName(name.name)) continue;
+            const container = try allocator.create(ast.Expression);
+            container.* = .{ .kind = .{ .identifier = .{ .name = "" } }, .location = tuple.value.location };
+            const index = try allocator.create(ast.Expression);
+            index.* = .{
+                .kind = .{ .integer_literal = .{
+                    .text = try std.fmt.allocPrint(allocator, "{d}", .{element_position}),
+                    .suffix = null,
+                } },
+                .location = name.location,
+                .type = .{ .number = .usize },
+            };
+            const projection: ast.Expression = .{
+                .kind = .{ .index = .{ .value = container, .index = index, .position = element_position } },
+                .location = name.location,
+            };
+            const value = if (name.pointer) value: {
+                const operand = try allocator.create(ast.Expression);
+                operand.* = projection;
+                break :value ast.Expression{ .kind = .{ .address_of = operand }, .location = name.location };
+            } else projection;
+            try self.declarations.append(allocator, .{
+                .kind = .{ .constant_declaration = .{
+                    .name = name.name,
+                    .value = value,
+                    .tuple = .{ .element = .{ .initializer = initializer, .position = element_position } },
+                } },
+                .location = name.location,
+                .private = private,
+            });
+        }
+        return true;
     }
 
     fn matchPrivate(self: *Parser, offset: *usize) ParseError!bool {
@@ -276,17 +336,11 @@ pub const Parser = struct {
     ) ParseError![]ast.TypedName {
         var position = offset.*;
         var parameters: std.ArrayList(ast.TypedName) = .empty;
-        var defaulted = false;
         while (self.tokens[position].kind != .right_parenthesis) {
-            const start = position;
             const parameter = (try self.parseParameter(allocator, &position)) orelse {
                 return self.fail(position, error.ExpectedIdentifier);
             };
-            if (parameter.default != null) {
-                defaulted = true;
-            } else if (defaulted) {
-                return self.fail(start, error.ParameterDefaultNotTrailing);
-            }
+            if (self.tokens[position].kind == .equals) return self.fail(position, error.ParameterDefault);
             try parameters.append(allocator, parameter);
             if (self.match(&position, .comma) == null) break;
         }
@@ -296,23 +350,6 @@ pub const Parser = struct {
     }
 
     fn parseParameter(
-        self: *Parser,
-        allocator: std.mem.Allocator,
-        offset: *usize,
-    ) ParseError!?ast.TypedName {
-        var position = offset.*;
-        var parameter = (try self.parseParameterForm(allocator, &position)) orelse return null;
-        if (self.tokens[position].kind == .equals) {
-            if (parameter.kind == .type) return self.fail(position, error.TypeParameterDefault);
-            if (parameter.kind == .compile_time) return self.fail(position, error.ComptimeParameterDefault);
-            parameter.default = try self.parseDefault(allocator, &position);
-        }
-
-        offset.* = position;
-        return parameter;
-    }
-
-    fn parseParameterForm(
         self: *Parser,
         allocator: std.mem.Allocator,
         offset: *usize,
@@ -342,17 +379,6 @@ pub const Parser = struct {
 
         offset.* = position;
         return parameter;
-    }
-
-    fn parseDefault(self: *Parser, allocator: std.mem.Allocator, offset: *usize) ParseError!*ast.Expression {
-        var position = offset.* + 1;
-        const default = try allocator.create(ast.Expression);
-        default.* = (try self.parseExpression(allocator, &position)) orelse {
-            return self.fail(position, error.ExpectedExpression);
-        };
-
-        offset.* = position;
-        return default;
     }
 
     fn parseAnyParameter(self: *Parser, offset: *usize) ?ast.TypedName {
@@ -896,6 +922,7 @@ pub const Parser = struct {
         while (true) {
             try names.append(allocator, try self.parseElementName(&position));
             if (self.match(&position, .comma) == null) break;
+            if (self.tokens[position].kind == .right_brace) break;
         }
         _ = try self.expect(&position, .right_brace, error.ExpectedRightBrace);
 
@@ -988,7 +1015,7 @@ pub const Parser = struct {
                 try cases.append(allocator, try self.parseBranchCase(allocator, &position));
                 if (self.tokens[position].kind == .left_brace) {
                     if (cases.items.len > 1) return self.fail(position, error.NamedCases);
-                    value_names = try self.parseCaseNames(allocator, &position);
+                    value_names = .{ .names = try self.parseElementNames(allocator, &position) };
                     naming = .payload;
                     if (self.tokens[position].kind == .comma) return self.fail(position, error.NamedCases);
                 }
@@ -1060,21 +1087,6 @@ pub const Parser = struct {
 
         offset.* = position;
         return case;
-    }
-
-    fn parseCaseNames(self: *Parser, allocator: std.mem.Allocator, offset: *usize) ParseError!ValueNames {
-        var position = offset.*;
-        _ = try self.expect(&position, .left_brace, error.ExpectedLeftBrace);
-        var names: std.ArrayList(ast.ElementName) = .empty;
-        while (true) {
-            const name = try self.parseElementName(&position);
-            try names.append(allocator, name);
-            if (self.match(&position, .comma) == null) break;
-        }
-        _ = try self.expect(&position, .right_brace, error.ExpectedRightBrace);
-
-        offset.* = position;
-        return .{ .names = names.items };
     }
 
     fn parseValueName(self: *Parser, offset: *usize) ParseError!ast.ElementName {
@@ -1574,16 +1586,14 @@ pub const Parser = struct {
         const depth = try self.expectBlock(position, outer);
         while (try self.matchBlockLine(&position, depth, outer)) {
             const start = position;
-            const private = try self.matchPrivate(&position);
             if (self.isTypeDeclaration(position)) return self.fail(position, error.MisplacedTypeDeclaration);
             const inlined = self.match(&position, .keyword_inline) != null;
             const parsed = try self.parseFunctionSignature(allocator, &position, null);
             var signature = parsed orelse {
                 return self.fail(position, error.ExpectedFunctionKeyword);
             };
-            signature.self_parameter = findTypeclassSelfParameter(signature, parameters);
+            setTypeclassReceiver(&signature, parameters);
             signature.@"inline" = inlined;
-            signature.private = private;
             try functions.append(allocator, signature);
             const body = (try self.parseFunctionBody(allocator, &position, depth)) orelse {
                 if (inlined) return self.fail(start, error.InlineSignature);
@@ -1681,35 +1691,25 @@ pub const Parser = struct {
         self: *Parser,
         allocator: std.mem.Allocator,
         offset: *usize,
-        takes_length: bool,
+        takes_values: bool,
     ) ParseError![]ast.InstanceParameter {
         var position = offset.*;
         if (self.match(&position, .left_parenthesis) == null) return &.{};
         var parameters: std.ArrayList(ast.InstanceParameter) = .empty;
         while (true) {
-            if (takes_length and self.tokens[position].kind == .keyword_comptime) {
-                try parameters.append(allocator, try self.parseLengthParameter(&position));
+            if (takes_values and self.tokens[position].kind == .keyword_comptime) {
+                const value = (try self.parseValueParameter(allocator, &position)).?;
+                try parameters.append(allocator, .{ .name = value.name, .value_type = value.type, .location = value.location });
             } else {
                 try parameters.append(allocator, try self.parseInstanceParameter(allocator, &position));
             }
-            if (!takes_length and self.tokens[position].kind == .equals) return self.fail(position, error.TypeParameterDefault);
+            if (!takes_values and self.tokens[position].kind == .equals) return self.fail(position, error.TypeParameterDefault);
             if (self.match(&position, .comma) == null) break;
         }
         _ = try self.expect(&position, .right_parenthesis, error.ExpectedRightParenthesis);
 
         offset.* = position;
         return parameters.items;
-    }
-
-    fn parseLengthParameter(self: *Parser, offset: *usize) ParseError!ast.InstanceParameter {
-        var position = offset.* + 1;
-        const name = try self.expect(&position, .identifier, error.ExpectedIdentifier);
-        _ = try self.expect(&position, .colon, error.ExpectedColon);
-        const written = self.tokens[position];
-        if (written.kind != .identifier or !std.mem.eql(u8, written.kind.identifier, "usize")) return self.fail(position, error.LengthParameterType);
-
-        offset.* = position + 1;
-        return .{ .name = name.kind.identifier, .is_length = true, .location = name.location };
     }
 
     fn parseInstanceParameter(
@@ -2009,6 +2009,9 @@ pub const Parser = struct {
         var position = offset.*;
         const current = self.tokens[position];
         if (current.kind == .keyword_try) return self.parseTry(allocator, offset);
+        if (current.kind == .keyword_fn) {
+            if (try self.parseLambda(allocator, offset)) |lambda| return lambda;
+        }
         if (try self.parseJumpExpression(allocator, offset)) |jump| return jump;
         const operator = findUnaryOperator(current.kind);
         if (operator == null and current.kind != .ampersand) {
@@ -2031,6 +2034,52 @@ pub const Parser = struct {
         };
         const unary: ast.Unary = .{ .operator = unary_operator, .operand = operand };
         return .{ .kind = .{ .unary = unary }, .location = current.location };
+    }
+
+    fn parseLambda(
+        self: *Parser,
+        allocator: std.mem.Allocator,
+        offset: *usize,
+    ) ParseError!?ast.Expression {
+        const location = self.tokens[offset.*].location;
+        var position = offset.* + 1;
+        _ = self.match(&position, .left_parenthesis) orelse return null;
+        var parameters: std.ArrayList(ast.TypedName) = .empty;
+        while (self.tokens[position].kind != .right_parenthesis) {
+            const parameter = self.tokens[position];
+            const name = switch (parameter.kind) {
+                .identifier => |identifier| identifier,
+                .underscore => "_",
+                else => return null,
+            };
+            position += 1;
+            try parameters.append(allocator, .{
+                .name = name,
+                .location = parameter.location,
+                .type = .{ .kind = .{ .inferred_type = .{} }, .location = parameter.location },
+            });
+            if (self.match(&position, .comma) == null) break;
+        }
+        _ = self.match(&position, .right_parenthesis) orelse return null;
+        _ = self.match(&position, .equals) orelse return null;
+        const value = (try self.parseExpression(allocator, &position)) orelse {
+            return self.fail(position, error.ExpectedExpression);
+        };
+        const statement: ast.Statement = .{
+            .kind = if (isCallStatement(value)) .{ .call = value } else .{ .value = value },
+            .location = value.location,
+        };
+        const definition = try allocator.create(ast.FunctionDefinition);
+        definition.* = .{
+            .signature = .{
+                .name = "lambda",
+                .parameters = parameters.items,
+                .return_type = .{ .kind = .{ .inferred_type = .{} }, .location = location },
+            },
+            .body = try allocator.dupe(ast.Statement, &.{statement}),
+        };
+        offset.* = position;
+        return .{ .kind = .{ .lambda = .{ .definition = definition } }, .location = location };
     }
 
     fn parseTry(
@@ -2104,29 +2153,10 @@ pub const Parser = struct {
                 expression = subscript;
             } else break;
         }
-        try self.parseWithValue(allocator, &position, &expression);
+        if (self.tokens[position].kind == .keyword_with) return self.fail(position, error.MisplacedWith);
 
         offset.* = position;
         return expression;
-    }
-
-    fn parseWithValue(
-        self: *Parser,
-        allocator: std.mem.Allocator,
-        offset: *usize,
-        expression: *ast.Expression,
-    ) ParseError!void {
-        const takes_value = expression.kind == .call or expression.kind == .method_call or (expression.kind == .case_literal and expression.kind.case_literal.called);
-        if (!takes_value) return;
-        if (self.match(offset, .keyword_with) == null) return;
-        const value = try allocator.create(ast.Expression);
-        value.* = (try self.parsePrefix(allocator, offset)) orelse return self.fail(offset.*, error.ExpectedExpression);
-        switch (expression.kind) {
-            .call => |*call| call.with_value = value,
-            .method_call => |*call| call.with_value = value,
-            .case_literal => |*literal| literal.with_value = value,
-            else => unreachable,
-        }
     }
 
     fn parseWithStatement(
@@ -2884,6 +2914,7 @@ pub const ParseError = error{
     ExpectedType,
     ConstWithoutPointer,
     MisplacedBranching,
+    MisplacedWith,
     NestedSameLineIf,
     MisplacedTypeDeclaration,
     ExpectedTestText,
@@ -2897,10 +2928,8 @@ pub const ParseError = error{
     ExpectedLeftBrace,
     ExpectedRightBrace,
     ExpectedField,
-    ParameterDefaultNotTrailing,
+    ParameterDefault,
     TypeParameterDefault,
-    ComptimeParameterDefault,
-    LengthParameterType,
     ExpectedBlock,
     UnexpectedIndentation,
     InconsistentIndentation,
@@ -2993,9 +3022,16 @@ fn buildBinary(
     return .{ .kind = .{ .binary = binary }, .location = left.location };
 }
 
-fn findTypeclassSelfParameter(signature: ast.FunctionSignature, parameters: []const ast.TypeclassParameter) ast.SelfParameter {
-    if (parameters.len == 0 or parameters[0].arity != 0) return .none;
-    return findSelfParameter(signature, parameters[0].name);
+fn setTypeclassReceiver(signature: *ast.FunctionSignature, parameters: []const ast.TypeclassParameter) void {
+    if (signature.parameters.len == 0) return;
+    for (parameters, 0..) |parameter, position| {
+        if (parameter.arity != 0) continue;
+        const receiver = findSelfParameter(signature.*, parameter.name);
+        if (receiver == .none) continue;
+        signature.self_parameter = receiver;
+        signature.typeclass_receiver = position;
+        return;
+    }
 }
 
 fn findSelfParameter(signature: ast.FunctionSignature, self_name: []const u8) ast.SelfParameter {
@@ -3084,6 +3120,7 @@ fn describeError(parse_error: ParseError) []const u8 {
         error.ExpectedTestText => "expected the text of the test after test, e.g. `test \"append: adds to the end\"`",
         error.MisplacedTest => "a test can be declared only at the top level of a module",
         error.NestedSameLineIf => "an if with its block on the same line cannot be in the same-line block of another if, an else or a loop; write else if, or put the inner if in parentheses",
+        error.MisplacedWith => "`with` starts a statement and applies to subsequent calls in the block",
         error.MisplacedBranching => "a match, or an if whose blocks are not all on one line, used as a value must end its statement: after = in a declaration or assignment, after return, as the last line of a function body, or as a branch's value",
         error.ExpectedEquals => "expected '='",
         error.ExpectedStatement => "expected a statement",
@@ -3094,10 +3131,8 @@ fn describeError(parse_error: ParseError) []const u8 {
         error.ExpectedLeftBrace => "expected '{'",
         error.ExpectedRightBrace => "expected '}'",
         error.ExpectedField => "expected a field or a function",
-        error.ParameterDefaultNotTrailing => "a parameter after one with a default needs a default too, since only trailing arguments can be left out",
+        error.ParameterDefault => "function parameters cannot have default values",
         error.TypeParameterDefault => "a type parameter cannot have a default",
-        error.ComptimeParameterDefault => "a comptime parameter cannot have a default",
-        error.LengthParameterType => "a compile-time parameter of an instance is an array length, written comptime N: usize",
         error.ExpectedBlock => "expected an indented block",
         error.UnexpectedIndentation => "unexpected indentation",
         error.InconsistentIndentation => "indentation does not match any outer level",
@@ -3114,7 +3149,7 @@ fn describeError(parse_error: ParseError) []const u8 {
         error.RangeOperand => "a range cannot be an operand",
         error.DiscardedValueName => "'as' needs a name, leave it out to leave the value without a name",
         error.ExpectedDeferredStatement => "expected a call, an assignment or a discard",
-        error.MisplacedPrivate => "private is written only before a top-level declaration other than an import or instance, before a function or type in the block of a struct, an enum or a typeclass, or before a struct field, e.g. `private fn build_text` or `private storage: *[]T`; at a use it is written between `.` or `::` and the name it crosses to, or before a field of a struct literal, e.g. `list.private.count`, `filesystem::private::build_path` or `{ private.bytes = text }`",
+        error.MisplacedPrivate => "private is written only before a top-level declaration other than an import or instance, before a function or type in the block of a struct or enum, or before a struct field, e.g. `private fn build_text` or `private storage: *[]T`; at a use it is written between `.` or `::` and the name it crosses to, or before a field of a struct literal, e.g. `list.private.count`, `filesystem::private::build_path` or `{ private.bytes = text }`",
         error.MisplacedPublic => "public is written only before an import, e.g. `public import window::descriptor::WindowDescriptor`, since every declaration is reachable from other modules unless it is marked private",
         error.RepeatedPrivate => "private is written once before a declaration, a field or a name",
         error.PrivateInstance => "an instance cannot be private, since instances are always visible wherever their typeclass and type are",
@@ -3689,7 +3724,7 @@ test "parseParameters: accepts a trailing comma" {
 test "parseParameters: parses parameters over several lines with a trailing comma" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn create(\n    path: Path,\n\n    # options\n    options: Options = {},\n) -> Error!void\n    noop\n    noop");
+    var lexer = @import("lexer.zig").Lexer.init("fn create(\n    path: Path,\n\n    # options\n    options: Options,\n) -> Error!void\n    noop\n    noop");
     try lexer.lex(&arena);
     var parser = Parser.init(lexer.tokens.items);
     const module = try parser.parse(&arena);
@@ -3698,20 +3733,8 @@ test "parseParameters: parses parameters over several lines with a trailing comm
     try std.testing.expectEqual(2, definition.signature.parameters.len);
     try std.testing.expectEqualStrings("path", definition.signature.parameters[0].name);
     try std.testing.expectEqualStrings("options", definition.signature.parameters[1].name);
-    try std.testing.expect(definition.signature.parameters[1].default != null);
     try std.testing.expectEqual(2, definition.body.len);
     try std.testing.expectEqual(token.Location{ .row = 7, .column = 5 }, definition.body[0].location);
-}
-
-test "parseParameters: rejects a parameter without a default after one with a default" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn draw(width: i32 = 1, filled: bool) = noop");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.ParameterDefaultNotTrailing, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 25 }, parser.failure.?.location.?);
 }
 
 test "parseParameter: parses an underscore as a discarded parameter" {
@@ -3930,7 +3953,7 @@ test "parseRequirements: parses requirements joined with and on a type parameter
 test "parseRequirements: parses a requirement with arguments joined with and on a type parameter and an instance parameter" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn decode(self: *D, type T: codec::Decode(_, D) and Show) -> T = noop\ninstance(type A: Encode(_, E), type E: Encoder) Encode(?A, E)\n\n    fn encode(value: const(*Self), encoder: *E) -> !void = noop");
+    var lexer = @import("lexer.zig").Lexer.init("fn decode(self: *D, type T: codec::Decode(T, D) and Show) -> T = noop\ninstance(type A: Encode(A, E), type E: Encoder) Encode(?A, E)\n\n    fn encode(value: const(*?A), encoder: *E) -> !void = noop");
     try lexer.lex(&arena);
     var parser = Parser.init(lexer.tokens.items);
     const module = try parser.parse(&arena);
@@ -3940,7 +3963,7 @@ test "parseRequirements: parses a requirement with arguments joined with and on 
     const call = parameter.requirements[0].kind.call;
     try std.testing.expectEqualStrings("Decode", call.callee.path_expression.path[1]);
     try std.testing.expectEqual(2, call.arguments.len);
-    try std.testing.expect(call.arguments[0].value.kind == .inferred_type);
+    try std.testing.expectEqualStrings("T", call.arguments[0].value.kind.identifier.name);
     try std.testing.expectEqualStrings("D", call.arguments[1].value.kind.identifier.name);
     try std.testing.expectEqualStrings("Show", parameter.requirements[1].kind.identifier.name);
     const instance_parameter = module.declarations[1].kind.instance_declaration.parameters[0];
@@ -3983,52 +4006,28 @@ test "parseParameter: rejects comptime without a name" {
     try std.testing.expectEqual(token.Location{ .row = 1, .column = 19 }, parser.failure.?.location.?);
 }
 
-test "parseParameter: parses a default value" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn draw(width: i32, filled: bool = true) = noop");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-    const module = try parser.parse(&arena);
-
-    const parameters = module.declarations[0].kind.function_definition.signature.parameters;
-    try std.testing.expectEqual(null, parameters[0].default);
-    try std.testing.expect(parameters[1].default.?.kind.boolean_literal);
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 36 }, parameters[1].default.?.location);
-}
-
-test "parseParameter: parses a default value of an external function" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("external fn draw(width: i32 = 1)");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-    const module = try parser.parse(&arena);
-
-    const default = module.declarations[0].kind.function_declaration.parameters[0].default.?;
-    try std.testing.expectEqualStrings("1", default.kind.integer_literal.text);
-}
-
-test "parseParameter: rejects a default of a type parameter" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn make(type T = u8) = noop");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.TypeParameterDefault, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 16 }, parser.failure.?.location.?);
-}
-
-test "parseParameter: rejects a default of a comptime parameter" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn repeat(comptime count: usize = 2) = noop");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-
-    try std.testing.expectError(error.ComptimeParameterDefault, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 33 }, parser.failure.?.location.?);
+test "parseParameters: rejects default arguments at the equals sign" {
+    const declarations = [_][]const u8{
+        "fn draw(width: i32, filled: bool = true) = noop",
+        "external fn draw(width: i32 = 1)",
+        "fn make(type T = u8) = noop",
+        "fn repeat(comptime count: usize = 2) = noop",
+        "fn print(values: Tuple = {}) = noop",
+        "typeclass Parser(type T)\n    fn parse(options: T = {})",
+    };
+    for (declarations) |source| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var lexer = @import("lexer.zig").Lexer.init(source);
+        try lexer.lex(&arena);
+        var parser = Parser.init(lexer.tokens.items);
+        try std.testing.expectError(error.ParameterDefault, parser.parse(&arena));
+        for (lexer.tokens.items) |item| {
+            if (item.kind != .equals) continue;
+            try std.testing.expectEqual(item.location, parser.failure.?.location.?);
+            break;
+        }
+    }
 }
 
 test "parseReturnType: reads a written return type" {
@@ -5203,6 +5202,49 @@ test "parseElementNames: parses one name in parentheses as a tuple pattern" {
     try std.testing.expectEqualStrings("name", loop.names[0].name);
 }
 
+test "parseElementNames: accepts a trailing comma in tuple destructuring" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init(
+        \\fn main
+        \\    const {
+        \\        key,
+        \\        value,
+        \\    } = pair
+        \\    var { count, } = single
+        \\    for { *item, _, } in pairs
+        \\        noop
+        \\    if found as { left, right, }
+        \\        noop
+    );
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+    const module = try parser.parse(&arena);
+
+    const body = module.declarations[0].kind.function_definition.body;
+    try std.testing.expectEqual(2, body[0].kind.tuple_declaration.names.len);
+    try std.testing.expectEqual(1, body[1].kind.tuple_declaration.names.len);
+    try std.testing.expectEqual(2, body[2].kind.@"for".names.len);
+    try std.testing.expectEqual(2, body[3].kind.@"if".names.len);
+}
+
+test "parseElementNames: rejects missing entries in tuple destructuring" {
+    const sources = [_][]const u8{
+        "fn main = const {} = pair",
+        "fn main = const { , } = pair",
+        "fn main = const { key,, value } = pair",
+        "fn main = const { key, value,, } = pair",
+    };
+    for (sources) |source| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var lexer = @import("lexer.zig").Lexer.init(source);
+        try lexer.lex(&arena);
+        var parser = Parser.init(lexer.tokens.items);
+        try std.testing.expectError(error.ExpectedIdentifier, parser.parse(&arena));
+    }
+}
+
 test "parseElementNames: rejects names in braces inside names in braces" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -5694,10 +5736,21 @@ test "parseBranchCase: parses a type with a value name, null, values and ranges"
     try std.testing.expectEqual(.value, match.branches[4].naming);
 }
 
-test "parseCaseNames: parses a case's names in braces with a pointer and a discarded name" {
+test "parseBranch: accepts a trailing comma when destructuring a case" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn main()\n    match data\n        case Pair{ *left, _ }\n            noop\n        case (Bytes{ bytes }) noop\n        case (Point{ x, y }) noop\n        else noop");
+    var lexer = @import("lexer.zig").Lexer.init(
+        \\fn main
+        \\    match data
+        \\        case Pair {
+        \\            *left,
+        \\            _,
+        \\        }
+        \\            noop
+        \\        case (Bytes { bytes, }) noop
+        \\        case (Point { x, y }) noop
+        \\        else noop
+    );
     try lexer.lex(&arena);
     var parser = Parser.init(lexer.tokens.items);
     const module = try parser.parse(&arena);
@@ -6281,7 +6334,7 @@ test "parseConstantDeclaration: parses a written type" {
 test "parseConstantDeclaration: rejects names in parentheses at the top level" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("const { name, score } = pair");
+    var lexer = @import("lexer.zig").Lexer.init("const (name, score) = pair");
     try lexer.lex(&arena);
     var parser = Parser.init(lexer.tokens.items);
 
@@ -6844,17 +6897,23 @@ test "parseTypeclassDefinition: parses the functions of a typeclass" {
     try std.testing.expectEqual(null, definition.functions[0].receiver);
 }
 
-test "parseTypeclassFunctions: marks a function written after private" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("typeclass Shape(type T)\n    private fn area(value: T) -> u8\n    fn name(value: T) -> u8");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-    const module = try parser.parse(&arena);
-
-    const functions = module.declarations[0].kind.typeclass_definition.functions;
-    try std.testing.expect(functions[0].private);
-    try std.testing.expect(!functions[1].private);
+test "parseTypeclassFunctions: rejects private functions in typeclasses and instances" {
+    const sources = [_][]const u8{
+        "typeclass Shape(type T)\n    private fn area(value: T) -> u8",
+        "typeclass Shape(type T)\n    private fn area(value: T) -> u8 = 1",
+        "typeclass Shape(type T)\n    private inline fn area(value: T) -> u8 = 1",
+        "instance Shape(u8)\n    private fn area(value: u8) -> u8 = value",
+        "instance Shape(u8)\n    private inline fn area(value: u8) -> u8 = value",
+    };
+    for (sources) |source| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var lexer = @import("lexer.zig").Lexer.init(source);
+        try lexer.lex(&arena);
+        var parser = Parser.init(lexer.tokens.items);
+        try std.testing.expectError(error.MisplacedPrivate, parser.parse(&arena));
+        try std.testing.expectEqual(token.Location{ .row = 2, .column = 5 }, parser.failure.?.location.?);
+    }
 }
 
 test "parseTypeclassDefinition: parses the parameter of a typeclass and the receivers of its methods" {
@@ -6873,17 +6932,23 @@ test "parseTypeclassDefinition: parses the parameter of a typeclass and the rece
     try std.testing.expectEqual(ast.SelfParameter.none, definition.functions[3].self_parameter);
 }
 
-test "parseTypeclassDefinition: makes methods only of functions whose first parameter is the first parameter of the typeclass" {
+test "parseTypeclassDefinition: recognizes receivers on any ordinary typeclass parameter" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("typeclass Decode(type T, type D)\n\n    fn decode(decoder: *D) -> T\n    fn check(value: const(*T), decoder: *D) -> bool");
+    var lexer = @import("lexer.zig").Lexer.init("typeclass Decode(type F(type), type T, type D)\n\n    fn decode(decoder: *D) -> T\n    fn check(value: const(*T), decoder: *D) -> bool\n    fn apply(value: F(T))\n    fn many(value: *[many]D)\n    fn(type Other) local(value: Other)");
     try lexer.lex(&arena);
     var parser = Parser.init(lexer.tokens.items);
     const module = try parser.parse(&arena);
 
     const definition = module.declarations[0].kind.typeclass_definition;
-    try std.testing.expectEqual(ast.SelfParameter.none, definition.functions[0].self_parameter);
+    try std.testing.expectEqual(ast.SelfParameter.pointer, definition.functions[0].self_parameter);
+    try std.testing.expectEqual(@as(?usize, 2), definition.functions[0].typeclass_receiver);
     try std.testing.expectEqual(ast.SelfParameter.constant_pointer, definition.functions[1].self_parameter);
+    try std.testing.expectEqual(@as(?usize, 1), definition.functions[1].typeclass_receiver);
+    for (definition.functions[2..]) |function| {
+        try std.testing.expectEqual(ast.SelfParameter.none, function.self_parameter);
+        try std.testing.expectEqual(null, function.typeclass_receiver);
+    }
 }
 
 test "parseTypeclassDefinition: rejects a typeclass without parameters" {
@@ -7708,18 +7773,21 @@ test "parseAnd: binds a prefix operator tighter than and" {
     try std.testing.expectEqualStrings("b", value.kind.binary.right.kind.identifier.name);
 }
 
-test "parseWithValue: gives a call and a method call the operand of with" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn f() = g(1) with &a\nfn h() = c.d() with b");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-    const module = try parser.parse(&arena);
-
-    const first = module.declarations[0].kind.function_definition.body[0].kind.call.kind.call;
-    try std.testing.expectEqualStrings("a", first.with_value.?.kind.address_of.kind.identifier.name);
-    const second = module.declarations[1].kind.function_definition.body[0].kind.call.kind.method_call;
-    try std.testing.expectEqualStrings("b", second.with_value.?.kind.identifier.name);
+test "parsePostfix: rejects with after a call" {
+    const sources = [_][]const u8{
+        "fn main\n    load() with &arena",
+        "fn main\n    try list.append(1) with &heap",
+        "const path: Path = ::parse(\"cards\") with &arena",
+        "fn main\n    _ = memory::allocator() with &none",
+    };
+    for (sources) |source| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var lexer = @import("lexer.zig").Lexer.init(source);
+        try lexer.lex(&arena);
+        var parser = Parser.init(lexer.tokens.items);
+        try std.testing.expectError(error.MisplacedWith, parser.parse(&arena));
+    }
 }
 
 test "parseWithStatement: sets the context from an expression" {
@@ -7748,21 +7816,21 @@ test "parseWithStatement: sets the context from the name allocator as from any o
     try std.testing.expectEqualStrings("allocator", constant.value.kind.identifier.name);
 }
 
-test "parseWithStatement: keeps every other form of with beside a replacement" {
+test "parseWithStatement: selects allocator pointers alongside a replacement" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("fn f()\n    with memory::Heap\n    with clock::now = fixed_now\n    with &arena\n    with memory::None\n    g() with &other");
+    var lexer = @import("lexer.zig").Lexer.init("fn f()\n    with &heap\n    with clock::now = fixed_now\n    with &arena\n    with &none\n    g()");
     try lexer.lex(&arena);
     var parser = Parser.init(lexer.tokens.items);
     const module = try parser.parse(&arena);
 
     const body = module.declarations[0].kind.function_definition.body;
-    try std.testing.expectEqualStrings("Heap", body[0].kind.constant_declaration.value.kind.path_expression.path[1]);
+    try std.testing.expectEqualStrings("heap", body[0].kind.constant_declaration.value.kind.address_of.kind.identifier.name);
     try std.testing.expect(body[0].kind.constant_declaration.context);
     try std.testing.expectEqualStrings("fixed_now", body[1].kind.replacement.replacement.kind.identifier.name);
     try std.testing.expectEqualStrings("arena", body[2].kind.constant_declaration.value.kind.address_of.kind.identifier.name);
-    try std.testing.expectEqualStrings("None", body[3].kind.constant_declaration.value.kind.path_expression.path[1]);
-    try std.testing.expectEqualStrings("other", body[4].kind.call.kind.call.with_value.?.kind.address_of.kind.identifier.name);
+    try std.testing.expectEqualStrings("none", body[3].kind.constant_declaration.value.kind.address_of.kind.identifier.name);
+    try std.testing.expect(body[4].kind == .call);
 }
 
 test "parseReplacement: replaces a path by a function named by a path" {
@@ -10211,7 +10279,7 @@ test "parseArgument: rejects an underscore that starts a larger expression" {
     try std.testing.expectEqual(token.Location{ .row = 1, .column = 20 }, parser.failure.?.location.?);
 }
 
-test "parseLengthParameter: reads a length parameter of an instance" {
+test "parseTypeParameters: reads type and value parameters of an instance" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var lexer = @import("lexer.zig").Lexer.init("typeclass Same(type T)\ninstance(type A, comptime N: usize) Same([N]A)");
@@ -10220,20 +10288,22 @@ test "parseLengthParameter: reads a length parameter of an instance" {
     const module = try parser.parse(&arena);
 
     const parameters = module.declarations[1].kind.instance_declaration.parameters;
-    try std.testing.expect(!parameters[0].is_length);
-    try std.testing.expect(parameters[1].is_length);
+    try std.testing.expect(parameters[0].value_type == null);
+    try std.testing.expectEqualStrings("usize", parameters[1].value_type.?.kind.identifier.name);
     try std.testing.expectEqualStrings("N", parameters[1].name);
 }
 
-test "parseLengthParameter: rejects a length of another type" {
+test "parseTypeParameters: accepts a composite compile-time parameter type" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("instance(comptime N: u8) Same([N]u8)");
+    var lexer = @import("lexer.zig").Lexer.init("instance(comptime options: ?Config) Same(Buffer(options))");
     try lexer.lex(&arena);
     var parser = Parser.init(lexer.tokens.items);
 
-    try std.testing.expectError(error.LengthParameterType, parser.parse(&arena));
-    try std.testing.expectEqual(token.Location{ .row = 1, .column = 22 }, parser.failure.?.location.?);
+    const module = try parser.parse(&arena);
+    const parameter = module.declarations[0].kind.instance_declaration.parameters[0];
+    try std.testing.expectEqualStrings("options", parameter.name);
+    try std.testing.expectEqualStrings("Config", parameter.value_type.?.kind.optional_type.child.kind.identifier.name);
 }
 
 test "parseTypeParameters: rejects a length parameter on a function" {
@@ -10256,18 +10326,6 @@ test "parseTypeParameters: rejects a default of a declared type parameter" {
 
     try std.testing.expectError(error.TypeParameterDefault, parser.parse(&arena));
     try std.testing.expectEqual(token.Location{ .row = 1, .column = 11 }, parser.failure.?.location.?);
-}
-
-test "parseWithValue: reads a value after a case literal that is called" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lexer = @import("lexer.zig").Lexer.init("const path: Path = ::parse(\"cards\") with &arena");
-    try lexer.lex(&arena);
-    var parser = Parser.init(lexer.tokens.items);
-    const module = try parser.parse(&arena);
-
-    const value = module.declarations[0].kind.constant_declaration.value;
-    try std.testing.expect(value.kind.case_literal.with_value != null);
 }
 
 test "fail: rejects private in a function body" {

@@ -41,6 +41,114 @@ pub const Value = union(enum) {
         start: usize,
         length: usize,
     };
+
+    pub fn isSameKey(one: Value, two: Value) bool {
+        return switch (one) {
+            .float => |value| two == .float and @as(u128, @bitCast(value)) == @as(u128, @bitCast(two.float)),
+            .aggregate => |elements| {
+                if (two != .aggregate or two.aggregate.len != elements.len) return false;
+                for (elements, two.aggregate) |element, other| {
+                    if (!isSameKey(element, other)) return false;
+                }
+                return true;
+            },
+            .optional => |optional| {
+                if (two != .optional) return false;
+                const inner = optional orelse return two.optional == null;
+                const other = two.optional orelse return false;
+                return isSameKey(inner.*, other.*);
+            },
+            .slice => |slice| {
+                if (two != .slice or two.slice.length != slice.length) return false;
+                const elements = findSliceElements(slice);
+                const others = findSliceElements(two.slice);
+                for (elements, others) |element, other| {
+                    if (!isSameKey(element, other)) return false;
+                }
+                return true;
+            },
+            .enumeration => |enumeration| {
+                if (two != .enumeration or two.enumeration.case.tag != enumeration.case.tag) return false;
+                const inner = enumeration.value orelse return true;
+                return isSameKey(inner.*, two.enumeration.value.?.*);
+            },
+            .failure => |failure| {
+                if (two != .failure or two.failure.case.tag != failure.case.tag) return false;
+                const inner = failure.value orelse return true;
+                return isSameKey(inner.*, two.failure.value.?.*);
+            },
+            .integer, .boolean, .void, .undefined, .pointer, .many, .function, .type => isEqual(one, two),
+        };
+    }
+
+    pub fn findSliceElements(slice: Value.Slice) []Value {
+        if (slice.array.single) return @as(*[1]Value, locate(slice.array))[slice.start..][0..slice.length];
+        return locate(slice.array).aggregate[slice.start..][0..slice.length];
+    }
+
+    pub fn findPlaceType(pointer: Value.Pointer) ?types.Type {
+        var current = pointer.root_type;
+        for (pointer.path) |position| {
+            current = switch (current) {
+                .array => |array| array.element,
+                .@"struct" => |struct_type| struct_type.fields[position].type,
+                .tuple => |tuple| tuple.elements[position],
+                else => return null,
+            };
+        }
+        return current;
+    }
+
+    pub fn locate(pointer: Value.Pointer) *Value {
+        var current = pointer.root;
+        for (pointer.path) |position| current = &current.aggregate[position];
+        return current;
+    }
+
+    pub fn isEqual(one: Value, two: Value) bool {
+        return switch (one) {
+            .integer => |value| two == .integer and value.order(two.integer) == .eq,
+            .float => |value| two == .float and two.float == value,
+            .boolean => |value| two == .boolean and two.boolean == value,
+            .void => two == .void,
+            .undefined => false,
+            .optional => |optional| {
+                if (two != .optional) return false;
+                const inner = optional orelse return two.optional == null;
+                const other = two.optional orelse return false;
+                return isEqual(inner.*, other.*);
+            },
+            .aggregate => |elements| {
+                if (two != .aggregate or two.aggregate.len != elements.len) return false;
+                for (elements, two.aggregate) |element, other| {
+                    if (!isEqual(element, other)) return false;
+                }
+                return true;
+            },
+            .pointer => |pointer| two == .pointer and isSamePlace(pointer, two.pointer),
+            .many => |many| two == .many and isSamePlace(many.array, two.many.array) and many.index == two.many.index,
+            .slice => |slice| {
+                if (two != .slice or !isSamePlace(slice.array, two.slice.array)) return false;
+                return slice.start == two.slice.start and slice.length == two.slice.length;
+            },
+            .function => |function| two == .function and std.meta.eql(function, two.function),
+            .type => |value_type| two == .type and std.meta.eql(value_type, two.type),
+            .enumeration => |enumeration| {
+                if (two != .enumeration or two.enumeration.case.tag != enumeration.case.tag) return false;
+                const inner = enumeration.value orelse return true;
+                return isEqual(inner.*, two.enumeration.value.?.*);
+            },
+            .failure => |failure| {
+                if (two != .failure or two.failure.case.tag != failure.case.tag) return false;
+                const inner = failure.value orelse return true;
+                return isEqual(inner.*, two.failure.value.?.*);
+            },
+        };
+    }
+
+    fn isSamePlace(one: Value.Pointer, two: Value.Pointer) bool {
+        return one.root == two.root and std.mem.eql(usize, one.path, two.path);
+    }
 };
 
 pub const Integer = union(enum) {

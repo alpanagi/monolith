@@ -3,6 +3,7 @@ const std = @import("std");
 pub fn parseDescription(allocator: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error!?Description {
     var reader: Reader = .{ .bytes = bytes };
     var executables: std.ArrayList(Executable) = .empty;
+    var shared_libraries: std.ArrayList(Library) = .empty;
     var test_suites: std.ArrayList(TestSuite) = .empty;
     var commands: std.ArrayList(NamedCommand) = .empty;
     while (reader.position < bytes.len) {
@@ -12,6 +13,19 @@ pub fn parseDescription(allocator: std.mem.Allocator, bytes: []const u8) std.mem
             const main = reader.readText() orelse return null;
             const libraries = try reader.readTexts(allocator) orelse return null;
             try executables.append(allocator, .{ .name = name, .main = main, .libraries = libraries });
+        } else if (std.mem.eql(u8, kind, "library")) {
+            const name = reader.readText() orelse return null;
+            const source = reader.readText() orelse return null;
+            const functions = try reader.readTexts(allocator) orelse return null;
+            const modules = try reader.readTexts(allocator) orelse return null;
+            const libraries = try reader.readTexts(allocator) orelse return null;
+            try shared_libraries.append(allocator, .{
+                .name = name,
+                .source = source,
+                .exposed_functions = functions,
+                .exposed_modules = modules,
+                .libraries = libraries,
+            });
         } else if (std.mem.eql(u8, kind, "test_suite")) {
             const source = reader.readText() orelse return null;
             const tests = reader.readText() orelse return null;
@@ -26,11 +40,12 @@ pub fn parseDescription(allocator: std.mem.Allocator, bytes: []const u8) std.mem
             return null;
         }
     }
-    return .{ .executables = executables.items, .test_suites = test_suites.items, .commands = commands.items };
+    return .{ .executables = executables.items, .libraries = shared_libraries.items, .test_suites = test_suites.items, .commands = commands.items };
 }
 
 pub const Description = struct {
     executables: []const Executable,
+    libraries: []const Library,
     test_suites: []const TestSuite,
     commands: []const NamedCommand,
 
@@ -45,6 +60,14 @@ pub const Description = struct {
 pub const Executable = struct {
     name: []const u8,
     main: []const u8,
+    libraries: []const []const u8,
+};
+
+pub const Library = struct {
+    name: []const u8,
+    source: []const u8,
+    exposed_functions: []const []const u8,
+    exposed_modules: []const []const u8,
     libraries: []const []const u8,
 };
 
@@ -93,10 +116,11 @@ const Reader = struct {
     }
 };
 
-test "parseDescription: reads every executable, test suite and command with bytes of any kind" {
+test "parseDescription: reads every executable, library, test suite and command with bytes of any kind" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const bytes = "executable\n6:engine\n14:source/main.mn\n2\n4:SDL3\n6:vulkan\n" ++
+        "library\n4:math\n6:source\n1\n15:arithmetic::add\n1\n8:geometry\n1\n1:m\n" ++
         "test_suite\n6:source\n5:tests\n0\n" ++
         "command\n3:a:\n\n5:glslc\n2\n2:\n:\n1:\xff\n" ++
         "command\n4:true\n4:true\n0\n";
@@ -106,6 +130,13 @@ test "parseDescription: reads every executable, test suite and command with byte
     try std.testing.expectEqualStrings("engine", description.executables[0].name);
     try std.testing.expectEqualStrings("source/main.mn", description.executables[0].main);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "SDL3", "vulkan" }), description.executables[0].libraries);
+    try std.testing.expectEqual(1, description.libraries.len);
+    const library = description.libraries[0];
+    try std.testing.expectEqualStrings("math", library.name);
+    try std.testing.expectEqualStrings("source", library.source);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"arithmetic::add"}), library.exposed_functions);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"geometry"}), library.exposed_modules);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"m"}), library.libraries);
     try std.testing.expectEqual(1, description.test_suites.len);
     try std.testing.expectEqualStrings("source", description.test_suites[0].source);
     try std.testing.expectEqualStrings("tests", description.test_suites[0].tests);
@@ -123,7 +154,7 @@ test "parseDescription: reads an empty description as one that adds nothing" {
     defer arena.deinit();
     const description = (try parseDescription(arena.allocator(), "")).?;
 
-    try std.testing.expectEqual(0, description.executables.len + description.test_suites.len + description.commands.len);
+    try std.testing.expectEqual(0, description.executables.len + description.libraries.len + description.test_suites.len + description.commands.len);
 }
 
 test "parseDescription: rejects a description that is cut short or holds anything else" {
@@ -146,7 +177,7 @@ test "Description.findCommand: finds the first command of the name and nothing f
         .{ .name = "run", .program = "true", .arguments = &.{} },
         .{ .name = "run", .program = "false", .arguments = &.{} },
     };
-    const description: Description = .{ .executables = &.{}, .test_suites = &.{}, .commands = &commands };
+    const description: Description = .{ .executables = &.{}, .libraries = &.{}, .test_suites = &.{}, .commands = &commands };
 
     try std.testing.expectEqualStrings("true", description.findCommand("run").?.program);
     try std.testing.expectEqual(null, description.findCommand("shaders"));

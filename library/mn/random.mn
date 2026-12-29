@@ -32,8 +32,8 @@ struct Xoshiro256
 
 instance Generator(Xoshiro256)
 
-    fn next(generator: *Self) -> u64
-        const state = &generator.state
+    fn next(generator: *Xoshiro256) -> u64
+        const state = &generator.private.state
         const scaled = math::multiply_wrapping(state[1], 5)
         const result = math::multiply_wrapping((scaled << 7) | (scaled >> 57), 9)
         const shifted = state[1] << 17

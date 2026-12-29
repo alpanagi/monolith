@@ -28,82 +28,82 @@ typeclass Hash(type T: Equal)
 
 instance Hash(i8)
 
-    fn hash(value: const(*Self)) -> u64 = splitmix64(mn::truncate(u64, value.*))
+    fn hash(value: const(*i8)) -> u64 = splitmix64(mn::truncate(u64, value.*))
 
 
 instance Hash(i16)
 
-    fn hash(value: const(*Self)) -> u64 = splitmix64(mn::truncate(u64, value.*))
+    fn hash(value: const(*i16)) -> u64 = splitmix64(mn::truncate(u64, value.*))
 
 
 instance Hash(i32)
 
-    fn hash(value: const(*Self)) -> u64 = splitmix64(mn::truncate(u64, value.*))
+    fn hash(value: const(*i32)) -> u64 = splitmix64(mn::truncate(u64, value.*))
 
 
 instance Hash(i64)
 
-    fn hash(value: const(*Self)) -> u64 = splitmix64(mn::truncate(u64, value.*))
+    fn hash(value: const(*i64)) -> u64 = splitmix64(mn::truncate(u64, value.*))
 
 
 instance Hash(i128)
 
-    fn hash(value: const(*Self)) -> u64 = splitmix64(mn::truncate(u64, value.*)) ^ splitmix64(mn::truncate(u64, value.* >> 64))
+    fn hash(value: const(*i128)) -> u64 = splitmix64(mn::truncate(u64, value.*)) ^ splitmix64(mn::truncate(u64, value.* >> 64))
 
 
 instance Hash(isize)
 
-    fn hash(value: const(*Self)) -> u64 = splitmix64(mn::truncate(u64, value.*))
+    fn hash(value: const(*isize)) -> u64 = splitmix64(mn::truncate(u64, value.*))
 
 
 instance Hash(u8)
 
-    fn hash(value: const(*Self)) -> u64 = splitmix64(mn::convert(u64, value.*))
+    fn hash(value: const(*u8)) -> u64 = splitmix64(mn::convert(u64, value.*))
 
 
 instance Hash(u16)
 
-    fn hash(value: const(*Self)) -> u64 = splitmix64(mn::convert(u64, value.*))
+    fn hash(value: const(*u16)) -> u64 = splitmix64(mn::convert(u64, value.*))
 
 
 instance Hash(u32)
 
-    fn hash(value: const(*Self)) -> u64 = splitmix64(mn::convert(u64, value.*))
+    fn hash(value: const(*u32)) -> u64 = splitmix64(mn::convert(u64, value.*))
 
 
 instance Hash(u64)
 
-    fn hash(value: const(*Self)) -> u64 = splitmix64(mn::convert(u64, value.*))
+    fn hash(value: const(*u64)) -> u64 = splitmix64(mn::convert(u64, value.*))
 
 
 instance Hash(u128)
 
-    fn hash(value: const(*Self)) -> u64 = splitmix64(mn::truncate(u64, value.*)) ^ splitmix64(mn::truncate(u64, value.* >> 64))
+    fn hash(value: const(*u128)) -> u64 = splitmix64(mn::truncate(u64, value.*)) ^ splitmix64(mn::truncate(u64, value.* >> 64))
 
 
 instance Hash(usize)
 
-    fn hash(value: const(*Self)) -> u64 = splitmix64(mn::convert(u64, value.*))
+    fn hash(value: const(*usize)) -> u64 = splitmix64(mn::convert(u64, value.*))
 
 
 instance Hash(bool)
 
-    fn hash(value: const(*Self)) -> u64 = splitmix64(if (value.*) 1 else 0)
+    fn hash(value: const(*bool)) -> u64 = splitmix64(if (value.*) 1 else 0)
 
 
 instance Hash(const(*[]u8))
 
-    fn hash(value: const(*Self)) -> u64 = splitmix64(fnv1a64(value.*))
+    fn hash(value: const(*const(*[]u8))) -> u64 = splitmix64(fnv1a64(value.*))
 
 
 instance Hash(*[]u8)
 
-    fn hash(value: const(*Self)) -> u64 = splitmix64(fnv1a64(value.*))
+    fn hash(value: const(**[]u8)) -> u64 = splitmix64(fnv1a64(value.*))
 
 
 instance(type A: Hash, comptime N: usize) Hash([N]A)
 
-    fn hash(value: const(*Self)) -> u64
+    fn hash(value: const(*[N]A)) -> u64
         var state: u64 = 0
         for *element in value.*
             state = splitmix64(state ^ Hash::hash(element))

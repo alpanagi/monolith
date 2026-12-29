@@ -52,8 +52,9 @@ pub const Evaluator = struct {
     }
 
     pub fn evaluate(self: *Evaluator, expression: *const ast.Expression) EvaluateError!Value {
+        var frame = self.detachedFrame();
         const caller_frame = self.frame;
-        self.frame = null;
+        self.frame = &frame;
         defer self.frame = caller_frame;
         return self.expectCaught(expression.location, try self.evaluateExpression(expression));
     }
@@ -85,7 +86,27 @@ pub const Evaluator = struct {
         defer self.frame = caller_frame;
         const declared = ast.extractDeclaredType(constant_declaration.type, value.*);
         const cell = try self.arena.allocator().create(Value);
-        cell.* = try self.copy(try self.expectCaught(value.location, try self.evaluateConverted(value, declared)));
+        const computed: Value = computed: {
+            if (constant_declaration.tuple) |*tuple| {
+                switch (tuple.*) {
+                    .initializer => |*initializer| {
+                        const place = try self.findPlace(value.*);
+                        initializer.place = place;
+                        break :computed try self.readPlace(value.location, place);
+                    },
+                    .element => |element| {
+                        if (value.kind == .address_of) {
+                            const reference: ast.Resolution.Constant = .{ .module = constant.module, .declaration = element.initializer };
+                            _ = try self.evaluateConstant(reference);
+                            const initializer = ast.findDeclaration(self.program.modules[reference.module], reference.declaration).kind.constant_declaration.tuple.?.initializer;
+                            break :computed .{ .pointer = try self.extendPlace(initializer.place.?, element.position) };
+                        }
+                    },
+                }
+            }
+            break :computed try self.evaluateConverted(value, declared);
+        };
+        cell.* = try self.copy(try self.expectCaught(value.location, computed));
         constant_declaration.known = cell;
         return cell;
     }
@@ -111,42 +132,45 @@ pub const Evaluator = struct {
     }
 
     pub fn isSameKey(self: *const Evaluator, one: Value, two: Value) bool {
-        return switch (one) {
-            .float => |value| two == .float and @as(u128, @bitCast(value)) == @as(u128, @bitCast(two.float)),
-            .aggregate => |elements| {
-                if (two != .aggregate or two.aggregate.len != elements.len) return false;
-                for (elements, two.aggregate) |element, other| {
-                    if (!self.isSameKey(element, other)) return false;
-                }
-                return true;
-            },
-            .optional => |optional| {
-                if (two != .optional) return false;
-                const inner = optional orelse return two.optional == null;
-                const other = two.optional orelse return false;
-                return self.isSameKey(inner.*, other.*);
-            },
-            .slice => |slice| {
-                if (two != .slice or two.slice.length != slice.length) return false;
-                const elements = self.findSliceElements(slice);
-                const others = self.findSliceElements(two.slice);
-                for (elements, others) |element, other| {
-                    if (!self.isSameKey(element, other)) return false;
-                }
-                return true;
-            },
-            .enumeration => |enumeration| {
-                if (two != .enumeration or two.enumeration.case.tag != enumeration.case.tag) return false;
-                const inner = enumeration.value orelse return true;
-                return self.isSameKey(inner.*, two.enumeration.value.?.*);
-            },
-            .failure => |failure| {
-                if (two != .failure or two.failure.case.tag != failure.case.tag) return false;
-                const inner = failure.value orelse return true;
-                return self.isSameKey(inner.*, two.failure.value.?.*);
-            },
-            .integer, .boolean, .void, .undefined, .pointer, .many, .function, .type => isEqual(one, two),
-        };
+        _ = self;
+        return one.isSameKey(two);
+    }
+
+    pub fn readKnownMatchNames(self: *Evaluator, matching: *const ast.Match, position: usize, matched: Value) EvaluateError![]const Value {
+        const branch = matching.branches[position];
+        const names = ast.extractBranchNames(matching.*, branch);
+        if (names.len == 0) return &.{};
+        const allocator = self.arena.allocator();
+        const values = try allocator.alloc(Value, names.len);
+        const cell = try allocator.create(Value);
+        cell.* = matched;
+        const value_type = matching.value.type.?;
+        const place: Value.Pointer = .{ .root = cell, .root_type = value_type, .path = &.{} };
+        if (branch.tuple) {
+            try self.readKnownNames(names, values, findTuplePlace(value_type, branch, place, matched), true);
+        } else {
+            for (names, values) |name, *value| {
+                value.* = if (ast.isDiscardedName(name.name)) .undefined else findBranchValue(value_type, branch, name, place, matched);
+            }
+        }
+        return values;
+    }
+
+    pub fn readKnownOptionalNames(self: *Evaluator, names: []const ast.ElementName, value_type: types.Type, cell: *Value, tuple: bool) EvaluateError![]const Value {
+        const values = try self.arena.allocator().alloc(Value, names.len);
+        try self.readKnownNames(names, values, .{ .root = cell, .root_type = value_type, .path = &.{} }, tuple);
+        return values;
+    }
+
+    fn readKnownNames(self: *Evaluator, names: []const ast.ElementName, values: []Value, payload: Value.Pointer, tuple: bool) EvaluateError!void {
+        for (names, values, 0..) |name, *value, index| {
+            if (ast.isDiscardedName(name.name)) {
+                value.* = .undefined;
+                continue;
+            }
+            const element = if (tuple) try self.extendPlace(payload, index) else payload;
+            value.* = if (name.pointer) .{ .pointer = element } else try self.readPlace(name.location, element);
+        }
     }
 
     fn expectCaught(self: *Evaluator, location: token.Location, value: Value) EvaluateError!Value {
@@ -165,8 +189,9 @@ pub const Evaluator = struct {
             .unary => |unary| self.isKnownWith(unary.operand.*, calls),
             .binary => |binary| self.isKnownWith(binary.left.*, calls) and self.isKnownWith(binary.right.*, calls),
             .composite_literal => |literal| self.areKnown(literal.elements, calls),
-            .case_literal => |literal| literal.with_value == null and self.areKnown(literal.arguments, calls),
+            .case_literal => |literal| self.areKnown(literal.arguments, calls),
             .inferred_type => false,
+            .lambda => true,
             .index => |indexing| self.isKnownWith(indexing.value.*, calls) and self.isKnownWith(indexing.index.*, calls),
             .slice => |slice| {
                 if (!self.isKnownWith(slice.value.*, calls)) return false;
@@ -178,7 +203,7 @@ pub const Evaluator = struct {
             },
             .field_access => |access| self.isKnownWith(access.value.*, calls),
             .call => |call| {
-                if (!calls or call.with_value != null) return false;
+                if (!calls) return false;
                 const callee_resolution = switch (call.callee) {
                     inline else => |name| name.resolution,
                 };
@@ -186,7 +211,7 @@ pub const Evaluator = struct {
                 if (resolution != .function and !self.isKnownResolution(resolution, calls)) return false;
                 return self.areKnown(call.arguments, calls);
             },
-            .method_call => |call| calls and call.with_value == null and self.isKnownWith(call.receiver.*, calls) and self.areKnown(call.arguments, calls),
+            .method_call => |call| calls and self.isKnownWith(call.receiver.*, calls) and self.areKnown(call.arguments, calls),
             .array_type, .slice_type, .pointer_type, .optional_type, .tuple_type, .function_type, .struct_type => true,
             .jump => |statement| statement.kind == .@"unreachable",
             .undefined, .branching => false,
@@ -198,12 +223,18 @@ pub const Evaluator = struct {
         const resolved = resolution orelse return false;
         return switch (resolved) {
             .constant, .function, .type, .case => true,
+            .field => |field| self.isKnownWith(field.*, calls),
             .builtin => |builtin| builtin != .allocator,
             .local => |statement| {
                 if (statement.kind != .constant_declaration) return false;
                 return self.isKnownWith(statement.kind.constant_declaration.value, calls);
             },
-            .parameter, .element, .typeclass_function, .typeclass_method => false,
+            .element => |element| {
+                if (element.statement.kind != .tuple_declaration) return false;
+                const declaration = element.statement.kind.tuple_declaration;
+                return !declaration.variable and self.isKnownWith(declaration.value, calls);
+            },
+            .parameter, .typeclass_function, .typeclass_method => false,
         };
     }
 
@@ -235,7 +266,7 @@ pub const Evaluator = struct {
             .binary => |binary| self.evaluateBinary(expression.*, binary),
             .composite_literal => |literal| self.evaluateCompositeLiteral(expression.*, literal),
             .case_literal => unreachable,
-            .inferred_type => unreachable,
+            .inferred_type, .lambda => unreachable,
             .index => self.evaluateIndex(expression.*),
             .field_access => self.evaluateFieldAccess(expression),
             .dereference => self.readPlace(location, try self.findPlace(expression.*)),
@@ -247,7 +278,7 @@ pub const Evaluator = struct {
             .array_type, .slice_type, .pointer_type, .optional_type, .tuple_type, .function_type => .{
                 .type = ast.extractType(expression.*),
             },
-            .call => |*call| self.evaluateCallExpression(location, call),
+            .call => |*call| self.evaluateCallExpression(location, call, expression.type),
             .method_call => self.fail(location, error.CannotEvaluate),
             .struct_type => unreachable,
             .jump => |statement| self.evaluateJump(location, statement),
@@ -264,6 +295,7 @@ pub const Evaluator = struct {
         }
         if (container != .slice) return self.readPlace(expression.location, try self.findPlace(expression.*));
         var slice_value = try self.evaluateExpression(access.value);
+        if (slice_value == .function) return self.fail(expression.location, error.CannotEvaluate);
         if (slice_value == .pointer) slice_value = try self.readPlace(access.value.location, slice_value.pointer);
         const slice = slice_value.slice;
         if (std.mem.eql(u8, access.field, "length")) return .{ .integer = .{ .unsigned = slice.length } };
@@ -317,20 +349,18 @@ pub const Evaluator = struct {
         return created;
     }
 
-    fn convert(self: *Evaluator, value: Value, value_type: types.Type, expected: types.Type) EvaluateError!Value {
+    pub fn convert(self: *Evaluator, location: token.Location, value: Value, value_type: types.Type, expected: types.Type) EvaluateError!Value {
         if (expected == .result and value_type != .result) {
-            if (types.isResultError(value_type, expected.result.*)) return .{ .failure = value.enumeration };
-            return self.convert(value, value_type, expected.result.value);
+            if (types.isErrorSet(value_type)) return .{ .failure = value.enumeration };
+            return self.convert(location, value, value_type, expected.result.value);
         }
-        if (countOptionals(value_type) >= countOptionals(expected)) return convertDirectly(value, value_type, expected);
-        const cell = try self.arena.allocator().create(Value);
-        cell.* = try self.copy(convertDirectly(value, value_type, expected.optional.child));
-        return .{ .optional = cell };
+        if (value == .function and expected == .slice) return self.fail(location, error.CannotEvaluate);
+        return convertDirectly(value, value_type, expected);
     }
 
     fn evaluateConverted(self: *Evaluator, expression: *const ast.Expression, expected: types.Type) EvaluateError!Value {
         const value = try self.evaluateExpression(expression);
-        return self.convert(value, expression.type.?, expected);
+        return self.convert(expression.location, value, expression.type.?, expected);
     }
 
     fn readResolution(self: *Evaluator, location: token.Location, resolution: ast.Resolution) EvaluateError!Value {
@@ -340,6 +370,7 @@ pub const Evaluator = struct {
             .type => |value_type| Value{ .type = value_type },
             .case => |case| Value{ .enumeration = .{ .case = &case.enumeration.cases[case.index] } },
             .parameter, .local, .element => (try self.findCell(location, resolution)).*,
+            .field => |field| try self.evaluateExpression(field),
             .typeclass_function, .typeclass_method, .builtin => return self.fail(location, error.CannotEvaluate),
         };
         if (value == .undefined) return self.fail(location, error.ReadUndefined);
@@ -356,15 +387,25 @@ pub const Evaluator = struct {
                 .element => |element| {
                     if (frame.elements.get(element)) |cell| return cell;
                 },
-                .constant, .function, .type, .typeclass_function, .typeclass_method, .case, .builtin => unreachable,
+                .constant, .function, .type, .field, .typeclass_function, .typeclass_method, .case, .builtin => unreachable,
             }
         }
         if (resolution == .local and resolution.local.kind == .constant_declaration) {
             const constant = resolution.local.kind.constant_declaration;
             const declared = ast.extractDeclaredType(constant.type, constant.value);
-            const cell = try self.arena.allocator().create(Value);
+            const allocator = self.arena.allocator();
+            const cell = try allocator.create(Value);
             cell.* = try self.copy(try self.evaluateConverted(&constant.value, declared));
+            if (self.frame) |frame| try frame.locals.put(allocator, resolution.local, cell);
             return cell;
+        }
+        if (self.frame != null and resolution == .element and resolution.element.statement.kind == .tuple_declaration) {
+            const element = resolution.element;
+            const declaration = &element.statement.kind.tuple_declaration;
+            if (!declaration.variable) {
+                try self.executeTupleDeclaration(element.statement, declaration);
+                return self.frame.?.elements.get(element).?;
+            }
         }
         return self.fail(location, error.CannotEvaluate);
     }
@@ -382,7 +423,7 @@ pub const Evaluator = struct {
                         .root_type = value_type,
                         .path = &.{},
                     },
-                    .function, .type, .typeclass_function, .typeclass_method, .case, .builtin => self.fail(location, error.CannotEvaluate),
+                    .function, .type, .field, .typeclass_function, .typeclass_method, .case, .builtin => self.fail(location, error.CannotEvaluate),
                 };
             },
             .field_access => |access| {
@@ -411,6 +452,7 @@ pub const Evaluator = struct {
             .composite_literal,
             .case_literal,
             .inferred_type,
+            .lambda,
             .slice_type,
             .slice,
             .pointer_type,
@@ -451,6 +493,7 @@ pub const Evaluator = struct {
                     if (position >= pointer.target.array.length) return self.fail(location, error.IndexOutOfRange);
                     return self.extendPlace(try self.expectPointer(location, value), @intCast(position));
                 }
+                if (value != .many) return self.fail(location, error.CannotEvaluate);
                 const many = value.many;
                 const element = many.index + @as(i128, @intCast(position));
                 const length = self.findArrayLength(many.array);
@@ -472,8 +515,8 @@ pub const Evaluator = struct {
     }
 
     fn findSliceElements(self: *const Evaluator, slice: Value.Slice) []Value {
-        if (slice.array.single) return @as(*[1]Value, self.locate(slice.array))[slice.start..][0..slice.length];
-        return self.locate(slice.array).aggregate[slice.start..][0..slice.length];
+        _ = self;
+        return Value.findSliceElements(slice);
     }
 
     fn extendPlace(self: *Evaluator, base: Value.Pointer, position: usize) EvaluateError!Value.Pointer {
@@ -485,9 +528,7 @@ pub const Evaluator = struct {
 
     fn locate(self: *const Evaluator, pointer: Value.Pointer) *Value {
         _ = self;
-        var current = pointer.root;
-        for (pointer.path) |position| current = &current.aggregate[position];
-        return current;
+        return Value.locate(pointer);
     }
 
     fn readPlace(self: *Evaluator, location: token.Location, pointer: Value.Pointer) EvaluateError!Value {
@@ -497,6 +538,7 @@ pub const Evaluator = struct {
     }
 
     fn expectPointer(self: *Evaluator, location: token.Location, value: Value) EvaluateError!Value.Pointer {
+        if (value == .function) return self.fail(location, error.CannotEvaluate);
         if (value != .pointer) return self.fail(location, error.ReadUndefined);
         return value.pointer;
     }
@@ -530,8 +572,13 @@ pub const Evaluator = struct {
         }
     }
 
-    fn evaluateCallExpression(self: *Evaluator, location: token.Location, call: *const ast.Call) EvaluateError!Value {
+    fn evaluateCallExpression(self: *Evaluator, location: token.Location, call: *const ast.Call, value_type: ?types.Type) EvaluateError!Value {
         const resolution = ast.extractResolution(call.callee);
+        if (resolution == .builtin and resolution.builtin == .some) {
+            const cell = try self.arena.allocator().create(Value);
+            cell.* = try self.copy(try self.evaluateConverted(&call.arguments[0].value, value_type.?.optional.child));
+            return .{ .optional = cell };
+        }
         if (resolution == .builtin) return self.evaluateBuiltin(location, call.*, resolution.builtin);
         if (resolution == .function) return self.copyElements(location, call);
         const case = &resolution.case.enumeration.cases[resolution.case.index];
@@ -542,6 +589,14 @@ pub const Evaluator = struct {
 
     fn evaluateBuiltin(self: *Evaluator, location: token.Location, call: ast.Call, builtin: ast.Builtin) EvaluateError!Value {
         if (builtin == .@"align" or builtin == .allocator or ast.isAtomicOperation(builtin)) return self.fail(location, error.CannotEvaluate);
+        if (builtin == .panic) {
+            const allocator = self.arena.allocator();
+            const value = try self.evaluateConverted(&call.arguments[0].value, try self.program.types.readOnlyBytes(allocator));
+            const message = try self.readText(allocator, location, value);
+            const failure = self.fail(location, error.Panic);
+            self.failure.?.message = try std.fmt.allocPrint(allocator, "panic: {s}", .{message});
+            return failure;
+        }
         if (builtin == .@"error") unreachable;
         if (ast.findWrappingOperator(builtin)) |operator| return self.evaluateWrapping(call, operator);
         const target = (try self.evaluateExpression(&call.arguments[0].value)).type;
@@ -562,7 +617,7 @@ pub const Evaluator = struct {
             },
             .cast => return self.castPointer(location, target.pointer, &call.arguments[1].value),
             .is_supported => return .{ .boolean = types.isAtomicType(target) },
-            .@"align", .@"error", .add_wrapping, .subtract_wrapping, .multiply_wrapping, .allocator => unreachable,
+            .some, .panic, .@"align", .@"error", .add_wrapping, .subtract_wrapping, .multiply_wrapping, .allocator => unreachable,
             .load, .store, .exchange, .exchange_if_equal, .exchange_if_equal_weak, .add, .subtract, .bit_and, .bit_or, .bit_xor => unreachable,
         }
     }
@@ -586,7 +641,7 @@ pub const Evaluator = struct {
     fn castPointer(self: *Evaluator, location: token.Location, target: *const types.Pointer, argument: *const ast.Expression) EvaluateError!Value {
         const value = try self.evaluateExpression(argument);
         if (value == .undefined) return self.fail(argument.location, error.ReadUndefined);
-        if (target.target == .void) return value;
+        if (target.target == .void or target.target == .function or value == .function) return value;
         const pointed = findPointedType(value) orelse return self.fail(location, error.CannotEvaluate);
         if (!std.meta.eql(pointed, target.target)) return self.fail(location, error.CannotEvaluate);
         if (target.many and value == .pointer) return .{ .many = buildMany(value.pointer) };
@@ -623,7 +678,7 @@ pub const Evaluator = struct {
             .combine => {
                 const left = try self.evaluateExpression(binary.left);
                 const right = try self.evaluateExpression(binary.right);
-                if (!isErrorSet(left) or !isErrorSet(right)) return self.fail(expression.location, error.NotErrorSet);
+                if (!types.isErrorSet(left.type) or !types.isErrorSet(right.type)) return self.fail(expression.location, error.NotErrorSet);
                 const allocator = self.arena.allocator();
                 return .{ .type = .{ .@"enum" = try self.program.types.addCombined(allocator, left.type.@"enum", right.type.@"enum") } };
             },
@@ -640,14 +695,17 @@ pub const Evaluator = struct {
             .result => {
                 const left = try self.evaluateExpression(binary.left);
                 const right = try self.evaluateExpression(binary.right);
-                if (!isErrorSet(left)) return self.fail(binary.left.location, error.ExpectedErrorSet);
+                if (!types.isErrorSet(left.type)) return self.fail(binary.left.location, error.ExpectedErrorSet);
                 const allocator = self.arena.allocator();
-                return .{ .type = .{ .result = try self.program.types.addResult(allocator, left.type.@"enum", right.type) } };
+                const result = self.program.types.addResult(allocator, left.type.@"enum", right.type) catch |failure| {
+                    return self.fail(binary.right.location, failure);
+                };
+                return .{ .type = .{ .result = result } };
             },
             .@"orelse" => {
                 const left = try self.evaluateExpression(binary.left);
                 const inner = left.optional orelse return self.evaluateExpression(binary.right);
-                if (expression.type.? == .optional) return left;
+                if (std.meta.eql(expression.type.?, binary.left.type.?)) return left;
                 return inner.*;
             },
             .@"catch" => {
@@ -668,6 +726,7 @@ pub const Evaluator = struct {
             .less_than, .less_than_or_equal, .greater_than, .greater_than_or_equal => {
                 const left = try self.evaluateExpression(binary.left);
                 const right = try self.evaluateExpression(binary.right);
+                if (left == .function or right == .function) return self.fail(expression.location, error.CannotEvaluate);
                 return .{ .boolean = compare(binary.operator, left, right) };
             },
             .multiply,
@@ -684,6 +743,7 @@ pub const Evaluator = struct {
                 const left = try self.evaluateExpression(binary.left);
                 const right = try self.evaluateExpression(binary.right);
                 const location = expression.location;
+                if (left == .function or right == .function) return self.fail(location, error.CannotEvaluate);
                 if (left == .many or right == .many) return self.computePointer(location, binary.operator, left, right);
                 const number = findNumber(expression.type.?);
                 if (left == .float) return .{ .float = computeFloat(binary.operator, number, left.float, right.float) };
@@ -809,6 +869,7 @@ pub const Evaluator = struct {
                 if (!pointer.many) {
                     break :base .{ try self.expectPointer(location, value), 0, @intCast(pointer.target.array.length) };
                 }
+                if (value != .many) return self.fail(location, error.CannotEvaluate);
                 if (value.many.index < 0) return self.fail(location, error.SliceOutOfRange);
                 const available = self.findArrayLength(value.many.array);
                 if (value.many.index > available) return self.fail(location, error.SliceOutOfRange);
@@ -866,15 +927,19 @@ pub const Evaluator = struct {
     }
 
     fn evaluateDetachedBranching(self: *Evaluator, expression: *const ast.Expression) EvaluateError!Value {
-        var frame: Frame = .{
+        var frame = self.detachedFrame();
+        self.frame = &frame;
+        defer self.frame = null;
+        return self.evaluateBranching(expression);
+    }
+
+    fn detachedFrame(self: *const Evaluator) Frame {
+        return .{
             .function = .{ .module = self.module_index, .declaration = 0 },
             .definition = &detached_definition,
             .parameters = &.{},
             .return_type = .void,
         };
-        self.frame = &frame;
-        defer self.frame = null;
-        return self.evaluateBranching(expression);
     }
 
     fn evaluateAddress(self: *Evaluator, operand: ast.Expression) EvaluateError!Value {
@@ -959,7 +1024,16 @@ pub const Evaluator = struct {
         const resolution = ast.extractResolution(call.callee);
         return switch (resolution) {
             .function => |function| function,
-            .parameter, .local, .constant, .element => (try self.readResolution(location, resolution)).function,
+            .parameter, .local, .constant, .element, .field => indirect: {
+                const value = try self.readResolution(location, resolution);
+                if (value != .function) return self.fail(location, error.InvalidFunctionPointerCall);
+                const expected = call.pointer_signature orelse return self.fail(location, error.CannotEvaluate);
+                const function = value.function;
+                const declaration = ast.findDeclaration(self.program.modules[function.module], function.declaration);
+                const signature = ast.extractFunctionSignature(declaration.*);
+                if (!ast.matchesFunctionSignature(signature, expected.*)) return self.fail(location, error.InvalidFunctionPointerCall);
+                break :indirect function;
+            },
             .type, .typeclass_function, .typeclass_method, .case, .builtin => self.fail(location, error.CannotEvaluate),
         };
     }
@@ -1131,7 +1205,7 @@ pub const Evaluator = struct {
         if (!isReturn(statement)) return self.executeOtherStatement(statement);
         const returned = findReturned(statement) orelse return .returned;
         const value = try self.evaluateExpression(returned);
-        self.frame.?.result = try self.convert(value, returned.type.?, self.frame.?.return_type);
+        self.frame.?.result = try self.convert(returned.location, value, returned.type.?, self.frame.?.return_type);
         return .returned;
     }
 
@@ -1262,6 +1336,7 @@ pub const Evaluator = struct {
             const current = try self.readPlace(target.location, place);
             const right = try self.evaluateExpression(&assignment.value);
             const location = target.location;
+            if (current == .function or right == .function) return self.fail(location, error.CannotEvaluate);
             if (current == .many) break :value try self.computePointer(location, operator.operator, current, right);
             const number = findNumber(target_type);
             if (current == .float) break :value Value{ .float = computeFloat(operator.operator, number, current.float, right.float) };
@@ -1561,12 +1636,15 @@ pub const EvaluationError = error{
     IndexOutOfRange,
     SliceOutOfRange,
     UnreachableReached,
+    Panic,
     ReadUndefined,
     ReversedRange,
     ExternalCall,
+    InvalidFunctionPointerCall,
     StepLimit,
     NotErrorSet,
     ExpectedErrorSet,
+    ErrorSetAsSuccess,
     ConversionOutOfRange,
     ErrorReturned,
     Jumped,
@@ -1615,12 +1693,15 @@ fn describeError(evaluation_error: EvaluationError) []const u8 {
         error.IndexOutOfRange => "index is outside the length",
         error.SliceOutOfRange => "slice bounds are outside the length or reversed",
         error.UnreachableReached => "unreachable code was reached",
+        error.Panic => "panic",
         error.ReadUndefined => "undefined is read",
         error.ReversedRange => "range starts after its end",
         error.ExternalCall => "external functions cannot run at compile time",
+        error.InvalidFunctionPointerCall => "pointer does not refer to a function of the expected type",
         error.AllocationAtCompileTime => "this value cannot be computed at compile time because it allocates",
         error.NotErrorSet => "only error sets can be combined",
         error.ExpectedErrorSet => "expected an error set before '!'",
+        error.ErrorSetAsSuccess => "the success type of a result cannot be an error set",
         error.ConversionOutOfRange => "value does not fit the type",
         error.ErrorReturned => "error returned",
         error.Jumped => "returned, broke or continued",
@@ -1679,15 +1760,7 @@ const Visited = struct {
     parent: ?*const Visited,
 };
 
-fn countOptionals(value_type: types.Type) usize {
-    var count: usize = 0;
-    var current = value_type;
-    while (current == .optional) : (current = current.optional.child) count += 1;
-    return count;
-}
-
 fn convertDirectly(value: Value, value_type: types.Type, expected: types.Type) Value {
-    if (value == .integer and expected == .number) return .{ .integer = value.integer.convert(expected.number).? };
     if (expected != .slice or value_type != .pointer) return value;
     const array = value_type.pointer.target.array;
     return .{ .slice = .{ .array = value.pointer, .start = 0, .length = @intCast(array.length) } };
@@ -1699,9 +1772,9 @@ fn isFloatType(number: types.NumberType) bool {
 
 fn findPointedType(value: Value) ?types.Type {
     return switch (value) {
-        .pointer => |pointer| findPlaceType(pointer),
+        .pointer => |pointer| Value.findPlaceType(pointer),
         .many => |many| {
-            const array = findPlaceType(many.array) orelse return null;
+            const array = Value.findPlaceType(many.array) orelse return null;
             if (many.array.single) return array;
             if (array != .array) return null;
             return array.array.element;
@@ -1713,27 +1786,12 @@ fn findPointedType(value: Value) ?types.Type {
 fn buildMany(pointer: Value.Pointer) Value.Many {
     if (pointer.path.len > 0) {
         const parent: Value.Pointer = .{ .root = pointer.root, .root_type = pointer.root_type, .path = pointer.path[0 .. pointer.path.len - 1], .text = pointer.text };
-        const parent_type = findPlaceType(parent);
+        const parent_type = Value.findPlaceType(parent);
         if (parent_type != null and parent_type.? == .array) return .{ .array = parent, .index = pointer.path[pointer.path.len - 1] };
     }
     var single = pointer;
     single.single = true;
     return .{ .array = single, .index = 0 };
-}
-
-fn findPlaceType(pointer: Value.Pointer) ?types.Type {
-    var current = pointer.root_type;
-    for (pointer.path) |position| current = findPartType(current, position) orelse return null;
-    return current;
-}
-
-fn findPartType(container: types.Type, position: usize) ?types.Type {
-    return switch (container) {
-        .array => |array| array.element,
-        .@"struct" => |struct_type| struct_type.fields[position].type,
-        .tuple => |tuple| tuple.elements[position],
-        else => null,
-    };
 }
 
 fn findStructType(expression: *const ast.Expression) ?*const ast.StructType {
@@ -1773,11 +1831,7 @@ fn findReturned(statement: *const ast.Statement) ?*const ast.Expression {
     };
 }
 
-fn isErrorSet(value: Value) bool {
-    return value.type == .@"enum" and value.type.@"enum".kind == .error_set;
-}
-
-fn findChosenBranch(matching: *const ast.Match, value_type: types.Type, matched: Value) usize {
+pub fn findChosenBranch(matching: *const ast.Match, value_type: types.Type, matched: Value) usize {
     for (matching.branches, 0..) |branch, position| {
         if (branch.cases.len == 0) return position;
         for (branch.cases) |case| {
@@ -1803,7 +1857,7 @@ fn isChosenCase(case: ast.BranchCase, value_type: types.Type, matched: Value) bo
 }
 
 fn findBranchValue(value_type: types.Type, branch: ast.Branch, name: ast.ElementName, place: Value.Pointer, matched: Value) Value {
-    if (branch.cases.len == 0) return findRemainingValue(name, matched);
+    if (branch.cases.len == 0) return findRemainingValue(value_type, name, matched);
     if (branch.naming == .value and branch.cases[0].kind == .case) return if (matched == .failure) .{ .enumeration = matched.failure } else matched;
     if (value_type == .result and matched != .failure) {
         if (name.pointer) return .{ .pointer = place };
@@ -1831,10 +1885,10 @@ fn findTuplePlace(value_type: types.Type, branch: ast.Branch, place: Value.Point
     return .{ .root = matched.optional.?, .root_type = value_type.optional.child, .path = &.{} };
 }
 
-fn findRemainingValue(name: ast.ElementName, matched: Value) Value {
+fn findRemainingValue(value_type: types.Type, name: ast.ElementName, matched: Value) Value {
     return switch (matched) {
         .failure => |failure| if (name.type.? == .result) matched else .{ .enumeration = failure },
-        .optional => |optional| if (name.type.? == .optional) matched else optional.?.*,
+        .optional => |optional| if (std.meta.eql(name.type.?, value_type)) matched else optional.?.*,
         else => matched,
     };
 }
@@ -1979,48 +2033,7 @@ fn compare(operator: ast.BinaryOperator, left: Value, right: Value) bool {
 }
 
 fn isEqual(one: Value, two: Value) bool {
-    return switch (one) {
-        .integer => |value| two == .integer and value.order(two.integer) == .eq,
-        .float => |value| two == .float and two.float == value,
-        .boolean => |value| two == .boolean and two.boolean == value,
-        .void => two == .void,
-        .undefined => false,
-        .optional => |optional| {
-            if (two != .optional) return false;
-            const inner = optional orelse return two.optional == null;
-            const other = two.optional orelse return false;
-            return isEqual(inner.*, other.*);
-        },
-        .aggregate => |elements| {
-            if (two != .aggregate or two.aggregate.len != elements.len) return false;
-            for (elements, two.aggregate) |element, other| {
-                if (!isEqual(element, other)) return false;
-            }
-            return true;
-        },
-        .pointer => |pointer| two == .pointer and isSamePlace(pointer, two.pointer),
-        .many => |many| two == .many and isSamePlace(many.array, two.many.array) and many.index == two.many.index,
-        .slice => |slice| {
-            if (two != .slice or !isSamePlace(slice.array, two.slice.array)) return false;
-            return slice.start == two.slice.start and slice.length == two.slice.length;
-        },
-        .function => |function| two == .function and std.meta.eql(function, two.function),
-        .type => |value_type| two == .type and std.meta.eql(value_type, two.type),
-        .enumeration => |enumeration| {
-            if (two != .enumeration or two.enumeration.case.tag != enumeration.case.tag) return false;
-            const inner = enumeration.value orelse return true;
-            return isEqual(inner.*, two.enumeration.value.?.*);
-        },
-        .failure => |failure| {
-            if (two != .failure or two.failure.case.tag != failure.case.tag) return false;
-            const inner = failure.value orelse return true;
-            return isEqual(inner.*, two.failure.value.?.*);
-        },
-    };
-}
-
-fn isSamePlace(one: Value.Pointer, two: Value.Pointer) bool {
-    return one.root == two.root and std.mem.eql(usize, one.path, two.path);
+    return one.isEqual(two);
 }
 
 fn isResult(expression: ast.Expression) bool {
@@ -2462,7 +2475,7 @@ test "ArrayList: grows in place or by moving and reports running out of memory a
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::container\nimport mn::convert::View\nimport mn::memory\nimport mn::memory::Allocator\nimport mn::memory::Deinit\nstruct Buffer\n    bytes: *[]u8\n    used: usize\n    last: usize\n    resizes: usize\n    frees: usize\ninstance Allocator(Buffer)\n\n    fn allocate(buffer: *Buffer, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (buffer.used + size > buffer.bytes.length) return memory::Error::OutOfMemory\n        buffer.last = buffer.used\n        buffer.used += size\n        return mn::cast(*[many]T, buffer.bytes[buffer.last..buffer.used].pointer)[0..count]\n    fn(type T) resize(buffer: *Buffer, items: *[]T, count: usize) -> bool\n        const size = mn::size(T) * count\n        if (items.length * mn::size(T) != buffer.used - buffer.last or buffer.last + size > buffer.bytes.length) return false\n        buffer.used = buffer.last + size\n        buffer.resizes += 1\n        return true\n    fn(type T) free(buffer: *Buffer, _: const(*[]T)) = buffer.frees += 1\nfn grow() -> memory::Error![4]usize\n    var storage: [256]u8 = undefined\n    var buffer = Buffer{ bytes = &storage, used = 0, last = 0, resizes = 0, frees = 0 }\n    var list = mn::container::ArrayList(u8)::init()\n    errdefer list.deinit() with &buffer\n    for (index in 0..20) try list.append(mn::truncate(u8, index)) with &buffer\n    const in_place = buffer.resizes\n    const ignored_30 = try buffer.allocate(u8, 4)\n    defer buffer.free(ignored_30)\n    for (index in 20..40) try list.append(mn::truncate(u8, index)) with &buffer\n    var sum: usize = 0\n    for (item in list.view_as(const(*[]u8))) sum += mn::convert(usize, item)\n    const length = list.length()\n    list.deinit() with &buffer\n    return { in_place, buffer.frees, length, sum }\nfn fill(list: *mn::container::ArrayList(u8), buffer: *Buffer, count: usize) -> memory::Error!u8\n    for (_ in 0..count) try list.append(3) with buffer\n    return 0\nfn exhaust() -> u8\n    var storage: [8]u8 = undefined\n    var buffer = Buffer{ bytes = &storage, used = 0, last = 0, resizes = 0, frees = 0 }\n    var list = mn::container::ArrayList(u8)::init()\n    defer list.deinit() with &buffer\n    const filled = fill(&list, &buffer, 8) catch return 1\n    const more = fill(&list, &buffer, 1) catch return 2\n    return filled + more\nconst GROW = grow() catch { 0, 0, 0, 0 }\nconst EXHAUST = exhaust()" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::container\nimport mn::convert::View\nimport mn::memory\nimport mn::memory::Allocator\nimport mn::memory::Deinit\nstruct Buffer\n    bytes: *[]u8\n    used: usize\n    last: usize\n    resizes: usize\n    frees: usize\ninstance Allocator(Buffer)\n\n    fn allocate(buffer: *Buffer, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (buffer.used + size > buffer.bytes.length) return memory::Error::OutOfMemory\n        buffer.last = buffer.used\n        buffer.used += size\n        return mn::cast(*[many]T, buffer.bytes[buffer.last..buffer.used].pointer)[0..count]\n    fn(type T) resize(buffer: *Buffer, items: *[]T, count: usize) -> bool\n        const size = mn::size(T) * count\n        if (items.length * mn::size(T) != buffer.used - buffer.last or buffer.last + size > buffer.bytes.length) return false\n        buffer.used = buffer.last + size\n        buffer.resizes += 1\n        return true\n    fn(type T) free(buffer: *Buffer, _: const(*[]T)) = buffer.frees += 1\nfn grow() -> memory::Error![4]usize\n    var storage: [256]u8 = undefined\n    var buffer = Buffer{ bytes = &storage, used = 0, last = 0, resizes = 0, frees = 0 }\n    var list = mn::container::ArrayList(u8)::init()\n    with &buffer\n    errdefer list.deinit()\n    for (index in 0..20) try list.append(mn::truncate(u8, index))\n    const in_place = buffer.resizes\n    const ignored_30 = try buffer.allocate(u8, 4)\n    defer buffer.free(ignored_30)\n    for (index in 20..40) try list.append(mn::truncate(u8, index))\n    var sum: usize = 0\n    for (item in list.view_as(const(*[]u8))) sum += mn::convert(usize, item)\n    const length = list.length()\n    list.deinit()\n    return { in_place, buffer.frees, length, sum }\nfn fill(list: *mn::container::ArrayList(u8), buffer: *Buffer, count: usize) -> memory::Error!u8\n    with buffer\n    for (_ in 0..count) try list.append(3)\n    return 0\nfn exhaust() -> u8\n    var storage: [8]u8 = undefined\n    var buffer = Buffer{ bytes = &storage, used = 0, last = 0, resizes = 0, frees = 0 }\n    var list = mn::container::ArrayList(u8)::init()\n    with &buffer\n    defer list.deinit()\n    const filled = fill(&list, &buffer, 8) catch return 1\n    const more = fill(&list, &buffer, 1) catch return 2\n    return filled + more\nconst GROW = grow() catch { 0, 0, 0, 0 }\nconst EXHAUST = exhaust()" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -2490,7 +2503,7 @@ test "ArrayList: appends a slice at compile time, growing once in place or by mo
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::container\nimport mn::convert::View\nimport mn::memory\nimport mn::memory::Allocator\nimport mn::memory::Deinit\nstruct Buffer\n    bytes: *[]u8\n    used: usize\n    last: usize\n    resizes: usize\n    frees: usize\ninstance Allocator(Buffer)\n\n    fn allocate(buffer: *Buffer, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (buffer.used + size > buffer.bytes.length) return memory::Error::OutOfMemory\n        buffer.last = buffer.used\n        buffer.used += size\n        return mn::cast(*[many]T, buffer.bytes[buffer.last..buffer.used].pointer)[0..count]\n    fn(type T) resize(buffer: *Buffer, items: *[]T, count: usize) -> bool\n        const size = mn::size(T) * count\n        if (items.length * mn::size(T) != buffer.used - buffer.last or buffer.last + size > buffer.bytes.length) return false\n        buffer.used = buffer.last + size\n        buffer.resizes += 1\n        return true\n    fn(type T) free(buffer: *Buffer, _: const(*[]T)) = buffer.frees += 1\nfn extend() -> memory::Error![6]usize\n    var storage: [256]u8 = undefined\n    var buffer = Buffer{ bytes = &storage, used = 0, last = 0, resizes = 0, frees = 0 }\n    var list = mn::container::ArrayList(u8)::init()\n    errdefer list.deinit() with &buffer\n    try list.append_slice(\"\") with &buffer\n    const empty = buffer.used\n    try list.append_slice(\"abc\") with &buffer\n    try list.append_slice(\"defghijklm\") with &buffer\n    const in_place = buffer.resizes\n    const ignored = try buffer.allocate(u8, 4)\n    defer buffer.free(ignored)\n    try list.append_slice(\"0123456789ABCDEFGHIJ\") with &buffer\n    const moved = buffer.frees\n    try list.append('!') with &buffer\n    const kept = memory::equal(list.view_as(const(*[]u8)), \"abcdefghijklm0123456789ABCDEFGHIJ!\")\n    const used = buffer.used\n    list.deinit() with &buffer\n    return { empty, in_place, moved, buffer.resizes, used, if (kept) 1 else 0 }\nconst EXTEND = extend() catch { 0, 0, 0, 0, 0, 0 }" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::container\nimport mn::convert::View\nimport mn::memory\nimport mn::memory::Allocator\nimport mn::memory::Deinit\nstruct Buffer\n    bytes: *[]u8\n    used: usize\n    last: usize\n    resizes: usize\n    frees: usize\ninstance Allocator(Buffer)\n\n    fn allocate(buffer: *Buffer, type T, count: usize) -> memory::Error!*[]T\n        const size = mn::size(T) * count\n        if (buffer.used + size > buffer.bytes.length) return memory::Error::OutOfMemory\n        buffer.last = buffer.used\n        buffer.used += size\n        return mn::cast(*[many]T, buffer.bytes[buffer.last..buffer.used].pointer)[0..count]\n    fn(type T) resize(buffer: *Buffer, items: *[]T, count: usize) -> bool\n        const size = mn::size(T) * count\n        if (items.length * mn::size(T) != buffer.used - buffer.last or buffer.last + size > buffer.bytes.length) return false\n        buffer.used = buffer.last + size\n        buffer.resizes += 1\n        return true\n    fn(type T) free(buffer: *Buffer, _: const(*[]T)) = buffer.frees += 1\nfn extend() -> memory::Error![6]usize\n    var storage: [256]u8 = undefined\n    var buffer = Buffer{ bytes = &storage, used = 0, last = 0, resizes = 0, frees = 0 }\n    var list = mn::container::ArrayList(u8)::init()\n    with &buffer\n    errdefer list.deinit()\n    try list.append_slice(\"\")\n    const empty = buffer.used\n    try list.append_slice(\"abc\")\n    try list.append_slice(\"defghijklm\")\n    const in_place = buffer.resizes\n    const ignored = try buffer.allocate(u8, 4)\n    defer buffer.free(ignored)\n    try list.append_slice(\"0123456789ABCDEFGHIJ\")\n    const moved = buffer.frees\n    try list.append('!')\n    const kept = memory::equal(list.view_as(const(*[]u8)), \"abcdefghijklm0123456789ABCDEFGHIJ!\")\n    const used = buffer.used\n    list.deinit()\n    return { empty, in_place, moved, buffer.resizes, used, if (kept) 1 else 0 }\nconst EXTEND = extend() catch { 0, 0, 0, 0, 0, 0 }" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -2645,6 +2658,32 @@ test "castPointer: rejects a cast to another target type at compile time" {
 
     try std.testing.expectError(error.CannotEvaluate, analyzer.analyze());
     try std.testing.expectEqual(token.Location{ .row = 4, .column = 19 }, analyzer.failure.?.location.?);
+}
+
+test "castPointer: rejects calling mismatched signatures and data addresses at compile time" {
+    const declarations = [_][]const u8{
+        "const callback = mn::cast(*fn() -> i32, &identity)\n    return callback()",
+        "const callback = mn::cast(*fn(u32) -> u32, &identity)\n    _ = callback(1)\n    return 0",
+        "const callback = mn::cast(*fn() -> i32, &DATA)\n    return callback()",
+        "const bytes = mn::cast(*[many]u8, &identity)\n    return mn::convert(i32, bytes[0])",
+    };
+    for (declarations, 0..) |body, index| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        var program_directory = std.testing.tmpDir(.{});
+        defer program_directory.cleanup();
+        const program_path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &program_directory.sub_path });
+        var loader = @import("loader.zig").Loader.init(program_path, program_path);
+        const source = try std.fmt.allocPrint(allocator, "import mn\nconst DATA: i32 = 7\nfn identity(value: i32) -> i32 = value\nfn run() -> i32\n    {s}\nconst RESULT = run()", .{body});
+        try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = source });
+        try loader.loadMainModule(&arena, std.testing.io, "main");
+        var type_registry: types.Registry = .{};
+        var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+        const expected = if (index == declarations.len - 1) error.CannotEvaluate else error.InvalidFunctionPointerCall;
+        try std.testing.expectError(expected, analyzer.analyze());
+        try std.testing.expectEqual(6, analyzer.failure.?.location.?.row);
+    }
 }
 
 test "evaluateBuiltin: rejects aligning a pointer at compile time" {
@@ -3276,13 +3315,13 @@ test "evaluateJump: returns, breaks and continues from inside an expression at c
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "error Failure\n    Bad\nfn parse(text: u8) -> Failure!u8\n    if (text == 0) return Failure::Bad\n    return text\nfn safe(text: u8) -> u8\n    const digit = parse(text) catch return 9\n    return digit\nfn total(values: [4]?i32) -> i32\n    var sum: i32 = 0\n    var index: usize = 0\n    while index < 4\n        index += 1\n        const value = values[index - 1] orelse continue\n        sum += value\n    return sum\nfn first(values: [4]?i32) -> i32\n    var index: usize = 0\n    @outer while true\n        while index < 4\n            const value = values[index] orelse break @outer\n            index += 1\n            if (value > 2) return value\n    return -1\nfn guard(value: ?i32, log: *i32) -> i32\n    defer log.* = log.* * 10 + 1\n    const found = value orelse return 0\n    defer log.* = log.* * 10 + 2\n    return found\nfn check() -> [7]i32\n    var missing_log: i32 = 0\n    const missing = guard(null, &missing_log)\n    var present_log: i32 = 0\n    const present = guard(5, &present_log)\n    const one: [4]?i32 = { 1, null, 3, null }\n    const two: [4]?i32 = { 1, 2, 4, null }\n    const three: [4]?i32 = { 1, null, 4, 0 }\n    return { total(one), first(two), first(three), missing * 100 + missing_log, present * 100 + present_log, safe(0), safe(4) }\nconst RESULTS = check()" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nerror Failure\n    Bad\nfn parse(text: u8) -> Failure!u8\n    if (text == 0) return Failure::Bad\n    return text\nfn safe(text: u8) -> u8\n    const digit = parse(text) catch return 9\n    return digit\nfn total(values: [4]?i32) -> i32\n    var sum: i32 = 0\n    var index: usize = 0\n    while index < 4\n        index += 1\n        const value = values[index - 1] orelse continue\n        sum += value\n    return sum\nfn first(values: [4]?i32) -> i32\n    var index: usize = 0\n    @outer while true\n        while index < 4\n            const value = values[index] orelse break @outer\n            index += 1\n            if (value > 2) return value\n    return -1\nfn guard(value: ?i32, log: *i32) -> i32\n    defer log.* = log.* * 10 + 1\n    const found = value orelse return 0\n    defer log.* = log.* * 10 + 2\n    return found\nfn check() -> [7]i32\n    var missing_log: i32 = 0\n    const missing = guard(null, &missing_log)\n    var present_log: i32 = 0\n    const present = guard(mn::some(5), &present_log)\n    const one: [4]?i32 = { mn::some(1), null, mn::some(3), null }\n    const two: [4]?i32 = { mn::some(1), mn::some(2), mn::some(4), null }\n    const three: [4]?i32 = { mn::some(1), null, mn::some(4), mn::some(0) }\n    return { total(one), first(two), first(three), missing * 100 + missing_log, present * 100 + present_log, mn::convert(i32, safe(0)), mn::convert(i32, safe(4)) }\nconst RESULTS = check()" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
     _ = try analyzer.analyze();
 
-    const elements = loader.modules.items[0].declarations[7].kind.constant_declaration.known.?.aggregate;
+    const elements = loader.modules.items[0].declarations[8].kind.constant_declaration.known.?.aggregate;
     try std.testing.expectEqual(Value{ .integer = .{ .signed = 4 } }, elements[0]);
     try std.testing.expectEqual(Value{ .integer = .{ .signed = 4 } }, elements[1]);
     try std.testing.expectEqual(Value{ .integer = .{ .signed = -1 } }, elements[2]);
@@ -3363,16 +3402,16 @@ test "evaluateBranching: gives the value of a match branch converted to the writ
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn grade(score: u8, bonus: u8) -> u16\n    return match score\n        case (0) bonus\n        case (1, 2) 300\n        else 400\nconst ZERO = grade(0, 7)\nconst TWO = grade(2, 7)\nconst OTHER = grade(9, 7)" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nfn grade(score: u8, bonus: u8) -> u16\n    return match score\n        case (0) mn::convert(u16, bonus)\n        case (1, 2) 300\n        else 400\nconst ZERO = grade(0, 7)\nconst TWO = grade(2, 7)\nconst OTHER = grade(9, 7)" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
     _ = try analyzer.analyze();
 
     const declarations = loader.modules.items[0].declarations;
-    try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 7 } }, declarations[1].kind.constant_declaration.known.?.*);
-    try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 300 } }, declarations[2].kind.constant_declaration.known.?.*);
-    try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 400 } }, declarations[3].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 7 } }, declarations[2].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 300 } }, declarations[3].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 400 } }, declarations[4].kind.constant_declaration.known.?.*);
 }
 
 test "evaluateBranching: takes the value of the block a compile-time condition chooses" {
@@ -3964,6 +4003,37 @@ test "executeMatch: takes the value of a result whose type is a type constructor
     try std.testing.expectEqual(Value{ .integer = .{ .signed = 1 } }, declarations[7].kind.constant_declaration.known.?.*);
 }
 
+test "executeMatch: binds compile-time arguments at the declared optional type" {
+    const source =
+        \\import mn
+        \\fn select(comptime mode: ?u8) -> u8
+        \\    return match mode
+        \\        case (u8 as number) number
+        \\        case (null) 0
+        \\
+        \\const present = select(mn::some(7))
+        \\const absent = select(null)
+        \\const supplied: ?u8 = mn::some(8)
+        \\const wrapped = select(supplied)
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &program_directory.sub_path });
+    var loader = @import("loader.zig").Loader.init(program_path, program_path);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = source });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+
+    const declarations = loader.modules.items[0].declarations;
+    try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 7 } }, declarations[2].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 0 } }, declarations[3].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 8 } }, declarations[5].kind.constant_declaration.known.?.*);
+}
+
 test "executeMatch: runs the branch of an optional and writes through a pointer to its value" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -3974,15 +4044,15 @@ test "executeMatch: runs the branch of an optional and writes through a pointer 
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn bump(start: ?i64) -> i64\n    var value = start\n    match value\n        case (i64 as *count) count.* += 1\n        case (null) return 0\n    return value orelse unreachable\nconst BUMPED = bump(4)\nconst NOTHING = bump(null)" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nfn bump(start: ?i64) -> i64\n    var value = start\n    match value\n        case (i64 as *count) count.* += 1\n        case (null) return 0\n    return value orelse unreachable\nconst BUMPED = bump(mn::some(4))\nconst NOTHING = bump(null)" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
     _ = try analyzer.analyze();
 
     const declarations = loader.modules.items[0].declarations;
-    try std.testing.expectEqual(Value{ .integer = .{ .signed = 5 } }, declarations[1].kind.constant_declaration.known.?.*);
-    try std.testing.expectEqual(Value{ .integer = .{ .signed = 0 } }, declarations[2].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .integer = .{ .signed = 5 } }, declarations[2].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .integer = .{ .signed = 0 } }, declarations[3].kind.constant_declaration.known.?.*);
 }
 
 test "executeMatch: binds the smallest type of what is left and an error named in a case" {
@@ -4027,20 +4097,20 @@ test "executeMatch: binds what is left of an optional, an enum and an integer" {
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn find(mode: i32) -> ?i32\n    if (mode == 0) return 4\n    return null\nenum Kind\n    One\n    Two\nfn optional_left(mode: i32) -> i32\n    match find(mode)\n        case (null) return 0\n        else (_ as rest) return rest\nfn optional_same(mode: i32) -> ?i32\n    match find(mode)\n        else (_ as rest) return rest\nfn optional_value(mode: i32) -> i32\n    match find(mode)\n        case (i32) return 1\n        else _ as rest\n            return rest orelse 9\nfn kind_left(kind: Kind) -> bool\n    match kind\n        case (One) return false\n        else (_ as rest) return rest == Kind::Two\nfn integer_left(mode: i32) -> i32\n    match mode\n        case (0) return 1\n        else (_ as rest) return rest + 1\nconst OPTIONAL_VALUE: i32 = optional_left(0)\nconst OPTIONAL_NULL: i32 = optional_left(1)\nconst SAME_VALUE: i32 = optional_same(0) orelse 7\nconst SAME_NULL: i32 = optional_same(1) orelse 7\nconst NULL_LEFT: i32 = optional_value(1)\nconst KIND: bool = kind_left(Kind::Two)\nconst INTEGER: i32 = integer_left(4)\n" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nfn find(mode: i32) -> ?i32\n    if (mode == 0) return mn::some(4)\n    return null\nenum Kind\n    One\n    Two\nfn optional_left(mode: i32) -> i32\n    match find(mode)\n        case (null) return 0\n        else (_ as rest) return rest\nfn optional_same(mode: i32) -> ?i32\n    match find(mode)\n        else (_ as rest) return rest\nfn optional_value(mode: i32) -> i32\n    match find(mode)\n        case (i32) return 1\n        else _ as rest\n            return rest orelse 9\nfn kind_left(kind: Kind) -> bool\n    match kind\n        case (One) return false\n        else (_ as rest) return rest == Kind::Two\nfn integer_left(mode: i32) -> i32\n    match mode\n        case (0) return 1\n        else (_ as rest) return rest + 1\nconst OPTIONAL_VALUE: i32 = optional_left(0)\nconst OPTIONAL_NULL: i32 = optional_left(1)\nconst SAME_VALUE: i32 = optional_same(0) orelse 7\nconst SAME_NULL: i32 = optional_same(1) orelse 7\nconst NULL_LEFT: i32 = optional_value(1)\nconst KIND: bool = kind_left(Kind::Two)\nconst INTEGER: i32 = integer_left(4)\n" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
     _ = try analyzer.analyze();
 
     const declarations = loader.modules.items[0].declarations;
-    try std.testing.expectEqual(Value{ .integer = .{ .signed = 4 } }, declarations[7].kind.constant_declaration.known.?.*);
-    try std.testing.expectEqual(Value{ .integer = .{ .signed = 0 } }, declarations[8].kind.constant_declaration.known.?.*);
-    try std.testing.expectEqual(Value{ .integer = .{ .signed = 4 } }, declarations[9].kind.constant_declaration.known.?.*);
-    try std.testing.expectEqual(Value{ .integer = .{ .signed = 7 } }, declarations[10].kind.constant_declaration.known.?.*);
-    try std.testing.expectEqual(Value{ .integer = .{ .signed = 9 } }, declarations[11].kind.constant_declaration.known.?.*);
-    try std.testing.expectEqual(Value{ .boolean = true }, declarations[12].kind.constant_declaration.known.?.*);
-    try std.testing.expectEqual(Value{ .integer = .{ .signed = 5 } }, declarations[13].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .integer = .{ .signed = 4 } }, declarations[8].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .integer = .{ .signed = 0 } }, declarations[9].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .integer = .{ .signed = 4 } }, declarations[10].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .integer = .{ .signed = 7 } }, declarations[11].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .integer = .{ .signed = 9 } }, declarations[12].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .boolean = true }, declarations[13].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .integer = .{ .signed = 5 } }, declarations[14].kind.constant_declaration.known.?.*);
 }
 
 test "executeFunction: runs a function with a type left unknown for each argument at compile time" {
@@ -4142,7 +4212,7 @@ test "executeIteration: calls next on a copy of the iterator until it gives null
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::iterator\nstruct Countdown\n    count: u32\ninstance mn::iterator::Iterator(Countdown, u32)\n\n    fn next(iterator: *Countdown) -> ?u32\n        if (iterator.count == 0) return null\n        iterator.count -= 1\n        return iterator.count + 1\nfn total(start: u32) -> [2]u32\n    var sum: u32 = 0\n    var countdown = Countdown{ count = start }\n    for (value in countdown) sum += value\n    countdown.count += 1\n    return { sum, countdown.count }\nfn indexes(count: usize) -> usize\n    var sum: usize = 0\n    const range = 2..count\n    for index in range\n        if (index == 4) continue\n        sum += index\n    return sum\nconst TOTAL = total(3)\nconst INDEXES = indexes(6)" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::iterator\nstruct Countdown\n    count: u32\ninstance mn::iterator::Iterator(Countdown, u32)\n\n    fn next(iterator: *Countdown) -> ?u32\n        if (iterator.count == 0) return null\n        iterator.count -= 1\n        return mn::some(iterator.count + 1)\nfn total(start: u32) -> [2]u32\n    var sum: u32 = 0\n    var countdown = Countdown{ count = start }\n    for (value in countdown) sum += value\n    countdown.count += 1\n    return { sum, countdown.count }\nfn indexes(count: usize) -> usize\n    var sum: usize = 0\n    const range = 2..count\n    for index in range\n        if (index == 4) continue\n        sum += index\n    return sum\nconst TOTAL = total(3)\nconst INDEXES = indexes(6)" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
@@ -4165,14 +4235,14 @@ test "executeIteration: goes over the cursor of a written instance of Iterable b
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, "library");
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn::iterator::Iterable\nimport mn::iterator::Iterator\n\nstruct Data\n    count: u32\n\n\ninstance Iterator(Data, u32)\n\n    fn next(data: *Self) -> ?u32\n        if (data.count == 0) return null\n        data.count -= 1\n        return data.count + 1\n\n\ninstance Iterable(Data, Data)\n\n    fn iterator(data: Self) -> Self = { count = data.count - 1 }\n\n\nfn total(start: u32) -> u32\n    var sum: u32 = 0\n    for (value in Data{ count = start }) sum += value\n    return sum\n\n\nconst TOTAL = total(3)\n" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nimport mn::iterator::Iterable\nimport mn::iterator::Iterator\n\nstruct Data\n    count: u32\n\n\ninstance Iterator(Data, u32)\n\n    fn next(data: *Data) -> ?u32\n        if (data.count == 0) return null\n        data.count -= 1\n        return mn::some(data.count + 1)\n\n\ninstance Iterable(Data, Data)\n\n    fn iterator(data: Data) -> Data = { count = data.count - 1 }\n\n\nfn total(start: u32) -> u32\n    var sum: u32 = 0\n    for (value in Data{ count = start }) sum += value\n    return sum\n\n\nconst TOTAL = total(3)\n" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
     _ = try analyzer.analyze();
 
     const declarations = loader.modules.items[0].declarations;
-    try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 3 } }, declarations[8].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 3 } }, declarations[9].kind.constant_declaration.known.?.*);
 }
 
 test "executeIteration: zips iterators until the shortest ends" {
@@ -4268,15 +4338,15 @@ test "enterCondition: binds the value of an optional in an if and runs the else 
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn pick(value: ?i64) -> i64\n    if (value as found) return found * 2\n    else return 1\nconst SOME = pick(4)\nconst NONE = pick(null)" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nfn pick(value: ?i64) -> i64\n    if (value as found) return found * 2\n    else return 1\nconst SOME = pick(mn::some(4))\nconst NONE = pick(null)" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
     _ = try analyzer.analyze();
 
     const declarations = loader.modules.items[0].declarations;
-    try std.testing.expectEqual(Value{ .integer = .{ .signed = 8 } }, declarations[1].kind.constant_declaration.known.?.*);
-    try std.testing.expectEqual(Value{ .integer = .{ .signed = 1 } }, declarations[2].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .integer = .{ .signed = 8 } }, declarations[2].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .integer = .{ .signed = 1 } }, declarations[3].kind.constant_declaration.known.?.*);
 }
 
 test "enterCondition: writes through a pointer to the value of an optional in an if" {
@@ -4289,14 +4359,14 @@ test "enterCondition: writes through a pointer to the value of an optional in an
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn bump(start: ?i64) -> i64\n    var value = start\n    if (value as *count) count.* += 10\n    return value orelse 0\nconst BUMPED = bump(1)" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nfn bump(start: ?i64) -> i64\n    var value = start\n    if (value as *count) count.* += 10\n    return value orelse 0\nconst BUMPED = bump(mn::some(1))" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
     _ = try analyzer.analyze();
 
     const declarations = loader.modules.items[0].declarations;
-    try std.testing.expectEqual(Value{ .integer = .{ .signed = 11 } }, declarations[1].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .integer = .{ .signed = 11 } }, declarations[2].kind.constant_declaration.known.?.*);
 }
 
 test "enterCondition: takes the value of an optional apart and writes through a pointer to an element" {
@@ -4309,15 +4379,15 @@ test "enterCondition: takes the value of an optional apart and writes through a 
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn bump(start: ?[i64, i64]) -> i64\n    var value = start\n    if (value as { first, *second }) second.* += first\n    while value as { first, second }\n        return first * 100 + second\n    return 0\nconst BUMPED = bump({ 1, 2 })\nconst NONE = bump(null)" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nfn bump(start: ?[i64, i64]) -> i64\n    var value = start\n    if (value as { first, *second }) second.* += first\n    while value as { first, second }\n        return first * 100 + second\n    return 0\nconst BUMPED = bump(mn::some({ 1, 2 }))\nconst NONE = bump(null)" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
     _ = try analyzer.analyze();
 
     const declarations = loader.modules.items[0].declarations;
-    try std.testing.expectEqual(Value{ .integer = .{ .signed = 103 } }, declarations[1].kind.constant_declaration.known.?.*);
-    try std.testing.expectEqual(Value{ .integer = .{ .signed = 0 } }, declarations[2].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .integer = .{ .signed = 103 } }, declarations[2].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .integer = .{ .signed = 0 } }, declarations[3].kind.constant_declaration.known.?.*);
 }
 
 test "enterCondition: writes a name after as var without writing the tested optional" {
@@ -4330,15 +4400,15 @@ test "enterCondition: writes a name after as var without writing the tested opti
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn pair(start: i64) -> ?[i64, i64] = return { start, start + 1 }\nfn bump(start: ?i64) -> i64\n    if start as var count\n        count += 10\n        return count * 100 + (start orelse 0)\n    return 0\nfn sum(start: i64) -> i64\n    if pair(start) as var { first, second }\n        first += 1\n        second += first\n        return second\n    return 0\nconst BUMPED = bump(1)\nconst SUMMED = sum(2)" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nfn pair(start: i64) -> ?[i64, i64] = return mn::some({ start, start + 1 })\nfn bump(start: ?i64) -> i64\n    if start as var count\n        count += 10\n        return count * 100 + (start orelse 0)\n    return 0\nfn sum(start: i64) -> i64\n    if pair(start) as var { first, second }\n        first += 1\n        second += first\n        return second\n    return 0\nconst BUMPED = bump(mn::some(1))\nconst SUMMED = sum(2)" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
     _ = try analyzer.analyze();
 
     const declarations = loader.modules.items[0].declarations;
-    try std.testing.expectEqual(Value{ .integer = .{ .signed = 1101 } }, declarations[3].kind.constant_declaration.known.?.*);
-    try std.testing.expectEqual(Value{ .integer = .{ .signed = 6 } }, declarations[4].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .integer = .{ .signed = 1101 } }, declarations[4].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .integer = .{ .signed = 6 } }, declarations[5].kind.constant_declaration.known.?.*);
 }
 
 test "enterCondition: writes through a pointer name after as var and writes the name beside it without writing the optional" {
@@ -4351,13 +4421,13 @@ test "enterCondition: writes through a pointer name after as var and writes the 
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn bump(start: ?[i64, i64]) -> i64\n    var value = start\n    if value as var { count, *total }\n        count += 10\n        total.* += count\n    if value as { first, second }\n        return first * 100 + second\n    return 0\nconst BUMPED = bump({ 1, 2 })" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nfn bump(start: ?[i64, i64]) -> i64\n    var value = start\n    if value as var { count, *total }\n        count += 10\n        total.* += count\n    if value as { first, second }\n        return first * 100 + second\n    return 0\nconst BUMPED = bump(mn::some({ 1, 2 }))" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
     _ = try analyzer.analyze();
 
-    try std.testing.expectEqual(Value{ .integer = .{ .signed = 113 } }, loader.modules.items[0].declarations[1].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .integer = .{ .signed = 113 } }, loader.modules.items[0].declarations[2].kind.constant_declaration.known.?.*);
 }
 
 test "enterCondition: evaluates the optional of a while loop before each run" {
@@ -4370,14 +4440,14 @@ test "enterCondition: evaluates the optional of a while loop before each run" {
         &.{ ".zig-cache", "tmp", &program_directory.sub_path },
     );
     var loader = @import("loader.zig").Loader.init(program_path, program_path);
-    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "fn next(count: *u8) -> ?u8\n    if (count.* == 0) return null\n    count.* -= 1\n    return count.*\nfn total(start: u8) -> u8\n    var count = start\n    var sum: u8 = 0\n    while (next(&count) as value) sum += value\n    else sum += 10\n    return sum\nconst TOTAL = total(4)" });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = "import mn\nfn next(count: *u8) -> ?u8\n    if (count.* == 0) return null\n    count.* -= 1\n    return mn::some(count.*)\nfn total(start: u8) -> u8\n    var count = start\n    var sum: u8 = 0\n    while (next(&count) as value) sum += value\n    else sum += 10\n    return sum\nconst TOTAL = total(4)" });
     try loader.loadMainModule(&arena, std.testing.io, "main");
     var type_registry: types.Registry = .{};
     var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
     _ = try analyzer.analyze();
 
     const declarations = loader.modules.items[0].declarations;
-    try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 16 } }, declarations[2].kind.constant_declaration.known.?.*);
+    try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 16 } }, declarations[3].kind.constant_declaration.known.?.*);
 }
 
 test "executeWhile: runs a loop with compound assignments" {

@@ -8,16 +8,16 @@ inline struct CString
 
 instance To(const(*[]u8), CString)
 
-    fn to(text: Self, type U) -> !U
+    fn to(text: const(*[]u8), type U) -> !U
         const bytes = try memory::allocate(u8, text.length + 1)
         memory::copy(bytes[..text.length], text)
         bytes[text.length] = 0
-        return { pointer = bytes.pointer }
+        return { private.pointer = bytes.pointer }
 
 
 instance ToOwned(*[]u8, CString)
 
-    fn to_owned(text: *Self) -> !CString
+    fn to_owned(text: **[]u8) -> !CString
         const length = text.*.length
         var bytes = text.*
         if length > 0 and memory::resize(bytes, length + 1)
@@ -27,12 +27,12 @@ instance ToOwned(*[]u8, CString)
             memory::copy(bytes[..length], text.*)
             memory::free(text.*)
         bytes[length] = 0
-        return { pointer = bytes.pointer }
+        return { private.pointer = bytes.pointer }
 
 
 instance Deinit(CString)
 
-    fn deinit(string: *Self)
+    fn deinit(string: *CString)
         var length: usize = 0
-        while (string.pointer[length] != 0) length += 1
-        memory::free(string.pointer[0..length + 1])
+        while (string.private.pointer[length] != 0) length += 1
+        memory::free(string.private.pointer[0..length + 1])

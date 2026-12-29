@@ -127,20 +127,42 @@ fn buildProgram(
         const failure = loader.failure orelse return load_error;
         return report(allocator, io, stderr, &loader, failure, &.{});
     };
+    return buildTarget(arena, io, stderr, paths, &loader, .{
+        .kind = .executable,
+        .output = build.output,
+        .libraries = build.libraries,
+        .kept_names = kept_names,
+    });
+}
 
+fn buildTarget(
+    arena: *std.heap.ArenaAllocator,
+    io: std.Io,
+    stderr: *std.Io.Writer,
+    paths: Paths,
+    loader: *Loader,
+    target: struct {
+        kind: c.Target,
+        output: ?[]const u8,
+        libraries: []const []const u8,
+        kept_names: []const []const u8,
+    },
+) !u8 {
+    const allocator = arena.allocator();
     var type_registry: types.Registry = .{};
-    var analyzer = Analyzer.init(arena, io, &loader, &type_registry);
+    var analyzer = Analyzer.init(arena, io, loader, &type_registry);
     const program = analyzer.analyze() catch |analyze_error| {
         const failure = analyzer.failure orelse return analyze_error;
-        return report(allocator, io, stderr, &loader, failure, try analyzer.collectCallTrace(allocator, failure));
+        return report(allocator, io, stderr, loader, failure, try analyzer.collectCallTrace(allocator, failure));
     };
 
     var generator = c.Generator.init(program);
-    generator.executable_path = build.output;
-    generator.libraries = build.libraries;
-    generator.kept_directories = try std.mem.concat(allocator, []const u8, &.{ &.{ test_output_directory, script_output_directory }, kept_names });
+    generator.target = target.kind;
+    generator.artifact_path = target.output;
+    generator.libraries = target.libraries;
+    generator.kept_directories = try std.mem.concat(allocator, []const u8, &.{ &.{ test_output_directory, script_output_directory }, target.kept_names });
     const output_path = try std.fs.path.join(allocator, &.{ paths.project, output_directory });
-    return generate(allocator, io, stderr, paths, output_path, &loader, &generator);
+    return generate(allocator, io, stderr, paths, output_path, loader, &generator);
 }
 
 fn resolveTest(
@@ -184,8 +206,8 @@ fn buildTests(
     const output_path = try std.fs.path.join(allocator, &.{ paths.project, output_directory, test_output_directory });
     const executable_path = try std.fs.path.join(allocator, &.{ output_path, test_executable_name });
     var generator = c.Generator.init(program);
-    generator.tests = test_modules;
-    generator.executable_path = executable_path;
+    generator.target = .{ .tests = test_modules };
+    generator.artifact_path = executable_path;
     generator.libraries = tests.libraries;
     const status = try generate(allocator, io, stderr, paths, output_path, &loader, &generator);
     if (status != 0) return status;
@@ -207,7 +229,7 @@ fn runBuildScript(
     const allocator = arena.allocator();
     if (!try hasBuildScript(allocator, io, paths)) return reportMessage(stderr, "'" ++ script_file ++ "' does not exist");
     const description = try configure(arena, io, stderr, paths) orelse return 1;
-    const name = command_name orelse return buildExecutables(arena, io, stderr, paths, description);
+    const name = command_name orelse return buildTargets(arena, io, stderr, paths, description);
     return runCommand(allocator, io, stderr, paths, description, name);
 }
 
@@ -246,7 +268,7 @@ fn configure(
     const output_path = try std.fs.path.join(allocator, &.{ paths.project, output_directory, script_output_directory });
     const executable_path = try std.fs.path.join(allocator, &.{ output_path, runner_executable_name });
     var generator = c.Generator.init(program);
-    generator.executable_path = executable_path;
+    generator.artifact_path = executable_path;
     if (try generate(allocator, io, stderr, paths, output_path, &loader, &generator) != 0) return null;
 
     const description_path = try std.fs.path.join(allocator, &.{ output_path, description_file });
@@ -271,7 +293,7 @@ fn configure(
     return description;
 }
 
-fn buildExecutables(
+fn buildTargets(
     arena: *std.heap.ArenaAllocator,
     io: std.Io,
     stderr: *std.Io.Writer,
@@ -290,6 +312,31 @@ fn buildExecutables(
         if (status != 0) return status;
         const end = std.mem.findScalar(u8, executable.name, '/') orelse executable.name.len;
         try kept_names.append(allocator, executable.name[0..end]);
+    }
+    for (description.libraries) |library| {
+        if (library.name.len == 0 or std.mem.findScalar(u8, library.name, '/') != null or std.mem.findScalar(u8, library.name, 0) != null) {
+            return reportMessage(stderr, "a library needs a nonempty file name without a directory");
+        }
+        const name = try std.fmt.allocPrint(allocator, "lib{s}.so", .{library.name});
+        for (kept_names.items) |kept| {
+            if (std.mem.eql(u8, kept, name)) {
+                return reportMessage(stderr, try std.fmt.allocPrint(allocator, "two build targets write '{s}'", .{name}));
+            }
+        }
+        const source = try std.fs.path.join(allocator, &.{ paths.project, library.source });
+        var loader = Loader.init(source, paths.compiler);
+        loader.loadLibraryModules(arena, io, library.exposed_functions, library.exposed_modules) catch |load_error| {
+            const failure = loader.failure orelse return load_error;
+            return report(allocator, io, stderr, &loader, failure, &.{});
+        };
+        const status = try buildTarget(arena, io, stderr, paths, &loader, .{
+            .kind = .library,
+            .output = try std.fs.path.join(allocator, &.{ paths.project, output_directory, name }),
+            .libraries = library.libraries,
+            .kept_names = kept_names.items,
+        });
+        if (status != 0) return status;
+        try kept_names.append(allocator, name);
     }
     return 0;
 }
@@ -498,11 +545,11 @@ test "run: builds every executable that build.mn adds, each linked with its own 
     defer project_directory.cleanup();
     const paths: Paths = .{ .compiler = "library", .generator = "generators/c", .project = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &project_directory.sub_path }) };
     const program = "import mn\nimport mn::process::{ self, stdout }\n\nexternal fn cbrt(value: f64) -> f64\n\n\nfn main -> !void\n    try stdout.println(\"{}\", { root(process::arguments()) })\n\n\nfn root(arguments: const(*[]const(*[]u8))) -> f64 = cbrt(mn::convert(f64, arguments.length + 27))\n";
-    const script = "import mn::build::{ Build, Executable }\n\n\nfn build(build: *Build) -> !void\n    var first = Executable::init({ name = \"first\", main = \"source/first.mn\" })\n    try first.link_system_library(\"m\")\n    try build.add_executable(first)\n";
+    const script = "import mn\nimport mn::build::{ Build, Executable }\n\n\nfn build(build: *Build) -> !void\n    var first = Executable::init({ name = mn::some(\"first\"), main = \"source/first.mn\" })\n    try first.link_system_library(\"m\")\n    try build.add_executable(first)\n";
     try project_directory.dir.createDirPath(io, "source");
     try project_directory.dir.writeFile(io, .{ .sub_path = "source/first.mn", .data = program });
     try project_directory.dir.writeFile(io, .{ .sub_path = "source/second.mn", .data = program });
-    try project_directory.dir.writeFile(io, .{ .sub_path = "build.mn", .data = script ++ "    try build.add_executable(Executable::init({ name = \"second\", main = \"source/second.mn\" }))\n" });
+    try project_directory.dir.writeFile(io, .{ .sub_path = "build.mn", .data = script ++ "    try build.add_executable(Executable::init({ name = mn::some(\"second\"), main = \"source/second.mn\" }))\n" });
     var unlinked: std.Io.Writer.Allocating = .init(allocator);
     var linked: std.Io.Writer.Allocating = .init(allocator);
 
@@ -510,7 +557,7 @@ test "run: builds every executable that build.mn adds, each linked with its own 
     try std.testing.expectEqualStrings("error: gcc could not build the executable\n", unlinked.written());
     try std.testing.expectEqual(.file, (try project_directory.dir.statFile(io, "build/first", .{})).kind);
     try std.testing.expectError(error.FileNotFound, project_directory.dir.statFile(io, "build/second", .{}));
-    try project_directory.dir.writeFile(io, .{ .sub_path = "build.mn", .data = script ++ "    var second = Executable::init({ name = \"second\", main = \"source/second.mn\" })\n    try second.link_system_library(\"m\")\n    try build.add_executable(second)\n" });
+    try project_directory.dir.writeFile(io, .{ .sub_path = "build.mn", .data = script ++ "    var second = Executable::init({ name = mn::some(\"second\"), main = \"source/second.mn\" })\n    try second.link_system_library(\"m\")\n    try build.add_executable(second)\n" });
     try std.testing.expectEqual(0, try run(&arena, io, &linked.writer, paths, (try parseCommand(allocator, &.{ "monolith", "build" })).?));
     for ([_][]const u8{ "first", "second" }) |name| {
         const executable = try std.fs.path.join(allocator, &.{ paths.project, "build", name });
@@ -519,6 +566,72 @@ test "run: builds every executable that build.mn adds, each linked with its own 
     }
     try std.testing.expectEqual(.file, (try project_directory.dir.statFile(io, "build/script/runner", .{})).kind);
     try std.testing.expectEqualStrings("", linked.written());
+}
+
+test "run: builds shared libraries beside an executable and exposes only selected functions and public module members" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var project_directory = std.testing.tmpDir(.{});
+    defer project_directory.cleanup();
+    const paths: Paths = .{ .compiler = "library", .generator = "generators/c", .project = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &project_directory.sub_path }) };
+    try project_directory.dir.createDirPath(io, "source/geometry");
+    try project_directory.dir.createDirPath(io, "other");
+    try project_directory.dir.writeFile(io, .{ .sub_path = "source/main.mn", .data = "fn main = noop\n" });
+    try project_directory.dir.writeFile(io, .{ .sub_path = "source/arithmetic.mn", .data = "fn add(left: i32, right: i32) -> i32 = left + right\nfn subtract(left: i32, right: i32) -> i32 = left - right\n" });
+    try project_directory.dir.writeFile(io, .{ .sub_path = "source/geometry/module.mn", .data =
+        \\public import arithmetic::add as sum
+        \\public import geometry::shapes
+        \\import arithmetic::subtract
+        \\import mn::process
+        \\
+        \\inline struct Length
+        \\    value: i32
+        \\
+        \\private fn twice(value: i32) -> i32 = sum(value, value)
+        \\fn perimeter(side: Length) -> Length = { value = twice(twice(side.value)) }
+        \\fn argument_count -> usize = process::arguments().length
+        \\
+    });
+    try project_directory.dir.writeFile(io, .{ .sub_path = "source/geometry/shapes.mn", .data = "fn shape -> i32 = 1\n" });
+    try project_directory.dir.writeFile(io, .{ .sub_path = "source/gallery.mn", .data = "public import geometry as figures\n" });
+    try project_directory.dir.writeFile(io, .{ .sub_path = "other/numbers.mn", .data = "external fn cbrt(value: f64) -> f64\nfn root(value: f64) -> f64 = cbrt(value)\n" });
+    try project_directory.dir.writeFile(io, .{ .sub_path = "build.mn", .data =
+        \\import mn::build::{ Build, Executable, Library }
+        \\
+        \\fn build(build: *Build) -> !void
+        \\    try build.add_executable(Executable::init({}))
+        \\    var first = Library::init({ name = "first" })
+        \\    try first.expose_function("arithmetic::add")
+        \\    try first.expose_function("gallery::figures::sum")
+        \\    try first.expose_module("gallery::figures")
+        \\    try build.add_library(first)
+        \\    var second = Library::init({ name = "second", source_directory = "other" })
+        \\    try second.expose_function("numbers::root")
+        \\    try second.link_system_library("m")
+        \\    try build.add_library(second)
+        \\
+    });
+    var built: std.Io.Writer.Allocating = .init(allocator);
+    const status = try run(&arena, io, &built.writer, paths, (try parseCommand(allocator, &.{ "monolith", "build" })).?);
+    try std.testing.expectEqualStrings("", built.written());
+    try std.testing.expectEqual(0, status);
+    try std.testing.expectEqual(.file, (try project_directory.dir.statFile(io, "build/main", .{})).kind);
+    var first = try std.DynLib.open(try std.fs.path.join(allocator, &.{ paths.project, "build/libfirst.so" }));
+    defer first.close();
+    const Addition = *const fn (i32, i32) callconv(.c) i32;
+    try std.testing.expectEqual(42, first.lookup(Addition, "add").?(20, 22));
+    try std.testing.expectEqual(42, first.lookup(Addition, "sum").?(30, 12));
+    try std.testing.expectEqual(24, first.lookup(*const fn (i32) callconv(.c) i32, "perimeter").?(6));
+    try std.testing.expect(first.lookup(*anyopaque, "argument_count") != null);
+    for ([_][:0]const u8{ "main", "subtract", "twice", "shape", "mn_geometry_perimeter", "mn_arithmetic_add", "mn_runtime_process_arguments" }) |hidden| {
+        try std.testing.expectEqual(null, first.lookup(*anyopaque, hidden));
+    }
+    var second = try std.DynLib.open(try std.fs.path.join(allocator, &.{ paths.project, "build/libsecond.so" }));
+    defer second.close();
+    try std.testing.expect(second.lookup(*anyopaque, "root") != null);
+    try std.testing.expectEqual(null, second.lookup(*anyopaque, "add"));
 }
 
 test "run: runs a command that build.mn adds only when asked for by its name, in the project, passing on its exit status, beside a directory build holding modules" {
@@ -597,7 +710,7 @@ test "run: builds the two executables and runs the test suite of a build.mn that
     try project_directory.dir.createDirPath(io, "source");
     try project_directory.dir.writeFile(io, .{ .sub_path = "source/engine.mn", .data = engine });
     try project_directory.dir.writeFile(io, .{ .sub_path = "source/main.mn", .data = "fn main = noop\n" });
-    try project_directory.dir.writeFile(io, .{ .sub_path = "build.mn", .data = "import mn::build::{ Build, Executable, TestSuite }\n\n\nfn build(build: *Build) -> !void\n    var engine = Executable::init({ name = \"engine\", main = \"source/engine.mn\" })\n    try engine.link_system_library(\"m\")\n    try build.add_executable(engine)\n\n    try build.add_executable(Executable::init())\n\n    var suite = TestSuite::init()\n    try suite.link_system_library(\"m\")\n    try build.add_test_suite(suite)\n\n    try build.add_command(\"check\", \"sh\", { \"-c\", \"exit 0\" })\n" });
+    try project_directory.dir.writeFile(io, .{ .sub_path = "build.mn", .data = "import mn\nimport mn::build::{ Build, Executable, TestSuite }\n\n\nfn build(build: *Build) -> !void\n    var engine = Executable::init({ name = mn::some(\"engine\"), main = \"source/engine.mn\" })\n    try engine.link_system_library(\"m\")\n    try build.add_executable(engine)\n\n    try build.add_executable(Executable::init({}))\n\n    var suite = TestSuite::init({})\n    try suite.link_system_library(\"m\")\n    try build.add_test_suite(suite)\n\n    try build.add_command(\"check\", \"sh\", { \"-c\", \"exit 0\" })\n" });
     var built: std.Io.Writer.Allocating = .init(allocator);
     var tested: std.Io.Writer.Allocating = .init(allocator);
 
@@ -623,7 +736,7 @@ test "run: reports a build.mn whose build returns an error after creating values
     const paths: Paths = .{ .compiler = "library", .generator = "generators/c", .project = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &project_directory.sub_path }) };
     try project_directory.dir.createDirPath(io, "source");
     try project_directory.dir.writeFile(io, .{ .sub_path = "source/main.mn", .data = "fn main = noop\n" });
-    try project_directory.dir.writeFile(io, .{ .sub_path = "build.mn", .data = "import mn::build::{ Build, Executable }\n\n\nerror Failure\n    Broken\n\n\nfn build(build: *Build) -> !void\n    var program = Executable::init()\n    try program.link_system_library(\"m\")\n    try build.add_executable(program)\n    return Failure::Broken\n" });
+    try project_directory.dir.writeFile(io, .{ .sub_path = "build.mn", .data = "import mn::build::{ Build, Executable }\n\n\nerror Failure\n    Broken\n\n\nfn build(build: *Build) -> !void\n    var program = Executable::init({})\n    try program.link_system_library(\"m\")\n    try build.add_executable(program)\n    return Failure::Broken\n" });
     var stderr: std.Io.Writer.Allocating = .init(allocator);
 
     try std.testing.expectEqual(1, try run(&arena, io, &stderr.writer, paths, (try parseCommand(allocator, &.{ "monolith", "build" })).?));

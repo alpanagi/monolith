@@ -1,3 +1,4 @@
+import mn
 import mn::memory::Deinit
 
 
@@ -42,7 +43,7 @@ typeclass Encoder(type E)
     fn begin_tuple(self: *E) -> !void
     fn end_tuple(self: *E) -> !void
     fn variant(self: *E, name: const(*[]u8), number: usize) -> !void
-    fn(type T: Encode(_, E)) encode(self: *E, value: const(*T)) -> !void
+    fn(type T: Encode(T, E)) encode(self: *E, value: const(*T)) -> !void
 
 
 typeclass Decode(type T, type D: Decoder)
@@ -79,197 +80,197 @@ typeclass Decoder(type D)
     fn field(self: *D, name: const(*[]u8)) -> !void
     fn tuple(self: *D) -> !void
     fn variant(self: *D, names: const(*[]const(*[]u8))) -> !usize
-    fn decode(self: *D, type T: Decode(_, D)) -> !T
+    fn decode(self: *D, type T: Decode(T, D)) -> !T
 
 
 instance(type E: Encoder) Encode(i8, E)
 
-    fn encode(value: const(*Self), encoder: *E) -> !void = encoder.i8(value.*)
+    fn encode(value: const(*i8), encoder: *E) -> !void = encoder.i8(value.*)
 
 
 instance(type D: Decoder) Decode(i8, D)
 
-    fn decode(decoder: *D) -> !Self = decoder.i8()
+    fn decode(decoder: *D) -> !i8 = decoder.i8()
 
 
 instance(type E: Encoder) Encode(i16, E)
 
-    fn encode(value: const(*Self), encoder: *E) -> !void = encoder.i16(value.*)
+    fn encode(value: const(*i16), encoder: *E) -> !void = encoder.i16(value.*)
 
 
 instance(type D: Decoder) Decode(i16, D)
 
-    fn decode(decoder: *D) -> !Self = decoder.i16()
+    fn decode(decoder: *D) -> !i16 = decoder.i16()
 
 
 instance(type E: Encoder) Encode(i32, E)
 
-    fn encode(value: const(*Self), encoder: *E) -> !void = encoder.i32(value.*)
+    fn encode(value: const(*i32), encoder: *E) -> !void = encoder.i32(value.*)
 
 
 instance(type D: Decoder) Decode(i32, D)
 
-    fn decode(decoder: *D) -> !Self = decoder.i32()
+    fn decode(decoder: *D) -> !i32 = decoder.i32()
 
 
 instance(type E: Encoder) Encode(i64, E)
 
-    fn encode(value: const(*Self), encoder: *E) -> !void = encoder.i64(value.*)
+    fn encode(value: const(*i64), encoder: *E) -> !void = encoder.i64(value.*)
 
 
 instance(type D: Decoder) Decode(i64, D)
 
-    fn decode(decoder: *D) -> !Self = decoder.i64()
+    fn decode(decoder: *D) -> !i64 = decoder.i64()
 
 
 instance(type E: Encoder) Encode(i128, E)
 
-    fn encode(value: const(*Self), encoder: *E) -> !void = encoder.i128(value.*)
+    fn encode(value: const(*i128), encoder: *E) -> !void = encoder.i128(value.*)
 
 
 instance(type D: Decoder) Decode(i128, D)
 
-    fn decode(decoder: *D) -> !Self = decoder.i128()
+    fn decode(decoder: *D) -> !i128 = decoder.i128()
 
 
 instance(type E: Encoder) Encode(isize, E)
 
-    fn encode(value: const(*Self), encoder: *E) -> !void = encoder.isize(value.*)
+    fn encode(value: const(*isize), encoder: *E) -> !void = encoder.isize(value.*)
 
 
 instance(type D: Decoder) Decode(isize, D)
 
-    fn decode(decoder: *D) -> !Self = decoder.isize()
+    fn decode(decoder: *D) -> !isize = decoder.isize()
 
 
 instance(type E: Encoder) Encode(u8, E)
 
-    fn encode(value: const(*Self), encoder: *E) -> !void = encoder.u8(value.*)
+    fn encode(value: const(*u8), encoder: *E) -> !void = encoder.u8(value.*)
 
 
 instance(type D: Decoder) Decode(u8, D)
 
-    fn decode(decoder: *D) -> !Self = decoder.u8()
+    fn decode(decoder: *D) -> !u8 = decoder.u8()
 
 
 instance(type E: Encoder) Encode(u16, E)
 
-    fn encode(value: const(*Self), encoder: *E) -> !void = encoder.u16(value.*)
+    fn encode(value: const(*u16), encoder: *E) -> !void = encoder.u16(value.*)
 
 
 instance(type D: Decoder) Decode(u16, D)
 
-    fn decode(decoder: *D) -> !Self = decoder.u16()
+    fn decode(decoder: *D) -> !u16 = decoder.u16()
 
 
 instance(type E: Encoder) Encode(u32, E)
 
-    fn encode(value: const(*Self), encoder: *E) -> !void = encoder.u32(value.*)
+    fn encode(value: const(*u32), encoder: *E) -> !void = encoder.u32(value.*)
 
 
 instance(type D: Decoder) Decode(u32, D)
 
-    fn decode(decoder: *D) -> !Self = decoder.u32()
+    fn decode(decoder: *D) -> !u32 = decoder.u32()
 
 
 instance(type E: Encoder) Encode(u64, E)
 
-    fn encode(value: const(*Self), encoder: *E) -> !void = encoder.u64(value.*)
+    fn encode(value: const(*u64), encoder: *E) -> !void = encoder.u64(value.*)
 
 
 instance(type D: Decoder) Decode(u64, D)
 
-    fn decode(decoder: *D) -> !Self = decoder.u64()
+    fn decode(decoder: *D) -> !u64 = decoder.u64()
 
 
 instance(type E: Encoder) Encode(u128, E)
 
-    fn encode(value: const(*Self), encoder: *E) -> !void = encoder.u128(value.*)
+    fn encode(value: const(*u128), encoder: *E) -> !void = encoder.u128(value.*)
 
 
 instance(type D: Decoder) Decode(u128, D)
 
-    fn decode(decoder: *D) -> !Self = decoder.u128()
+    fn decode(decoder: *D) -> !u128 = decoder.u128()
 
 
 instance(type E: Encoder) Encode(usize, E)
 
-    fn encode(value: const(*Self), encoder: *E) -> !void = encoder.usize(value.*)
+    fn encode(value: const(*usize), encoder: *E) -> !void = encoder.usize(value.*)
 
 
 instance(type D: Decoder) Decode(usize, D)
 
-    fn decode(decoder: *D) -> !Self = decoder.usize()
+    fn decode(decoder: *D) -> !usize = decoder.usize()
 
 
 instance(type E: Encoder) Encode(f16, E)
 
-    fn encode(value: const(*Self), encoder: *E) -> !void = encoder.f16(value.*)
+    fn encode(value: const(*f16), encoder: *E) -> !void = encoder.f16(value.*)
 
 
 instance(type D: Decoder) Decode(f16, D)
 
-    fn decode(decoder: *D) -> !Self = decoder.f16()
+    fn decode(decoder: *D) -> !f16 = decoder.f16()
 
 
 instance(type E: Encoder) Encode(f32, E)
 
-    fn encode(value: const(*Self), encoder: *E) -> !void = encoder.f32(value.*)
+    fn encode(value: const(*f32), encoder: *E) -> !void = encoder.f32(value.*)
 
 
 instance(type D: Decoder) Decode(f32, D)
 
-    fn decode(decoder: *D) -> !Self = decoder.f32()
+    fn decode(decoder: *D) -> !f32 = decoder.f32()
 
 
 instance(type E: Encoder) Encode(f64, E)
 
-    fn encode(value: const(*Self), encoder: *E) -> !void = encoder.f64(value.*)
+    fn encode(value: const(*f64), encoder: *E) -> !void = encoder.f64(value.*)
 
 
 instance(type D: Decoder) Decode(f64, D)
 
-    fn decode(decoder: *D) -> !Self = decoder.f64()
+    fn decode(decoder: *D) -> !f64 = decoder.f64()
 
 
 instance(type E: Encoder) Encode(f128, E)
 
-    fn encode(value: const(*Self), encoder: *E) -> !void = encoder.f128(value.*)
+    fn encode(value: const(*f128), encoder: *E) -> !void = encoder.f128(value.*)
 
 
 instance(type D: Decoder) Decode(f128, D)
 
-    fn decode(decoder: *D) -> !Self = decoder.f128()
+    fn decode(decoder: *D) -> !f128 = decoder.f128()
 
 
 instance(type E: Encoder) Encode(bool, E)
 
-    fn encode(value: const(*Self), encoder: *E) -> !void = encoder.bool(value.*)
+    fn encode(value: const(*bool), encoder: *E) -> !void = encoder.bool(value.*)
 
 
 instance(type D: Decoder) Decode(bool, D)
 
-    fn decode(decoder: *D) -> !Self = decoder.bool()
+    fn decode(decoder: *D) -> !bool = decoder.bool()
 
 
 instance(type E: Encoder) Encode(const(*[]u8), E)
 
-    fn encode(value: const(*Self), encoder: *E) -> !void = encoder.byte_slice(value.*)
+    fn encode(value: const(*const(*[]u8)), encoder: *E) -> !void = encoder.byte_slice(value.*)
 
 
 instance(type E: Encoder) Encode(*[]u8, E)
 
-    fn encode(value: const(*Self), encoder: *E) -> !void = encoder.byte_slice(value.*)
+    fn encode(value: const(**[]u8), encoder: *E) -> !void = encoder.byte_slice(value.*)
 
 
 instance(type D: Decoder) Decode(*[]u8, D)
 
-    fn decode(decoder: *D) -> !Self = decoder.byte_slice()
+    fn decode(decoder: *D) -> !*[]u8 = decoder.byte_slice()
 
 
-instance(type A: Encode(_, E), type E: Encoder) Encode(?A, E)
+instance(type A: Encode(A, E), type E: Encoder) Encode(?A, E)
 
-    fn encode(value: const(*Self), encoder: *E) -> !void
+    fn encode(value: const(*?A), encoder: *E) -> !void
         if value.* as *inner
             try encoder.present()
             try encoder.encode(inner)
@@ -277,17 +278,17 @@ instance(type A: Encode(_, E), type E: Encoder) Encode(?A, E)
             try encoder.absent()
 
 
-instance(type A: Decode(_, D), type D: Decoder) Decode(?A, D)
+instance(type A: Decode(A, D), type D: Decoder) Decode(?A, D)
 
-    fn decode(decoder: *D) -> !Self
+    fn decode(decoder: *D) -> !?A
         if (!try decoder.is_present()) return null
-        const inner = try decoder.decode(A)
-        return inner
+        const inner = try Decoder::decode(decoder, A)
+        return mn::some(inner)
 
 
-instance(type A: Encode(_, E), type E: Encoder, comptime N: usize) Encode([N]A, E)
+instance(type A: Encode(A, E), type E: Encoder, comptime N: usize) Encode([N]A, E)
 
-    fn encode(value: const(*Self), encoder: *E) -> !void
+    fn encode(value: const(*[N]A), encoder: *E) -> !void
         try encoder.begin_sequence()
         if N > 0
             for *element in value
@@ -295,17 +296,17 @@ instance(type A: Encode(_, E), type E: Encoder, comptime N: usize) Encode([N]A, 
         try encoder.end_sequence()
 
 
-instance(type A: Decode(_, D) and Deinit, type D: Decoder, comptime N: usize) Decode([N]A, D)
+instance(type A: Decode(A, D) and Deinit, type D: Decoder, comptime N: usize) Decode([N]A, D)
 
-    fn decode(decoder: *D) -> !Self
+    fn decode(decoder: *D) -> ![N]A
         try decoder.sequence()
-        var elements: Self = undefined
+        var elements: [N]A = undefined
         if N > 0
             var count: usize = 0
             errdefer drain_elements(A, N, &elements, count)
             while !try decoder.has_sequence_ended()
                 if (count == N) return Error::Malformed
-                const element = try decoder.decode(A)
+                const element = try Decoder::decode(decoder, A)
                 elements[count] = element
                 count += 1
             if (count < N) return Error::Malformed

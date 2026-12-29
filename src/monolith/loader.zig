@@ -21,6 +21,7 @@ const script_module_name = "build";
 pub const Loader = struct {
     program_path: []const u8,
     compiler_path: []const u8,
+    exposures: ?[]const Exposure = null,
     test_directory: ?TestDirectory = null,
     runner_file: ?[]const u8 = null,
     modules: std.ArrayList(ast.Module) = .empty,
@@ -42,6 +43,79 @@ pub const Loader = struct {
         const path = try allocator.dupe([]const u8, &.{name});
         _ = try self.loadModule(arena, io, path, try self.buildOuterFileName(allocator, path));
         try self.loadReferencedModules(arena, io, false);
+    }
+
+    pub fn loadLibraryModules(
+        self: *Loader,
+        arena: *std.heap.ArenaAllocator,
+        io: std.Io,
+        functions: []const []const u8,
+        modules: []const []const u8,
+    ) !void {
+        const allocator = arena.allocator();
+        try self.expectDirectory(allocator, io, self.program_path);
+        try self.expectProgramLayout(allocator, io);
+        var exposures: std.ArrayList(Exposure) = .empty;
+        for (functions) |path| try exposures.append(allocator, try self.loadExposure(arena, io, path, .function));
+        for (modules) |path| try exposures.append(allocator, try self.loadExposure(arena, io, path, .module));
+        self.exposures = exposures.items;
+        try self.loadReferencedModules(arena, io, false);
+    }
+
+    fn loadExposure(
+        self: *Loader,
+        arena: *std.heap.ArenaAllocator,
+        io: std.Io,
+        path: []const u8,
+        kind: enum { function, module },
+    ) !Exposure {
+        const allocator = arena.allocator();
+        const parts = try parseExposurePath(allocator, path) orelse {
+            self.failure = .{ .message = try std.fmt.allocPrint(allocator, "invalid exposed {t} path '{s}'", .{ kind, path }) };
+            return error.InvalidModuleName;
+        };
+        if (kind == .function and parts.len < 2) {
+            self.failure = .{ .message = try std.fmt.allocPrint(allocator, "the exposed function '{s}' needs a module path", .{path}) };
+            return error.InvalidModuleName;
+        }
+        const module_path = if (kind == .function) parts[0 .. parts.len - 1] else parts;
+        var imports: std.ArrayList(ast.Path) = .empty;
+        if (try self.loadExposedNamespace(arena, io, module_path, &imports)) |namespace| {
+            if (namespace.module) |module| {
+                return .{ .module = module, .function = if (kind == .function) parts[parts.len - 1] else null };
+            }
+        }
+        const module = try std.mem.join(allocator, "::", module_path);
+        self.failure = .{ .message = try std.fmt.allocPrint(allocator, "there is no module {s}", .{module}) };
+        return error.ModuleNotFound;
+    }
+
+    fn loadExposedNamespace(
+        self: *Loader,
+        arena: *std.heap.ArenaAllocator,
+        io: std.Io,
+        path: ast.Path,
+        imports: *std.ArrayList(ast.Path),
+    ) LoadError!?Namespace {
+        const allocator = arena.allocator();
+        var namespace = try self.loadNamespace(arena, io, path[0..1]) orelse return null;
+        for (path[1..]) |name| {
+            const member = try std.mem.concat(allocator, []const u8, &.{ namespace.path, &.{name} });
+            if (try self.loadNamespace(arena, io, member)) |child| {
+                namespace = child;
+                continue;
+            }
+            const module = namespace.module orelse return null;
+            const import = findImport(self.modules.items[module], name) orelse return null;
+            if (!import.public) return null;
+            for (imports.items) |previous| {
+                if (previous.ptr == import.path.ptr) return null;
+            }
+            try imports.append(allocator, import.path);
+            defer _ = imports.pop();
+            namespace = try self.loadExposedNamespace(arena, io, import.path, imports) orelse return null;
+        }
+        return namespace;
     }
 
     pub fn loadTestModules(
@@ -440,6 +514,7 @@ pub const Loader = struct {
 
         try self.modules.append(allocator, .{
             .path = path,
+            .source_file = file,
             .declarations = module.declarations,
             .paths = module.paths,
             .has_range = module.has_range,
@@ -486,6 +561,11 @@ pub const Loader = struct {
 const TestDirectory = struct {
     path: []const u8,
     name: []const u8,
+};
+
+pub const Exposure = struct {
+    module: usize,
+    function: ?[]const u8,
 };
 
 pub const Namespace = struct {
@@ -561,7 +641,7 @@ fn findBuiltinNamespace(builtin: ast.Builtin) ?[]const u8 {
         .is_supported, .load, .store, .exchange, .exchange_if_equal, .exchange_if_equal_weak => "atomic",
         .add, .subtract, .bit_and, .bit_or, .bit_xor => "atomic",
         .allocator => "memory",
-        .size, .alignment, .convert, .truncate, .cast, .@"align" => null,
+        .some, .panic, .size, .alignment, .convert, .truncate, .cast, .@"align" => null,
     };
 }
 
@@ -593,6 +673,17 @@ fn isSameDirectory(
     const real_one = try std.Io.Dir.cwd().realPathFileAlloc(io, one, allocator);
     const real_two = try std.Io.Dir.cwd().realPathFileAlloc(io, two, allocator);
     return std.mem.eql(u8, real_one, real_two);
+}
+
+fn parseExposurePath(allocator: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error!?ast.Path {
+    var parts: std.ArrayList([]const u8) = .empty;
+    var names = std.mem.splitSequence(u8, path, "::");
+    while (names.next()) |name| {
+        if (!isWord(name) or std.mem.eql(u8, name, "_")) return null;
+        if (parts.items.len == 0 and !isRootModuleName(name) and !isLanguageModule(name)) return null;
+        try parts.append(allocator, name);
+    }
+    return parts.items;
 }
 
 fn isWord(name: []const u8) bool {
@@ -631,6 +722,30 @@ fn isDirectory(io: std.Io, path: []const u8) LoadError!bool {
         else => return stat_error,
     };
     return stat.kind == .directory;
+}
+
+test "loadLibraryModules: follows public module aliases without crossing ordinary imports or loading unrelated files" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &program_directory.sub_path });
+    try program_directory.dir.createDirPath(io, "geometry");
+    try program_directory.dir.writeFile(io, .{ .sub_path = "geometry/area.mn", .data = "fn square(side: i32) -> i32 = side * side" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "gallery.mn", .data = "public import geometry as shapes\nimport geometry as hidden\n" });
+    try program_directory.dir.writeFile(io, .{ .sub_path = "unrelated.mn", .data = "invalid source" });
+    var loader = Loader.init(program_path, program_path);
+    try loader.loadLibraryModules(&arena, io, &.{"gallery::shapes::area::square"}, &.{"geometry::area"});
+    try std.testing.expectEqual(2, loader.modules.items.len);
+    const exposures = loader.exposures.?;
+    try std.testing.expectEqual(exposures[0].module, exposures[1].module);
+    try std.testing.expectEqualStrings("square", exposures[0].function.?);
+    try std.testing.expectEqual(null, exposures[1].function);
+    try std.testing.expectError(error.ModuleNotFound, loader.loadLibraryModules(&arena, io, &.{}, &.{"gallery::hidden::area"}));
+    try std.testing.expectError(error.InvalidModuleName, loader.loadLibraryModules(&arena, io, &.{"square"}, &.{}));
+    try std.testing.expectError(error.InvalidModuleName, loader.loadLibraryModules(&arena, io, &.{}, &.{"../geometry"}));
+    try std.testing.expectError(error.InvalidModuleName, loader.loadLibraryModules(&arena, io, &.{}, &.{"geometry::"}));
 }
 
 test "loadMainModule: rejects a program with its own mn module" {
