@@ -110,10 +110,6 @@ pub const NameResolver = struct {
                 return error.NotAFunction;
             }
         }
-        if (functions.items.len == 0) {
-            self.failure = .{ .message = "a library must expose at least one function" };
-            return error.NotAFunction;
-        }
         for (self.loader.modules.items, 0..) |module, module_index| {
             for (module.declarations) |declaration| {
                 if (declaration.kind != .function_declaration) continue;

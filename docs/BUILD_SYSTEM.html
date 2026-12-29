@@ -281,7 +281,7 @@ fn build(build: *Build) -&gt; !void
 </div>
 <h3 id="section-3-5"><a href="#section-3-5">Shared Libraries</a><a class="back" href="#chapter-3">Building Programs ↑</a></h3>
 <div class="rules">
-<article class="rule illustrated wide" id="rule-3-5" style="--example-width: 51ch" data-line="30"><a class="number" href="#rule-3-5" title="03/05 · Building Programs · Source line 30" aria-label="Rule 03/05">05</a><div class="content"><p>A shared library exposes at least one function and needs no <code>main</code>.</p><p>Paths start at the library's source directory, use <code>::</code> between segments and can follow public imports.</p></div><div class="example">
+<article class="rule illustrated wide" id="rule-3-5" style="--example-width: 51ch" data-line="30"><a class="number" href="#rule-3-5" title="03/05 · Building Programs · Source line 30" aria-label="Rule 03/05">05</a><div class="content"><p>A shared library needs no <code>main</code>.</p><p>Its build script must select at least one function or module.</p><p>A selected module may have no public functions.</p><p>Paths start at the library's source directory, use <code>::</code> between segments and can follow public imports.</p></div><div class="example">
 <figure><figcaption>build.mn</figcaption><pre><code>import mn::build::{ Build, Library }
 
 

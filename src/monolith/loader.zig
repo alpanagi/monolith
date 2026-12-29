@@ -52,6 +52,10 @@ pub const Loader = struct {
         functions: []const []const u8,
         modules: []const []const u8,
     ) !void {
+        if (functions.len == 0 and modules.len == 0) {
+            self.failure = .{ .message = "a library must select at least one function or module with expose_function or expose_module" };
+            return error.MissingLibraryExposure;
+        }
         const allocator = arena.allocator();
         try self.expectDirectory(allocator, io, self.program_path);
         try self.expectProgramLayout(allocator, io);
@@ -722,6 +726,13 @@ fn isDirectory(io: std.Io, path: []const u8) LoadError!bool {
         else => return stat_error,
     };
     return stat.kind == .directory;
+}
+
+test "loadLibraryModules: rejects a library that selects neither a function nor a module" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var loader = Loader.init(".", "library");
+    try std.testing.expectError(error.MissingLibraryExposure, loader.loadLibraryModules(&arena, std.testing.io, &.{}, &.{}));
 }
 
 test "loadLibraryModules: follows public module aliases without crossing ordinary imports or loading unrelated files" {

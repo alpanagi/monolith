@@ -27,7 +27,7 @@
 
 ### Shared Libraries
 
-- A shared library exposes at least one function and needs no `main`. Paths start at the library's source directory, use `::` between segments and can follow public imports.
+- A shared library needs no `main`. Its build script must select at least one function or module. A selected module may have no public functions. Paths start at the library's source directory, use `::` between segments and can follow public imports.
 - `expose_function` selects one public function definition. `expose_module` selects the module's public function definitions, including those available through `public import`. It does not descend into other modules.
 - A function's name in the selected module becomes its symbol name. A public import with `as` uses the alias. A symbol cannot name two different functions or conflict with an `external fn` declaration.
 - An exposed function must satisfy the signature rules for external functions (see Specification 12/17–19 External Functions). It cannot inherit an allocator from its caller. Selecting `main`, an `inline` function or a generic function is a build error.

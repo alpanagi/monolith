@@ -634,6 +634,41 @@ test "run: builds shared libraries beside an executable and exposes only selecte
     try std.testing.expectEqual(null, second.lookup(*anyopaque, "add"));
 }
 
+test "run: builds shared libraries from modules with no public functions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var project_directory = std.testing.tmpDir(.{});
+    defer project_directory.cleanup();
+    const paths: Paths = .{ .compiler = "library", .generator = "generators/c", .project = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &project_directory.sub_path }) };
+    try project_directory.dir.createDirPath(io, "source");
+    try project_directory.dir.writeFile(io, .{ .sub_path = "source/shapes.mn", .data = "struct Point\n    x: i32\n    y: i32\n" });
+    try project_directory.dir.writeFile(io, .{ .sub_path = "source/helpers.mn", .data = "private fn twice(value: i32) -> i32 = value * 2\n" });
+    try project_directory.dir.writeFile(io, .{ .sub_path = "build.mn", .data =
+        \\import mn::build::{ Build, Library }
+        \\
+        \\fn build(build: *Build) -> !void
+        \\    var shapes = Library::init({ name = "shapes" })
+        \\    try shapes.expose_module("shapes")
+        \\    try build.add_library(shapes)
+        \\    var helpers = Library::init({ name = "helpers" })
+        \\    try helpers.expose_module("helpers")
+        \\    try build.add_library(helpers)
+        \\
+    });
+    var built: std.Io.Writer.Allocating = .init(allocator);
+    const status = try run(&arena, io, &built.writer, paths, (try parseCommand(allocator, &.{ "monolith", "build" })).?);
+    try std.testing.expectEqualStrings("", built.written());
+    try std.testing.expectEqual(0, status);
+    for ([_][]const u8{ "build/libshapes.so", "build/libhelpers.so" }) |path| {
+        var library = try std.DynLib.open(try std.fs.path.join(allocator, &.{ paths.project, path }));
+        defer library.close();
+        try std.testing.expectEqual(null, library.lookup(*anyopaque, "twice"));
+        try std.testing.expectEqual(null, library.lookup(*anyopaque, "mn_helpers_twice"));
+    }
+}
+
 test "run: runs a command that build.mn adds only when asked for by its name, in the project, passing on its exit status, beside a directory build holding modules" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
