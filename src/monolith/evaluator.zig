@@ -605,7 +605,9 @@ pub const Evaluator = struct {
             .alignment => return .{ .integer = .{ .unsigned = types.findLayout(target).alignment } },
             .length => return .{ .integer = .{ .unsigned = target.tuple.elements.len } },
             .join => {
+                if (target != .tuple) return self.fail(call.arguments[0].value.location, error.NotTupleType);
                 const other = (try self.evaluateExpression(&call.arguments[1].value)).type;
+                if (other != .tuple) return self.fail(call.arguments[1].value.location, error.NotTupleType);
                 const elements = try std.mem.concat(self.arena.allocator(), types.Type, &.{ target.tuple.elements, other.tuple.elements });
                 return .{ .type = .{ .tuple = try self.program.types.addTuple(self.arena.allocator(), elements) } };
             },
@@ -1633,6 +1635,7 @@ pub const EvaluationError = error{
     AllocationAtCompileTime,
     IntegerOverflow,
     DivisionByZero,
+    NotTupleType,
     IndexOutOfRange,
     SliceOutOfRange,
     UnreachableReached,
@@ -1690,6 +1693,7 @@ fn describeError(evaluation_error: EvaluationError) []const u8 {
         error.CannotEvaluate => "cannot be evaluated at compile time",
         error.IntegerOverflow => "integer overflow",
         error.DivisionByZero => "division by zero",
+        error.NotTupleType => "expected a tuple type",
         error.IndexOutOfRange => "index is outside the length",
         error.SliceOutOfRange => "slice bounds are outside the length or reversed",
         error.UnreachableReached => "unreachable code was reached",

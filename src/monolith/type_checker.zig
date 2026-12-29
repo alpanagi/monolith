@@ -3819,6 +3819,21 @@ pub const TypeChecker = struct {
         if (ast.isAtomicOperation(builtin)) return self.checkAtomicOperation(parameters, expression, builtin);
         const type_argument = &arguments[0].value;
         if (type_argument.kind == .inferred_type) try self.fillBuiltinTypeArgument(type_argument, builtin);
+        if (builtin == .join) {
+            for (arguments) |*argument| {
+                const value = &argument.value;
+                const target = try self.checkTypeArgumentIfKnown(parameters, value) orelse {
+                    if (self.compile_time_function) continue;
+                    return self.fail(value.location, error.CannotEvaluate);
+                };
+                if (target != .tuple) {
+                    const failure = self.fail(value.location, error.NotTupleType);
+                    self.failure.?.message = "expected a tuple type";
+                    return failure;
+                }
+            }
+            return .type;
+        }
         if (builtin == .name) {
             const caller_compile_time = self.compile_time;
             self.compile_time = true;
@@ -3833,12 +3848,6 @@ pub const TypeChecker = struct {
             .length => {
                 if (target != .tuple) return self.fail(type_argument.location, error.NotTupleType);
                 return .{ .number = .usize };
-            },
-            .join => {
-                if (target != .tuple) return self.fail(type_argument.location, error.NotTupleType);
-                const other = &arguments[1].value;
-                if (try self.checkTypeArgument(parameters, other) != .tuple) return self.fail(other.location, error.NotTupleType);
-                return .type;
             },
             .size, .alignment => {
                 if (types.isCompileTimeOnly(target) or target == .function) {
@@ -3871,7 +3880,7 @@ pub const TypeChecker = struct {
                 return target;
             },
             .is_supported => return .boolean,
-            .some, .panic, .name, .@"align", .@"error", .add_wrapping, .subtract_wrapping, .multiply_wrapping, .allocator => unreachable,
+            .some, .panic, .name, .join, .@"align", .@"error", .add_wrapping, .subtract_wrapping, .multiply_wrapping, .allocator => unreachable,
             .load, .store, .exchange, .exchange_if_equal, .exchange_if_equal_weak, .add, .subtract, .bit_and, .bit_or, .bit_xor => unreachable,
         }
     }
@@ -4029,8 +4038,16 @@ pub const TypeChecker = struct {
         parameters: []const ast.TypedName,
         argument: *ast.Expression,
     ) TypeError!types.Type {
+        return try self.checkTypeArgumentIfKnown(parameters, argument) orelse self.fail(argument.location, error.CannotEvaluate);
+    }
+
+    fn checkTypeArgumentIfKnown(
+        self: *TypeChecker,
+        parameters: []const ast.TypedName,
+        argument: *ast.Expression,
+    ) TypeError!?types.Type {
         try self.checkExpression(parameters, argument, .type);
-        if (!self.evaluator.isKnown(argument.*)) return self.fail(argument.location, error.CannotEvaluate);
+        if (!self.evaluator.isKnown(argument.*)) return null;
         const value_type = (try self.evaluateValue(argument)).type;
         argument.denoted = value_type;
         return value_type;
@@ -25495,6 +25512,37 @@ test "checkBuiltinCall: gives the length of a tuple type and joins tuple types" 
     try std.testing.expectEqual(3, joined.elements.len);
     try std.testing.expectEqual(types.Type.boolean, joined.elements[1]);
     try std.testing.expectEqual(Value{ .integer = .{ .signed = 9 } }, declarations[4].kind.constant_declaration.known.?.*);
+}
+
+test "checkBuiltinCall: join reads both mutable tuple types on each iteration" {
+    try expectTypeBinding(
+        \\import mn
+        \\
+        \\fn Build -> type
+        \\    var result: type = []
+        \\    var next: type = [u8]
+        \\    var index: usize = 0
+        \\    while (index < 2)
+        \\        result = mn::reflection::join(result, next)
+        \\        next = [bool]
+        \\        index += 1
+        \\    return result
+    , "const pair: Build() = { 1u8, true }", null);
+}
+
+test "checkBuiltinCall: join rejects a non-tuple in either mutable argument" {
+    const declarations =
+        \\import mn
+        \\
+        \\fn Build(first: bool) -> type
+        \\    var left: type = []
+        \\    var right: type = []
+        \\    if (first) left = u8
+        \\    else right = bool
+        \\    return mn::reflection::join(left, right)
+    ;
+    try expectTypeBinding(declarations, "const Invalid = Build(true)", error.NotTupleType);
+    try expectTypeBinding(declarations, "const Invalid = Build(false)", error.NotTupleType);
 }
 
 test "checkBuiltinCall: rejects the length of a type that is not a tuple" {
