@@ -25771,6 +25771,34 @@ test "checkBuiltinCall: gives the size and the alignment of types as C lays them
     }
 }
 
+test "integration: reflection::tuple builds a tuple type from a computed slice through the standard library" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &directory.sub_path });
+    var loader = @import("loader.zig").Loader.init(path, "library");
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data =
+        \\import mn
+        \\fn Selected(type Components) -> type
+        \\    var types: [4]type = undefined
+        \\    var count: usize = 0
+        \\    var index: usize = 0
+        \\    while index < mn::reflection::length(Components)
+        \\        if Components[index] != void
+        \\            types[count] = Components[index]
+        \\            count += 1
+        \\        index += 1
+        \\    return mn::reflection::tuple(types[..count])
+        \\const selected: Selected([u8, void, bool, u8]) = { 1u8, true, 2u8 }
+        \\const empty: Selected([void]) = {}
+    });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    _ = try analyzer.analyze();
+}
+
 test "checkBuiltinCall: gives the length of a tuple type and joins tuple types" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

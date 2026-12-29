@@ -1,1 +1,11 @@
+import mn
+
+
 typeclass Tuple(type T)
+
+
+fn tuple(comptime types: const(*[]type)) -> type
+    var result: type = []
+    for element in types
+        result = mn::reflection::join(result, [element])
+    return result
