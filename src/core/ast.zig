@@ -515,6 +515,7 @@ pub const InferredType = struct {
 
 pub const Call = struct {
     callee: Name,
+    queried_typeclass: ?Resolution.Typeclass = null,
     deferred_bindings: ?[]const types.Bound = null,
     pointer_signature: ?*const types.Function = null,
     arguments: []Argument,
@@ -627,6 +628,7 @@ pub const Builtin = enum {
     name,
     length,
     join,
+    has_instance,
     @"error",
     add_wrapping,
     subtract_wrapping,
@@ -2097,7 +2099,7 @@ pub fn findWrappingOperator(builtin: Builtin) ?BinaryOperator {
         .add_wrapping => .add,
         .subtract_wrapping => .subtract,
         .multiply_wrapping => .multiply,
-        .some, .panic, .size, .alignment, .convert, .truncate, .cast, .@"align", .name, .length, .join, .@"error", .is_supported, .allocator => null,
+        .some, .panic, .size, .alignment, .convert, .truncate, .cast, .@"align", .name, .length, .join, .has_instance, .@"error", .is_supported, .allocator => null,
         .load, .store, .exchange, .exchange_if_equal, .exchange_if_equal_weak, .add, .subtract, .bit_and, .bit_or, .bit_xor => null,
     };
 }
@@ -2105,7 +2107,7 @@ pub fn findWrappingOperator(builtin: Builtin) ?BinaryOperator {
 pub fn isAtomicOperation(builtin: Builtin) bool {
     return switch (builtin) {
         .load, .store, .exchange, .exchange_if_equal, .exchange_if_equal_weak, .add, .subtract, .bit_and, .bit_or, .bit_xor => true,
-        .some, .panic, .size, .alignment, .convert, .truncate, .cast, .@"align", .name, .length, .join, .@"error" => false,
+        .some, .panic, .size, .alignment, .convert, .truncate, .cast, .@"align", .name, .length, .join, .has_instance, .@"error" => false,
         .add_wrapping, .subtract_wrapping, .multiply_wrapping, .is_supported, .allocator => false,
     };
 }

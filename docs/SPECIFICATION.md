@@ -722,7 +722,7 @@
 - Read-only matching applies to the outermost pointer or slice. Nested types and types selected by a `type` argument must match exactly.
 - An instance is more specific than another if substituting for the other instance's parameters yields the first instance's typeclass arguments. Constraints do not affect specificity.
 - Declaring two instances of the same typeclass with the same arguments is a compile-time error. Differences in parameter names or constraints do not distinguish the instances.
-- When several instances match, one must be more specific than every other match. Missing and ambiguous instances are compile-time errors at the point of use.
+- When several instances match, one must be more specific than every other match. A missing required instance or an ambiguous match is a compile-time error.
 
 ### Type Inference
 
@@ -784,7 +784,7 @@
 - External functions cannot be evaluated at compile time. Calling one where a compile-time value is required is a compile-time error.
 - An uncaught error or illegal behavior during compile-time evaluation is a compile-time error.
 - Exceeding the compiler's limit on evaluation steps or nested calls is a compile-time error.
-- `mn::comptime::error(message)` ends the current block and stops compilation when the call is checked. The message must be a `const(*[]u8)` known at compile time. A branch excluded at compile time does not trigger the error.
+- `mn::comptime::error(message)` ends the current block and stops compilation. In a function that must run at compile time, the error occurs when execution reaches the call. In other functions, it occurs when the call is checked. The message must be a `const(*[]u8)` known at compile time.
 
 ### Function Parameters
 
@@ -830,3 +830,4 @@
 - `mn::reflection::length(T)` returns the number of elements in tuple type `T` as a `usize`.
 - `mn::reflection::join(A, B)` returns the tuple type containing the elements of `A` followed by those of `B`.
 - `mn::reflection::name(T)` returns the fully qualified name of `T` as a `const(*[]u8)` known at compile time. For an unnamed struct, the name includes the constructor and its arguments.
+- `mn::reflection::has_instance(T, Class)` returns a compile-time `bool` indicating whether an instance of `Class(T)` matches (see 16/24–29 Instance Selection). `Class` must take a single type.

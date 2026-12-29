@@ -639,7 +639,7 @@ pub fn isBuiltinReachable(builtin: ast.Builtin, module_path: ast.Path) bool {
 
 fn findBuiltinNamespace(builtin: ast.Builtin) ?[]const u8 {
     return switch (builtin) {
-        .name, .length, .join => "reflection",
+        .name, .length, .join, .has_instance => "reflection",
         .@"error" => "comptime",
         .add_wrapping, .subtract_wrapping, .multiply_wrapping => "math",
         .is_supported, .load, .store, .exchange, .exchange_if_equal, .exchange_if_equal_weak => "atomic",

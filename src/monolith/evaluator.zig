@@ -603,15 +603,14 @@ pub const Evaluator = struct {
 
     fn evaluateBuiltin(self: *Evaluator, location: token.Location, call: ast.Call, builtin: ast.Builtin) EvaluateError!Value {
         if (builtin == .@"align" or builtin == .allocator or ast.isAtomicOperation(builtin)) return self.fail(location, error.CannotEvaluate);
-        if (builtin == .panic) {
+        if (builtin == .panic or builtin == .@"error") {
             const allocator = self.arena.allocator();
             const value = try self.evaluateConverted(&call.arguments[0].value, try self.program.types.readOnlyBytes(allocator));
             const message = try self.readText(allocator, location, value);
-            const failure = self.fail(location, error.Panic);
-            self.failure.?.message = try std.fmt.allocPrint(allocator, "panic: {s}", .{message});
+            const failure = self.fail(location, if (builtin == .panic) error.Panic else error.ComptimeError);
+            self.failure.?.message = if (builtin == .panic) try std.fmt.allocPrint(allocator, "panic: {s}", .{message}) else message;
             return failure;
         }
-        if (builtin == .@"error") unreachable;
         if (ast.findWrappingOperator(builtin)) |operator| return self.evaluateWrapping(call, operator);
         const target = (try self.evaluateExpression(&call.arguments[0].value)).type;
         switch (builtin) {
@@ -623,6 +622,10 @@ pub const Evaluator = struct {
                 return self.makeString(try self.program.types.readOnlyBytes(allocator), text);
             },
             .length => return .{ .integer = .{ .unsigned = target.tuple.elements.len } },
+            .has_instance => {
+                const preparer = self.preparer orelse return self.fail(location, error.CannotEvaluate);
+                return .{ .boolean = try preparer.hasInstance(preparer.context, location, target, call.queried_typeclass.?) };
+            },
             .join => {
                 if (target != .tuple) return self.fail(call.arguments[0].value.location, error.NotTupleType);
                 const other = (try self.evaluateExpression(&call.arguments[1].value)).type;
@@ -1650,6 +1653,7 @@ pub const Evaluator = struct {
 
 pub const Preparer = struct {
     context: *anyopaque,
+    hasInstance: *const fn (context: *anyopaque, location: token.Location, target: types.Type, typeclass: ast.Resolution.Typeclass) AnalyzeError!bool,
     specialize: *const fn (context: *anyopaque, location: token.Location, call: ast.Call, bounds: []const types.Bound) AnalyzeError!ast.Call,
     prepare: *const fn (context: *anyopaque, function: ast.Resolution.Function) AnalyzeError!void,
     beginStruct: *const fn (context: *anyopaque, struct_type: *const ast.StructType) AnalyzeError!types.Type,
@@ -1675,6 +1679,7 @@ pub const EvaluationError = error{
     SliceOutOfRange,
     UnreachableReached,
     Panic,
+    ComptimeError,
     ReadUndefined,
     ReversedRange,
     ExternalCall,
@@ -1733,6 +1738,7 @@ fn describeError(evaluation_error: EvaluationError) []const u8 {
         error.SliceOutOfRange => "slice bounds are outside the length or reversed",
         error.UnreachableReached => "unreachable code was reached",
         error.Panic => "panic",
+        error.ComptimeError => "compile-time error",
         error.ReadUndefined => "undefined is read",
         error.ReversedRange => "range starts after its end",
         error.ExternalCall => "external functions cannot run at compile time",

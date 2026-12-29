@@ -4421,7 +4421,7 @@ pub const Generator = struct {
             .size => try self.generateKnownInteger(writer, .usize, .{ .unsigned = types.findLayout(target).size }),
             .alignment => try self.generateKnownInteger(writer, .usize, .{ .unsigned = types.findLayout(target).alignment }),
             .length => try self.generateKnownInteger(writer, .usize, .{ .unsigned = target.tuple.elements.len }),
-            .name, .join => unreachable,
+            .name, .join, .has_instance => unreachable,
             .convert, .truncate, .cast => {
                 try self.recordType(allocator, reached, target);
                 const value = &call.arguments[1].value;
@@ -6598,7 +6598,7 @@ fn findAtomicFunctionName(builtin: ast.Builtin) []const u8 {
         .bit_and => "atomic_fetch_and_explicit",
         .bit_or => "atomic_fetch_or_explicit",
         .bit_xor => "atomic_fetch_xor_explicit",
-        .some, .panic, .size, .alignment, .convert, .truncate, .cast, .@"align", .name, .length, .join, .@"error" => unreachable,
+        .some, .panic, .size, .alignment, .convert, .truncate, .cast, .@"align", .name, .length, .join, .has_instance, .@"error" => unreachable,
         .add_wrapping, .subtract_wrapping, .multiply_wrapping, .is_supported, .allocator => unreachable,
     };
 }

@@ -2996,6 +2996,7 @@ pub const TypeChecker = struct {
         self.evaluator.preparer = .{
             .context = self,
             .prepare = prepareForEvaluator,
+            .hasInstance = hasInstanceForEvaluator,
             .specialize = specializeForEvaluator,
             .beginStruct = beginStructForEvaluator,
             .findOrigin = findOriginForEvaluator,
@@ -3018,6 +3019,17 @@ pub const TypeChecker = struct {
             self.need_reason = null;
             return check_error;
         };
+    }
+
+    fn hasInstanceForEvaluator(context: *anyopaque, location: token.Location, target: types.Type, typeclass: ast.Resolution.Typeclass) AnalyzeError!bool {
+        const self: *TypeChecker = @ptrCast(@alignCast(context));
+        const caller_module = self.module_index;
+        const caller_function = self.current_function;
+        defer self.module_index = caller_module;
+        defer self.current_function = caller_function;
+        self.module_index = self.evaluator.module_index;
+        self.current_function = self.evaluator.findCurrentFunction();
+        return self.hasInstance(location, target, typeclass);
     }
 
     fn specializeForEvaluator(context: *anyopaque, location: token.Location, call: ast.Call, bounds: []const Bound) AnalyzeError!ast.Call {
@@ -3540,6 +3552,15 @@ pub const TypeChecker = struct {
         return try resolver.instantiateInstanceFunction(resolver.context, function, found);
     }
 
+    fn hasInstance(self: *TypeChecker, location: token.Location, target: types.Type, typeclass: ast.Resolution.Typeclass) TypeError!bool {
+        return switch (try self.searchTypeclassInstance(location, typeclass, &.{.{ .type = target }})) {
+            .found => true,
+            .missing, .missing_requirement => false,
+            .ambiguous => |pair| self.failAmbiguous(location, pair),
+            .undecided => self.fail(location, error.UndecidedInstance),
+        };
+    }
+
     fn searchTypeclassInstance(
         self: *TypeChecker,
         location: token.Location,
@@ -3821,7 +3842,7 @@ pub const TypeChecker = struct {
         const count: usize = switch (builtin) {
             .allocator => 0,
             .some, .panic, .size, .alignment, .name, .length, .@"error", .is_supported => 1,
-            .convert, .truncate, .cast, .@"align", .join, .add_wrapping, .subtract_wrapping, .multiply_wrapping, .load => 2,
+            .convert, .truncate, .cast, .@"align", .join, .has_instance, .add_wrapping, .subtract_wrapping, .multiply_wrapping, .load => 2,
             .store, .exchange, .add, .subtract, .bit_and, .bit_or, .bit_xor => 3,
             .exchange_if_equal, .exchange_if_equal_weak => 5,
         };
@@ -3867,14 +3888,21 @@ pub const TypeChecker = struct {
             }
             return .type;
         }
-        if (builtin == .name) {
+        if (builtin == .name or builtin == .has_instance) {
             const caller_compile_time = self.compile_time;
             self.compile_time = true;
             defer self.compile_time = caller_compile_time;
+            const target = try self.checkTypeArgumentIfKnown(parameters, type_argument);
+            if (target == null and !self.compile_time_function) return self.fail(type_argument.location, error.CannotEvaluate);
+            if (builtin == .has_instance) {
+                if (target) |known| {
+                    const found = try self.hasInstance(expression.location, known, expression.kind.call.queried_typeclass.?);
+                    expression.kind = .{ .boolean_literal = found };
+                }
+                return .boolean;
+            }
             const allocator = self.arena.allocator();
-            if (try self.checkTypeArgumentIfKnown(parameters, type_argument)) |target| {
-                expression.kind = .{ .string_literal = try ast.renderQualifiedTypeName(allocator, self.program, target) };
-            } else if (!self.compile_time_function) return self.fail(type_argument.location, error.CannotEvaluate);
+            if (target) |known| expression.kind = .{ .string_literal = try ast.renderQualifiedTypeName(allocator, self.program, known) };
             return self.program.types.readOnlyBytes(allocator);
         }
         const target = try self.checkTypeArgument(parameters, type_argument);
@@ -3914,7 +3942,7 @@ pub const TypeChecker = struct {
                 return target;
             },
             .is_supported => return .boolean,
-            .some, .panic, .name, .join, .@"align", .@"error", .add_wrapping, .subtract_wrapping, .multiply_wrapping, .allocator => unreachable,
+            .some, .panic, .name, .join, .has_instance, .@"align", .@"error", .add_wrapping, .subtract_wrapping, .multiply_wrapping, .allocator => unreachable,
             .load, .store, .exchange, .exchange_if_equal, .exchange_if_equal_weak, .add, .subtract, .bit_and, .bit_or, .bit_xor => unreachable,
         }
     }
@@ -4033,15 +4061,10 @@ pub const TypeChecker = struct {
         self.compile_time = true;
         defer self.compile_time = caller_compile_time;
         try self.checkExpression(parameters, argument, text_type);
+        if (self.compile_time_function) return .void;
         if (!self.evaluator.isKnown(argument.*)) return self.fail(argument.location, error.CannotEvaluate);
-        const value = try self.evaluateValue(argument);
-        const message = self.evaluator.readText(allocator, argument.location, value) catch |read_error| {
-            self.adoptEvaluatorFailure();
-            return read_error;
-        };
-        const comptime_error = self.fail(expression.location, error.ComptimeError);
-        self.failure.?.message = message;
-        return comptime_error;
+        _ = try self.evaluateValue(expression);
+        unreachable;
     }
 
     fn checkAlign(
@@ -6291,7 +6314,6 @@ pub const CheckError = error{
     VoidDereferenced,
     ExpectedPointer,
     ExpectedManyPointer,
-    ComptimeError,
     NeedsAllocator,
     NotAllocator,
     MissingAllocator,
@@ -6441,7 +6463,6 @@ fn describeError(check_error: CheckError) []const u8 {
         error.VoidDereferenced => "pointers to void cannot be dereferenced",
         error.ExpectedPointer => "expected a pointer to a value",
         error.ExpectedManyPointer => "expected a *[many]T pointer",
-        error.ComptimeError => "compile-time error",
         error.NeedsAllocator => "this value cannot be computed at compile time because it allocates",
         error.NotAllocator => "`with` requires a writable pointer to an allocator",
         error.MissingAllocator => "this call needs an allocator, but none is set here. Use `with &heap` to set one",
@@ -26574,6 +26595,49 @@ test "mn::panic: reports the message at the call reached during compile-time eva
     try std.testing.expectEqualStrings("panic: missing value", analyzer.failure.?.message);
 }
 
+test "checkComptimeError: checks each component when the loop executes" {
+    const declarations =
+        \\import mn
+        \\typeclass Component(type T)
+        \\instance Component(u8)
+        \\fn Selected(type Components) -> type
+        \\    var index: usize = 0
+        \\    while index < mn::reflection::length(Components)
+        \\        if !mn::reflection::has_instance(Components[index], Component)
+        \\            mn::comptime::error("expected a component")
+        \\        index += 1
+        \\    return Components
+    ;
+    try expectTypeBinding(declarations, "const selected = Selected([u8, u8])", null);
+    try expectTypeBinding(declarations, "const selected = Selected([u8, bool])", error.ComptimeError);
+}
+
+test "checkComptimeError: reports the message from the failing iteration" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &directory.sub_path });
+    var loader = @import("loader.zig").Loader.init(path, path);
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data =
+        \\import mn
+        \\fn Selected(type Types) -> type
+        \\    var index: usize = 0
+        \\    while index < mn::reflection::length(Types)
+        \\        if Types[index] != u8
+        \\            mn::comptime::error(mn::reflection::name(Types[index]))
+        \\        index += 1
+        \\    return Types
+        \\const selected = Selected([u8, bool])
+    });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("analyzer.zig").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    try std.testing.expectError(error.ComptimeError, analyzer.analyze());
+    try std.testing.expectEqual(token.Location{ .row = 6, .column = 13 }, analyzer.failure.?.location.?);
+    try std.testing.expectEqualStrings("bool", analyzer.failure.?.message);
+}
+
 test "checkComptimeError: stops compilation with the message in a function without compile-time parameters" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -32186,6 +32250,73 @@ test "checkIndex: gives the type of an element of a tuple type" {
     try std.testing.expectEqual(types.Type.boolean, declarations[1].kind.constant_declaration.known.?.type);
     try std.testing.expectEqual(Value{ .integer = .{ .unsigned = 7 } }, declarations[4].kind.constant_declaration.known.?.*);
     try std.testing.expectEqual(Value{ .boolean = true }, declarations[5].kind.constant_declaration.known.?.*);
+}
+
+test "has_instance: queries concrete and constrained generic instances" {
+    try expectTypeBinding(
+        \\import mn::reflection
+        \\typeclass Component(type T)
+        \\instance Component(u8)
+        \\instance(type T: Component) Component(*T)
+        \\fn Selected -> type
+        \\    if (reflection::has_instance(bool, Component)) return u8
+        \\    if (reflection::has_instance(*bool, Component)) return u8
+        \\    if (reflection::has_instance(u8, Component) and reflection::has_instance(*u8, Component)) return bool
+        \\    return u8
+    , "const selected: Selected() = true", null);
+}
+
+test "has_instance: queries the type at a mutable index during evaluation" {
+    try expectTypeBinding(
+        \\import mn::reflection
+        \\typeclass Component(type T)
+        \\instance Component(bool)
+        \\fn Selected(type Components) -> type
+        \\    var index: usize = 0
+        \\    while (index < 2)
+        \\        if (reflection::has_instance(Components[index], Component)) return Components[index]
+        \\        index += 1
+        \\    return u8
+    , "const selected: Selected([u8, bool]) = true", null);
+}
+
+test "has_instance: branches on a constrained parameter after specialization" {
+    const declarations =
+        \\import mn
+        \\typeclass Component(type T)
+        \\typeclass Visible(type T)
+        \\instance Component(u8)
+        \\instance Component(bool)
+        \\instance Visible(u8)
+        \\fn check(type T: Component)
+        \\    if (!mn::reflection::has_instance(T, Component)) mn::comptime::error("expected Component")
+        \\    const visible = mn::reflection::has_instance(T, Visible)
+        \\    if (!visible) mn::comptime::error("expected Visible")
+    ;
+    try expectTypeBinding(declarations, "fn main = check(u8)", null);
+    try expectTypeBinding(declarations, "fn main = check(bool)", error.ComptimeError);
+}
+
+test "has_instance: requires a type and a typeclass taking one type" {
+    const declarations =
+        \\import mn::reflection
+        \\typeclass Component(type T)
+        \\typeclass Pair(type T, type U)
+        \\typeclass Container(type F(type))
+    ;
+    try expectTypeBinding(declarations, "const result = reflection::has_instance(true, Component)", error.TypeMismatch);
+    try expectTypeBinding(declarations, "const result = reflection::has_instance(bool, bool)", error.NotATypeclass);
+    try expectTypeBinding(declarations, "const result = reflection::has_instance(bool, Pair)", error.TypeclassArgumentCount);
+    try expectTypeBinding(declarations, "const result = reflection::has_instance(bool, Container)", error.ConstructorMismatch);
+}
+
+test "has_instance: an ambiguous instance is a compile-time error" {
+    try expectTypeBinding(
+        \\import mn::reflection
+        \\typeclass Component(type T)
+        \\instance(type T) Component([T, u8])
+        \\instance(type T) Component([u8, T])
+    , "const result = reflection::has_instance([u8, u8], Component)", error.AmbiguousInstance);
 }
 
 test "checkIndex: a mutable index selects a tuple type element during evaluation" {

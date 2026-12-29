@@ -1517,3 +1517,17 @@ Result
 ```mn
 "*geometry::Point"
 ```
+
+### 18/31 Checking for an instance
+
+`true`
+
+```mn
+reflection::has_instance([u8, bool], reflection::Tuple)
+```
+
+`false`
+
+```mn
+reflection::has_instance(u8, reflection::Tuple)
+```

@@ -191,7 +191,7 @@ footer .back { color: #86e3cf }
 
 <header>
 <div class="identity"><p>Language specification</p><h1>Monolith <span>0.1.0 review</span></h1></div>
-<div class="totals"><div><b>18</b> chapters</div><div><b>456</b> rules</div></div>
+<div class="totals"><div><b>18</b> chapters</div><div><b>457</b> rules</div></div>
 <svg aria-hidden="true" viewBox="-145 -42 290 156" preserveAspectRatio="xMidYMid slice">
 
 <path d="M-424 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
@@ -261,7 +261,7 @@ footer .back { color: #86e3cf }
 <a href="#chapter-15" class="purple"><b>15</b><span>Privacy</span><i style="--share: 7.22%"></i><strong>7</strong></a>
 <a href="#chapter-16" class="orange"><b>16</b><span>Typeclasses</span><i style="--share: 42.27%"></i><strong>41</strong></a>
 <a href="#chapter-17" class="cyan"><b>17</b><span>Allocators</span><i style="--share: 10.31%"></i><strong>10</strong></a>
-<a href="#chapter-18" class="rose"><b>18</b><span>Compile-Time Evaluation</span><i style="--share: 30.93%"></i><strong>30</strong></a>
+<a href="#chapter-18" class="rose"><b>18</b><span>Compile-Time Evaluation</span><i style="--share: 31.96%"></i><strong>31</strong></a>
 </div>
 </nav>
 <main>
@@ -1427,7 +1427,7 @@ instance Label(*[]u8)
 *[]u16 → "slice"</code></pre></figure>
 </div></article>
 <article class="rule medium" id="rule-16-28" data-line="724"><a class="number" href="#rule-16-28" title="16/28 · Typeclasses · Source line 724" aria-label="Rule 16/28">28</a><div class="content"><p>Declaring two instances of the same typeclass with the same arguments is a compile-time error.</p><p>Differences in parameter names or constraints do not distinguish the instances.</p></div></article>
-<article class="rule medium" id="rule-16-29" data-line="725"><a class="number" href="#rule-16-29" title="16/29 · Typeclasses · Source line 725" aria-label="Rule 16/29">29</a><div class="content"><p>When several instances match, one must be more specific than every other match.</p><p>Missing and ambiguous instances are compile-time errors at the point of use.</p></div></article>
+<article class="rule medium" id="rule-16-29" data-line="725"><a class="number" href="#rule-16-29" title="16/29 · Typeclasses · Source line 725" aria-label="Rule 16/29">29</a><div class="content"><p>When several instances match, one must be more specific than every other match.</p><p>A missing required instance or an ambiguous match is a compile-time error.</p></div></article>
 </div>
 <h3 id="section-16-30"><a href="#section-16-30">Type Inference</a><a class="back" href="#chapter-16">Typeclasses ↑</a></h3>
 <div class="rules">
@@ -1564,7 +1564,7 @@ _ = try memory::allocate(u8, 8)</code></pre></figure>
 </div>
 </section>
 <section class="chapter rose" id="chapter-18" aria-labelledby="title-18">
-<div class="heading"><span class="badge">18</span><h2 id="title-18">Compile-Time Evaluation</h2><p>30 rules</p><a class="back" href="#chapters">Chapters ↑</a></div>
+<div class="heading"><span class="badge">18</span><h2 id="title-18">Compile-Time Evaluation</h2><p>31 rules</p><a class="back" href="#chapters">Chapters ↑</a></div>
 <h3 id="section-18-1"><a href="#section-18-1">Compile-Time Values</a><a class="back" href="#chapter-18">Compile-Time Evaluation ↑</a></h3>
 <div class="rules">
 <article class="rule medium" id="rule-18-1" data-line="776"><a class="number" href="#rule-18-1" title="18/01 · Compile-Time Evaluation · Source line 776" aria-label="Rule 18/01">01</a><div class="content"><p>Literals, types and <code>comptime</code> arguments are known at compile time. Expressions computed entirely from known values are also known at compile time.</p></div></article>
@@ -1591,7 +1591,7 @@ fn size(use_default: bool) -&gt; usize
 <article class="rule medium" id="rule-18-6" data-line="784"><a class="number" href="#rule-18-6" title="18/06 · Compile-Time Evaluation · Source line 784" aria-label="Rule 18/06">06</a><div class="content"><p>External functions cannot be evaluated at compile time. Calling one where a compile-time value is required is a compile-time error.</p></div></article>
 <article class="rule" id="rule-18-7" data-line="785"><a class="number" href="#rule-18-7" title="18/07 · Compile-Time Evaluation · Source line 785" aria-label="Rule 18/07">07</a><div class="content"><p>An uncaught error or illegal behavior during compile-time evaluation is a compile-time error.</p></div></article>
 <article class="rule" id="rule-18-8" data-line="786"><a class="number" href="#rule-18-8" title="18/08 · Compile-Time Evaluation · Source line 786" aria-label="Rule 18/08">08</a><div class="content"><p>Exceeding the compiler's limit on evaluation steps or nested calls is a compile-time error.</p></div></article>
-<article class="rule wide" id="rule-18-9" data-line="787"><a class="number" href="#rule-18-9" title="18/09 · Compile-Time Evaluation · Source line 787" aria-label="Rule 18/09">09</a><div class="content"><p><code>mn::comptime::error(message)</code> ends the current block and stops compilation when the call is checked.</p><p>The message must be a <code>const(*[]u8)</code> known at compile time.</p><p>A branch excluded at compile time does not trigger the error.</p></div></article>
+<article class="rule wide" id="rule-18-9" data-line="787"><a class="number" href="#rule-18-9" title="18/09 · Compile-Time Evaluation · Source line 787" aria-label="Rule 18/09">09</a><div class="content"><p><code>mn::comptime::error(message)</code> ends the current block and stops compilation.</p><p>In a function that must run at compile time, the error occurs when execution reaches the call.</p><p>In other functions, it occurs when the call is checked.</p><p>The message must be a <code>const(*[]u8)</code> known at compile time.</p></div></article>
 </div>
 <h3 id="section-18-10"><a href="#section-18-10">Function Parameters</a><a class="back" href="#chapter-18">Compile-Time Evaluation ↑</a></h3>
 <div class="rules">
@@ -1720,6 +1720,10 @@ Box(_, bool)::make(5u8, true)</code></pre></figure>
 
 mn::reflection::name(*Position)</code></pre></figure>
 <figure><figcaption>Result</figcaption><pre><code>"*geometry::Point"</code></pre></figure>
+</div></article>
+<article class="rule illustrated" id="rule-18-31" style="--example-width: 55ch" data-line="833"><a class="number" href="#rule-18-31" title="18/31 · Compile-Time Evaluation · Source line 833" aria-label="Rule 18/31">31</a><div class="content"><p><code>mn::reflection::has_instance(T, Class)</code> returns a compile-time <code>bool</code> indicating whether an instance of <code>Class(T)</code> matches (see <a class="reference" href="#section-16-24"><b>16/24–29</b> Instance Selection</a>).</p><p><code>Class</code> must take a single type.</p></div><div class="example">
+<figure><figcaption>true</figcaption><pre><code>reflection::has_instance([u8, bool], reflection::Tuple)</code></pre></figure>
+<figure><figcaption>false</figcaption><pre><code>reflection::has_instance(u8, reflection::Tuple)</code></pre></figure>
 </div></article>
 </div>
 </section>

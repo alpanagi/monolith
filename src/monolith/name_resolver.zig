@@ -2563,6 +2563,7 @@ pub const NameResolver = struct {
             const location = copy.signature.return_type.location;
             copy.signature.return_type = .{ .kind = .{ .identifier = .{ .name = "void" } }, .location = location };
         }
+        dependency.queries = .{ .module = &modules[module_index], .bindings = bindings.items };
         copy.body = try dropDependent(allocator, &dependency, copy.body);
         if (dependency.returns) copy.body = try dropResultLines(allocator, &dependency.dropped, self.loader.modules.items[module_index], copy.body);
         copy.signature.parameters = parameters.items;
@@ -3996,7 +3997,14 @@ pub const NameResolver = struct {
                 if (scope.constructor_pattern and try self.resolveConstructorTypeApplication(scope, expression)) return;
                 if (try self.resolveInstanceTypeApplication(scope, expression)) return;
                 if (call.braces == .none) try self.expectBracedCaseValue(location, call.callee);
-                for (call.arguments) |*argument| {
+                for (call.arguments, 0..) |*argument, index| {
+                    if (index == 1 and ast.isBuiltinCall(expression.*, .has_instance)) {
+                        const typeclass = try self.expectOneParameterTypeclass(&argument.value);
+                        const definition = self.loader.modules.items[typeclass.module].declarations[typeclass.declaration].kind.typeclass_definition;
+                        if (definition.parameters[0].arity != 0) return self.fail(argument.location, error.ConstructorMismatch);
+                        call.queried_typeclass = typeclass;
+                        continue;
+                    }
                     try self.resolveNamesInExpression(scope, &argument.value);
                     recordModifiedVariable(scope, argument.value);
                 }
@@ -5743,9 +5751,10 @@ const Dependency = struct {
     dropped: std.ArrayList([]const u8) = .empty,
     returns: bool = false,
     removed: bool = false,
+    queries: ?InstanceQueries = null,
 
     fn names(self: Dependency) Names {
-        return .{ .roots = self.roots.items, .values = self.values.items, .returns = self.returns };
+        return .{ .roots = self.roots.items, .values = self.values.items, .returns = self.returns, .queries = self.queries };
     }
 };
 
@@ -5753,6 +5762,38 @@ const Names = struct {
     roots: []const []const u8 = &.{},
     values: []const []const u8 = &.{},
     returns: bool = false,
+    queries: ?InstanceQueries = null,
+};
+
+const InstanceQueries = struct {
+    module: *const ast.Module,
+    bindings: []const ast.Binding,
+
+    fn dependsOnType(self: InstanceQueries, call: ast.Call) bool {
+        if (call.arguments.len != 2 or !self.isQuery(call.callee)) return false;
+        for (self.bindings) |binding| {
+            if (binding.target != .type or binding.target.type != .variable) continue;
+            if (mentionsAny(&.{binding.name}, call.arguments[0].value)) return true;
+        }
+        return false;
+    }
+
+    fn isQuery(self: InstanceQueries, callee: ast.Name) bool {
+        const path: ast.Path = switch (callee) {
+            .identifier => |identifier| &.{identifier.name},
+            .path_expression => |expression| expression.path,
+            .member => return false,
+        };
+        const index = findDeclaration(self.module.*, path[0]) orelse return false;
+        const declaration = self.module.declarations[index];
+        if (declaration.kind != .import) return false;
+        const imported = declaration.kind.import.path;
+        var full: [3][]const u8 = undefined;
+        if (imported.len + path.len - 1 != full.len) return false;
+        @memcpy(full[0..imported.len], imported);
+        @memcpy(full[imported.len..], path[1..]);
+        return findBuiltin(full[0..2], full[2]) == .has_instance;
+    }
 };
 
 const GivenStruct = struct {
@@ -6306,6 +6347,9 @@ fn isDependentExpression(names: Names, expression: ast.Expression, in_type: bool
                 .identifier => |identifier| if (isDependentName(names, identifier.name, false)) return true,
                 .path_expression => |path_expression| if (isDependentName(names, path_expression.path[0], false)) return true,
                 .member => |member| if (isDependentExpression(names, member.owner.*, true)) return true,
+            }
+            if (names.queries) |queries| {
+                if (queries.dependsOnType(call)) return true;
             }
             return areDependentArguments(names, call.arguments, true);
         },
