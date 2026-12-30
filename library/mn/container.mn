@@ -294,6 +294,67 @@ private fn drain_map(type K, type V, map: *HashMap(K, V))
     map.deinit()
 
 
+fn StaticHashMap(type K: Hash, type V, comptime capacity: usize) -> type
+    return struct
+        private key_storage: [capacity]K
+        private value_storage: [capacity]V
+        private table: [static_table_length(capacity)]usize
+        private count: usize
+
+        fn init -> Self
+            var map: Self = undefined
+            map.count = 0
+            for (index in 0..map.table.length) map.table[index] = 0
+            return map
+
+
+        fn from_entries(entries: const(*[][K, V])) -> Error!Self
+            var map = Self::init()
+            for { key, value } in entries
+                _ = try map.put(key, value)
+            return map
+
+
+        fn length(self: const(*Self)) -> usize = self.count
+
+
+        fn put(self: *Self, key: K, value: V) -> Error!?V
+            if capacity == 0
+                return Error::Full
+            else
+                if find_table_slot(&self.table, &self.key_storage, &key) as slot
+                    const position = self.table[slot] - 1
+                    const previous = self.value_storage[position]
+                    self.value_storage[position] = value
+                    return mn::some(previous)
+                if (self.count == capacity) return Error::Full
+                self.key_storage[self.count] = key
+                self.value_storage[self.count] = value
+                place_key_in_table(&self.table, &key, self.count)
+                self.count += 1
+                return null
+
+
+        fn get(self: const(*Self), key: const(*K)) -> ?const(*V)
+            if capacity == 0
+                return null
+            else
+                const slot = find_table_slot(&self.table, &self.key_storage, key) orelse return null
+                return mn::some(&self.value_storage[self.table[slot] - 1])
+
+
+        fn contains(self: const(*Self), key: const(*K)) -> bool = self.get(key) != null
+
+        error Error
+            Full
+
+
+private fn static_table_length(capacity: usize) -> usize
+    var length: usize = 1
+    while (length / 2 + length / 4 < capacity) length *= 2
+    return length
+
+
 fn HashSet(type T: Hash) -> type
     return struct
         private value_storage: *[]T

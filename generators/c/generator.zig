@@ -1420,9 +1420,13 @@ pub const Generator = struct {
             .array => |array| {
                 try self.generateCompoundStart(writer, value_type, form);
                 try writer.writeAll(".items = { ");
+                var next: usize = 0;
                 for (value.aggregate, 0..) |element, index| {
-                    if (index > 0) try writer.writeAll(", ");
+                    if (isUndefinedElement(element)) continue;
+                    if (next != 0) try writer.writeAll(", ");
+                    if (next != index) try writer.print("[{d}] = ", .{index});
                     try self.generateKnownValue(allocator, reached, writer, element, array.element, .initializer);
+                    next = index + 1;
                 }
                 try writer.writeAll(" } }");
             },
@@ -6569,6 +6573,14 @@ fn isPlace(expression: ast.Expression) bool {
         .index => |indexing| !isStorage(indexing.value.type.?) or isPlace(indexing.value.*),
         else => false,
     };
+}
+
+fn isUndefinedElement(value: Value) bool {
+    if (value != .aggregate) return value == .undefined;
+    for (value.aggregate) |element| {
+        if (!isUndefinedElement(element)) return false;
+    }
+    return true;
 }
 
 fn isZeroLiteral(expression: ast.Expression) bool {
@@ -11819,6 +11831,69 @@ test "Generator.generate: builds an executable that keeps colliding keys of a ma
         "colliding 300 wrong 0\nremoved 150 wrong 0\nreinserted 151 wrong 0\n",
         result.stdout,
     );
+    try std.testing.expectEqual(0, result.term.exited);
+}
+
+test "Generator.generate: StaticHashMap supports compile-time and runtime use without an allocator" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const allocator = arena.allocator();
+    const program_path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &program_directory.sub_path });
+    var loader = @import("monolith").Loader.init(program_path, "library");
+    const source =
+        \\import mn::container::StaticHashMap
+        \\import mn::test::expect
+        \\
+        \\const Map = StaticHashMap(u32, u32, 3)
+        \\const preset = Map::from_entries({ { 0, 10 }, { 7, 20 } }) catch unreachable
+        \\const lookup_key: u32 = 7
+        \\const answer = preset.get(&lookup_key) orelse unreachable
+        \\
+        \\
+        \\fn rejects_new_key(map: *Map) -> bool
+        \\    _ = map.put(8, 70) catch return true
+        \\    return false
+        \\
+        \\
+        \\fn main -> !void
+        \\    try expect(answer.* == 20)
+        \\    try expect(preset.length() == 2)
+        \\    var map = preset
+        \\    const key: u32 = 0
+        \\    const missing: u32 = 8
+        \\    try expect(map.contains(&key))
+        \\    try expect(!map.contains(&missing))
+        \\    try expect(try map.put(6, 30) == null)
+        \\    try expect(rejects_new_key(&map))
+        \\    const previous = try map.put(7, 42) orelse unreachable
+        \\    try expect(previous == 20)
+        \\    try expect(map.length() == 3)
+        \\    const updated = map.get(&lookup_key) orelse unreachable
+        \\    try expect(updated.* == 42)
+        \\    const original = preset.get(&lookup_key) orelse unreachable
+        \\    try expect(original.* == 20)
+        \\    var fresh = Map::init()
+        \\    _ = try fresh.put(7, 12)
+        \\    try expect(fresh.contains(&lookup_key))
+        \\    var empty = StaticHashMap(u32, u32, 0)::init()
+        \\    try expect(empty.get(&key) == null)
+        \\    _ = empty.put(1, 2) catch return
+        \\    unreachable
+    ;
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = source });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("monolith").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    const program = try analyzer.analyze();
+    var generator = Generator.init(program);
+    const output_path = try std.fs.path.join(allocator, &.{ program_path, "build" });
+    try generator.generate(allocator, std.testing.io, "generators/c", output_path);
+
+    const build_directory = try program_directory.dir.openDir(std.testing.io, "build", .{});
+    defer build_directory.close(std.testing.io);
+    const result = try std.process.run(allocator, std.testing.io, .{ .argv = &.{"./main"}, .cwd = .{ .dir = build_directory } });
     try std.testing.expectEqual(0, result.term.exited);
 }
 

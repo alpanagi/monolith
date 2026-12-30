@@ -4559,6 +4559,8 @@ pub const NameResolver = struct {
                 .location = location,
                 .module = self.module_index,
             };
+            const receiver = target.method.receiver;
+            if (receiver == .@"struct" and receiver.@"struct".origin != null) return self.resolvePendingMethod(pending);
             return self.pending.append(self.arena.allocator(), pending);
         }
         resolution.* = try self.expectCallee(location, target);
