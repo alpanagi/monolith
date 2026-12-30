@@ -80,12 +80,10 @@ fn ArrayList(type T) -> type
 
 
 instance(type E) Deinit(ArrayList(E))
-
     fn deinit(list: *ArrayList(E)) = memory::free(list.private.storage)
 
 
 instance(type E) ToOwned(ArrayList(E), *[]E)
-
     fn to_owned(list: *ArrayList(E)) -> !*[]E
         const length = list.private.count
         if length == 0
@@ -96,23 +94,19 @@ instance(type E) ToOwned(ArrayList(E), *[]E)
 
 
 instance(type T) View(const(*ArrayList(T)), const(*[]T))
-
     fn view_as(list: const(*ArrayList(T)), type U) -> U = list.private.storage[0..list.private.count]
 
 
 instance(type T) View(*ArrayList(T), *[]T)
-
     fn view_as(list: *ArrayList(T), type U) -> U = list.private.storage[0..list.private.count]
 
 
 instance stream::Writer(ArrayList(u8))
-
     fn write(list: *ArrayList(u8), bytes: const(*[]u8)) -> !void
         try list.append_slice(bytes)
 
 
 instance(type A: Encode(A, E), type E: Encoder) Encode(ArrayList(A), E)
-
     fn encode(list: const(*ArrayList(A)), encoder: *E) -> !void
         try encoder.begin_sequence()
         for *element in list.view_as(const(*[]A))
@@ -121,7 +115,6 @@ instance(type A: Encode(A, E), type E: Encoder) Encode(ArrayList(A), E)
 
 
 instance(type A: Decode(A, D) and Deinit, type D: Decoder) Decode(ArrayList(A), D)
-
     fn decode(decoder: *D) -> !ArrayList(A)
         try decoder.sequence()
         var list = ArrayList(A)::init()
@@ -252,7 +245,6 @@ fn HashMap(type K: Hash, type V) -> type
 
 
 instance(type K: Hash, type V) Deinit(HashMap(K, V))
-
     fn deinit(map: *HashMap(K, V))
         memory::free(map.private.key_storage)
         memory::free(map.private.value_storage)
@@ -260,7 +252,6 @@ instance(type K: Hash, type V) Deinit(HashMap(K, V))
 
 
 instance(type K: Hash and Encode(K, E), type V: Encode(V, E), type E: Encoder) Encode(HashMap(K, V), E)
-
     fn encode(map: const(*HashMap(K, V)), encoder: *E) -> !void
         try encoder.begin_map()
         for { *key, *value } in map.iterator()
@@ -270,7 +261,6 @@ instance(type K: Hash and Encode(K, E), type V: Encode(V, E), type E: Encoder) E
 
 
 instance(type K: Hash and Decode(K, D) and Deinit, type V: Decode(V, D) and Deinit, type D: Decoder) Decode(HashMap(K, V), D)
-
     fn decode(decoder: *D) -> !HashMap(K, V)
         try decoder.map()
         var map = HashMap(K, V)::init()
@@ -433,14 +423,12 @@ fn HashSet(type T: Hash) -> type
 
 
 instance(type T: Hash) Deinit(HashSet(T))
-
     fn deinit(set: *HashSet(T))
         memory::free(set.private.value_storage)
         memory::free(set.private.table)
 
 
 instance(type T: Hash) ToOwned(HashSet(T), *[]T)
-
     fn to_owned(set: *HashSet(T)) -> !*[]T
         const length = set.private.count
         if length == 0
@@ -453,7 +441,6 @@ instance(type T: Hash) ToOwned(HashSet(T), *[]T)
 
 
 instance(type T: Hash and Encode(T, E), type E: Encoder) Encode(HashSet(T), E)
-
     fn encode(set: const(*HashSet(T)), encoder: *E) -> !void
         try encoder.begin_sequence()
         for *value in set.values()
@@ -462,7 +449,6 @@ instance(type T: Hash and Encode(T, E), type E: Encoder) Encode(HashSet(T), E)
 
 
 instance(type T: Hash and Decode(T, D) and Deinit, type D: Decoder) Decode(HashSet(T), D)
-
     fn decode(decoder: *D) -> !HashSet(T)
         try decoder.sequence()
         var set = HashSet(T)::init()

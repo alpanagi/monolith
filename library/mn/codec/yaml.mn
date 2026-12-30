@@ -173,7 +173,6 @@ fn YamlEncoder(type W: Writer) -> type
 
 
 instance(type W: Writer) Encoder(YamlEncoder(W))
-
     fn i8(self: *YamlEncoder(W), value: i8) -> !void = self.write_number(i128, mn::convert(i128, value))
     fn i16(self: *YamlEncoder(W), value: i16) -> !void = self.write_number(i128, mn::convert(i128, value))
     fn i32(self: *YamlEncoder(W), value: i32) -> !void = self.write_number(i128, mn::convert(i128, value))
@@ -226,7 +225,6 @@ instance(type W: Writer) Encoder(YamlEncoder(W))
 
 
 instance(type W: Writer) Deinit(YamlEncoder(W))
-
     fn deinit(encoder: *YamlEncoder(W))
         encoder.private.frames.deinit()
         encoder.private.pending.deinit()
@@ -352,7 +350,6 @@ struct YamlDecoder
 
 
 instance Decoder(YamlDecoder)
-
     fn i8(self: *YamlDecoder) -> !i8 = self.read_integer(i8, i128)
     fn i16(self: *YamlDecoder) -> !i16 = self.read_integer(i16, i128)
     fn i32(self: *YamlDecoder) -> !i32 = self.read_integer(i32, i128)
@@ -446,7 +443,6 @@ instance Decoder(YamlDecoder)
 
 
 instance Deinit(YamlDecoder)
-
     fn deinit(decoder: *YamlDecoder)
         decoder.private.nodes.deinit()
         decoder.private.contents.deinit()

@@ -315,6 +315,7 @@ pub const TypeChecker = struct {
     fn replaceInExpression(self: *TypeChecker, active: *std.ArrayList(ActiveReplacement), expression: *ast.Expression) TypeError!void {
         switch (expression.kind) {
             .call => |*call| {
+                if (call.known != null) return;
                 if (call.findField()) |field| try self.replaceInExpression(active, field);
                 for (call.arguments) |*argument| try self.replaceInExpression(active, &argument.value);
                 try self.replaceCall(active.items, expression);
@@ -1008,6 +1009,10 @@ pub const TypeChecker = struct {
             },
             .pending => {},
         }
+        if (definition.signature.compile_time and ast.isMain(definition.signature)) {
+            self.module_index = function.module;
+            return self.fail(declaration.location, error.ComptimeMain);
+        }
         if (definition.signature.@"inline" and ast.isMain(definition.signature)) {
             self.module_index = function.module;
             return self.fail(declaration.location, error.InlineMain);
@@ -1425,7 +1430,7 @@ pub const TypeChecker = struct {
         defer self.return_type = caller_return_type;
         defer self.signature = caller_signature;
         self.signature = &function.signature;
-        self.compile_time_function = types.isCompileTimeOnly(ast.extractType(signature.return_type));
+        self.compile_time_function = signature.compile_time or types.isCompileTimeOnly(ast.extractType(signature.return_type));
         self.compile_time = self.compile_time_function;
         self.return_type = ast.extractType(signature.return_type);
         if (!function.nested and ast.isMain(signature)) {
@@ -1923,6 +1928,9 @@ pub const TypeChecker = struct {
         }
         const original = replacement.function.?;
         const replacing = replacement.replacing.?;
+        if (self.extractSignature(.{ .function = original }).compile_time or self.extractSignature(.{ .function = replacing }).compile_time) {
+            return self.fail(location, error.ComptimeReplacement);
+        }
         try self.prepareWithoutAllocator(original);
         try self.prepareWithoutAllocator(replacing);
         const skip: usize = if (replacement.receiver != null) 1 else 0;
@@ -2968,13 +2976,21 @@ pub const TypeChecker = struct {
     }
 
     fn evaluateValue(self: *TypeChecker, expression: *const ast.Expression) TypeError!Value {
+        return self.evaluateExpression(expression, .value);
+    }
+
+    fn evaluateExpression(self: *TypeChecker, expression: *const ast.Expression, mode: enum { value, result }) TypeError!Value {
         const caller_module_index = self.evaluator.module_index;
         const caller_steps = self.evaluator.steps;
         defer self.evaluator.module_index = caller_module_index;
         defer self.evaluator.steps = caller_steps;
         self.prepareEvaluator();
         self.evaluator.steps = 0;
-        return self.evaluator.evaluate(expression) catch |evaluate_error| {
+        const evaluation = switch (mode) {
+            .value => self.evaluator.evaluate(expression),
+            .result => self.evaluator.evaluateResult(expression),
+        };
+        return evaluation catch |evaluate_error| {
             self.adoptEvaluatorFailure();
             return evaluate_error;
         };
@@ -4203,8 +4219,15 @@ pub const TypeChecker = struct {
             const parameter_type = try self.substituteTypeclass(argument.location, ast.extractType(parameter.type), call.typeclass_arguments);
             try self.checkExpression(parameters, &argument.value, parameter_type);
         }
-        expression.kind.call.@"inline" = callee.@"inline" and ast.extractResolution(call.callee) == .function;
-        return self.substituteTypeclass(expression.location, ast.extractType(callee.return_type), call.typeclass_arguments);
+        expression.kind.call.@"inline" = callee.@"inline" and resolution == .function;
+        const result = try self.substituteTypeclass(expression.location, ast.extractType(callee.return_type), call.typeclass_arguments);
+        if (callee.compile_time and resolution == .function and !self.compile_time_function and !self.isCheckingCopy() and !types.isCompileTimeOnly(result)) {
+            expression.type = result;
+            const known = try self.arena.allocator().create(Value);
+            known.* = try self.evaluateExpression(expression, .result);
+            expression.kind.call.known = known;
+        }
+        return result;
     }
 
     fn substituteTypeclass(self: *TypeChecker, location: token.Location, value_type: types.Type, arguments: []const types.Argument) TypeError!types.Type {
@@ -5495,6 +5518,9 @@ pub const TypeChecker = struct {
         function: ast.Resolution,
     ) TypeError!types.Type {
         const operand = expression.kind.address_of;
+        if (function == .function and self.extractSignature(function).compile_time) {
+            return self.fail(operand.location, error.ComptimeAddress);
+        }
         if (function == .function and ast.isGeneric(self.extractSignature(function))) {
             return self.fail(operand.location, error.GenericValue);
         }
@@ -6328,6 +6354,9 @@ pub const CheckError = error{
     ForbiddenAllocatorOperation,
     AllocatorFunctionAddress,
     ComptimeErrorAsValue,
+    ComptimeReplacement,
+    ComptimeMain,
+    ComptimeAddress,
     InlineMain,
     PrivateMain,
     PrivateField,
@@ -6476,6 +6505,9 @@ fn describeError(check_error: CheckError) []const u8 {
         error.MissingAllocator => "this call needs an allocator, but none is set here. Use `with &heap` to set one",
         error.ForbiddenAllocatorOperation => "mn::memory::None cannot allocate, resize or free memory",
         error.AllocatorFunctionAddress => "a function that needs an allocator has no address yet",
+        error.ComptimeReplacement => "a comptime function cannot replace another function or be replaced",
+        error.ComptimeMain => "main cannot be comptime",
+        error.ComptimeAddress => "cannot take the address of a comptime function",
         error.InlineMain => "main cannot be inline",
         error.PrivateMain => "main cannot be private, since the program starts at it",
         error.PrivateField => "the field is private to the module of its struct",
@@ -11623,7 +11655,7 @@ test "checkPreparedCall: reports the chain of calls that tries to resize through
     const failure = analyzer.failure.?;
     try std.testing.expectEqualStrings("mn", failure.module.?[0]);
     try std.testing.expectEqualStrings("memory", failure.module.?[1]);
-    try std.testing.expectEqual(token.Location{ .row = 36, .column = 12 }, failure.location.?);
+    try std.testing.expectEqual(token.Location{ .row = 35, .column = 12 }, failure.location.?);
     const trace = try analyzer.collectCallTrace(arena.allocator(), failure);
     try std.testing.expectEqual(4, trace.len);
     try std.testing.expectEqualStrings("mn", loader.modules.items[trace[0].module].path[0]);
@@ -38903,4 +38935,57 @@ fn evaluateInstanceResult(source: []const u8) !u128 {
         if (std.mem.eql(u8, constant.name, "RESULT")) return constant.known.?.integer.unsigned;
     }
     return error.TestExpectedEqual;
+}
+
+test "comptime fn: rejects runtime arguments after selecting the implementation" {
+    try expectTypeBinding("comptime fn square(value: u32) -> u32 = value * value", "fn apply(number: u32) -> u32 = square(number)", error.CannotEvaluate);
+    try expectTypeBinding(
+        \\typeclass Read(type T)
+        \\    fn read(value: T) -> u32
+        \\instance Read(u32)
+        \\    comptime fn read(value: u32) -> u32 = value
+        \\fn read_value(value: Read) -> u32 = value.read()
+    , "fn apply(number: u32) -> u32 = read_value(number)", error.CannotEvaluate);
+}
+
+test "comptime fn: recursion evaluates arguments in their enclosing frame" {
+    try std.testing.expectEqual(10, try evaluateInstanceResult(
+        \\comptime fn sum(number: u32) -> u32
+        \\    if (number == 0) return 0
+        \\    return number + sum(number - 1)
+        \\const RESULT = sum(4)
+    ));
+}
+
+test "comptime fn: unsupported uses of a compile-time implementation" {
+    try std.testing.expectError(error.ComptimeMain, expectTypeBinding("comptime fn main = noop", "", null));
+    try std.testing.expectError(error.ComptimeAddress, expectTypeBinding("comptime fn id -> u32 = 1", "const pointer = &id", null));
+    try std.testing.expectError(error.ComptimeInline, expectTypeBinding("inline comptime fn id -> u32 = 1", "", null));
+    try std.testing.expectError(error.ComptimeExternal, expectTypeBinding("external comptime fn id -> u32", "", null));
+    try std.testing.expectError(error.ComptimeSignature, expectTypeBinding("typeclass Read(type T)\n    comptime fn read(value: T) -> u32", "", null));
+}
+
+test "comptime fn: a runtime function cannot have a compile-time replacement" {
+    try std.testing.expectError(error.ComptimeReplacement, expectTypeBinding(
+        \\fn original(value: u32) -> u32 = value
+        \\comptime fn replacement(value: u32) -> u32 = value + 1
+        \\test "replacement"
+        \\    with original = replacement
+        \\    _ = original(1)
+    , "", null));
+}
+
+test "comptime fn: a compile-time call cannot have a runtime replacement" {
+    try std.testing.expectError(error.ComptimeReplacement, expectTypeBinding(
+        \\comptime fn original -> u32 = 1
+        \\fn replacement -> u32 = 2
+        \\test "replacement"
+        \\    with original = replacement
+        \\    _ = original()
+    , "", null));
+}
+
+test "comptime fn: accepts an argument chosen by a compile-time branch" {
+    try expectTypeBinding("comptime fn square(value: u32) -> u32 = value * value", "fn apply -> u32 = square(if (true) 5 else 3)", null);
+    try expectTypeBinding("comptime fn square(value: u32) -> u32 = value * value", "fn apply(flag: bool) -> u32 = square(if (flag) 5 else 3)", error.CannotEvaluate);
 }

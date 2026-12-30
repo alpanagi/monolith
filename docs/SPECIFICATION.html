@@ -191,7 +191,7 @@ footer .back { color: #86e3cf }
 
 <header>
 <div class="identity"><p>Language specification</p><h1>Monolith <span>0.1.0 review</span></h1></div>
-<div class="totals"><div><b>18</b> chapters</div><div><b>457</b> rules</div></div>
+<div class="totals"><div><b>18</b> chapters</div><div><b>460</b> rules</div></div>
 <svg aria-hidden="true" viewBox="-145 -42 290 156" preserveAspectRatio="xMidYMid slice">
 
 <path d="M-424 -42l312 156" transform="scale(-1,1)" stroke="#1b384a" fill="none"/>
@@ -255,7 +255,7 @@ footer .back { color: #86e3cf }
 <a href="#chapter-9" class="purple"><b>09</b><span>Variables and Constants</span><i style="--share: 13.40%"></i><strong>13</strong></a>
 <a href="#chapter-10" class="orange"><b>10</b><span>Expressions</span><i style="--share: 80.41%"></i><strong>78</strong></a>
 <a href="#chapter-11" class="cyan"><b>11</b><span>Statements</span><i style="--share: 100.00%"></i><strong>97</strong></a>
-<a href="#chapter-12" class="rose"><b>12</b><span>Functions</span><i style="--share: 36.08%"></i><strong>35</strong></a>
+<a href="#chapter-12" class="rose"><b>12</b><span>Functions</span><i style="--share: 39.18%"></i><strong>38</strong></a>
 <a href="#chapter-13" class="teal"><b>13</b><span>Errors</span><i style="--share: 23.71%"></i><strong>23</strong></a>
 <a href="#chapter-14" class="blue"><b>14</b><span>Modules</span><i style="--share: 25.77%"></i><strong>25</strong></a>
 <a href="#chapter-15" class="purple"><b>15</b><span>Privacy</span><i style="--share: 7.22%"></i><strong>7</strong></a>
@@ -950,7 +950,7 @@ const present: ??u8 = some(null)</code></pre></figure>
 </div>
 </section>
 <section class="chapter rose" id="chapter-12" aria-labelledby="title-12">
-<div class="heading"><span class="badge">12</span><h2 id="title-12">Functions</h2><p>35 rules</p><a class="back" href="#chapters">Chapters ↑</a></div>
+<div class="heading"><span class="badge">12</span><h2 id="title-12">Functions</h2><p>38 rules</p><a class="back" href="#chapters">Chapters ↑</a></div>
 <h3 id="section-12-1"><a href="#section-12-1">Declarations</a><a class="back" href="#chapter-12">Functions ↑</a></h3>
 <div class="rules">
 <article class="rule illustrated medium" id="rule-12-1" style="--example-width: 44ch" data-line="512"><a class="number" href="#rule-12-1" title="12/01 · Functions · Source line 512" aria-label="Rule 12/01">01</a><div class="content"><p>A function declaration starts with <code>fn</code>, the function name and a parenthesized parameter list.</p><p>A function with no parameters can omit the parentheses.</p></div><div class="example">
@@ -1021,11 +1021,21 @@ const pointer: *fn(u8, u8) -&gt; u8 = &amp;add</code></pre></figure>
 <article class="rule" id="rule-12-22" data-line="548"><a class="number" href="#rule-12-22" title="12/22 · Functions · Source line 548" aria-label="Rule 12/22">22</a><div class="content"><p>An inline function cannot be used as a value or have its address taken.</p></div></article>
 <article class="rule compact" id="rule-12-23" data-line="549"><a class="number" href="#rule-12-23" title="12/23 · Functions · Source line 549" aria-label="Rule 12/23">23</a><div class="content"><p>An external function cannot be inline.</p></div></article>
 </div>
-<h3 id="section-12-24"><a href="#section-12-24">Nested Functions</a><a class="back" href="#chapter-12">Functions ↑</a></h3>
+<h3 id="section-12-24"><a href="#section-12-24">Compile-Time Functions</a><a class="back" href="#chapter-12">Functions ↑</a></h3>
 <div class="rules">
-<article class="rule medium" id="rule-12-24" data-line="553"><a class="number" href="#rule-12-24" title="12/24 · Functions · Source line 553" aria-label="Rule 12/24">24</a><div class="content"><p>A nested function is declared as a statement in a block.</p><p>Its name is visible from its declaration to the end of the block, including in its own body.</p></div></article>
-<article class="rule medium" id="rule-12-25" data-line="554"><a class="number" href="#rule-12-25" title="12/25 · Functions · Source line 554" aria-label="Rule 12/25">25</a><div class="content"><p>A nested function can shadow any visible name.</p><p>Its name cannot be a reserved word.</p><p>Outside the standard library, the prefix <code>mn_</code> is reserved.</p></div></article>
-<article class="rule illustrated medium" id="rule-12-26" style="--example-width: 51ch" data-line="555"><a class="number" href="#rule-12-26" title="12/26 · Functions · Source line 555" aria-label="Rule 12/26">26</a><div class="content"><p>A nested function can use the enclosing function's types, functions and compile-time values.</p><p>It cannot capture run-time values from any enclosing function.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-12-24" style="--example-width: 52ch" data-line="553"><a class="number" href="#rule-12-24" title="12/24 · Functions · Source line 553" aria-label="Rule 12/24">24</a><div class="content"><p>The compiler evaluates each call to a <code>comptime fn</code> at compile time and replaces the call with its result.</p><p>All arguments, including the receiver, must be known at compile time.</p></div><div class="example">
+<figure><pre><code>comptime fn square(value: u32) -&gt; u32 = value * value
+
+fn add_offset(value: u32) -&gt; u32 = value + square(4)</code></pre></figure>
+</div></article>
+<article class="rule medium" id="rule-12-25" data-line="554"><a class="number" href="#rule-12-25" title="12/25 · Functions · Source line 554" aria-label="Rule 12/25">25</a><div class="content"><p>A typeclass default and each instance implementation can specify <code>comptime</code> independently.</p><p>A typeclass function without a body cannot specify <code>comptime</code>.</p></div></article>
+<article class="rule" id="rule-12-26" data-line="555"><a class="number" href="#rule-12-26" title="12/26 · Functions · Source line 555" aria-label="Rule 12/26">26</a><div class="content"><p>A <code>comptime fn</code> cannot be <code>external</code> or <code>inline</code>.</p><p>Its address cannot be taken.</p></div></article>
+</div>
+<h3 id="section-12-27"><a href="#section-12-27">Nested Functions</a><a class="back" href="#chapter-12">Functions ↑</a></h3>
+<div class="rules">
+<article class="rule medium" id="rule-12-27" data-line="559"><a class="number" href="#rule-12-27" title="12/27 · Functions · Source line 559" aria-label="Rule 12/27">27</a><div class="content"><p>A nested function is declared as a statement in a block.</p><p>Its name is visible from its declaration to the end of the block, including in its own body.</p></div></article>
+<article class="rule medium" id="rule-12-28" data-line="560"><a class="number" href="#rule-12-28" title="12/28 · Functions · Source line 560" aria-label="Rule 12/28">28</a><div class="content"><p>A nested function can shadow any visible name.</p><p>Its name cannot be a reserved word.</p><p>Outside the standard library, the prefix <code>mn_</code> is reserved.</p></div></article>
+<article class="rule illustrated medium" id="rule-12-29" style="--example-width: 51ch" data-line="561"><a class="number" href="#rule-12-29" title="12/29 · Functions · Source line 561" aria-label="Rule 12/29">29</a><div class="content"><p>A nested function can use the enclosing function's types, functions and compile-time values.</p><p>It cannot capture run-time values from any enclosing function.</p></div><div class="example">
 <figure><figcaption class="valid">Valid</figcaption><pre><code>fn scale(comptime factor: u8, value: u8) -&gt; u8
     fn multiply(x: u8) -&gt; u8 = x * factor
     return multiply(value)</code></pre></figure>
@@ -1033,79 +1043,79 @@ const pointer: *fn(u8, u8) -&gt; u8 = &amp;add</code></pre></figure>
     fn multiply(x: u8) -&gt; u8 = x * factor
     return multiply(value)</code></pre></figure>
 </div></article>
-<article class="rule" id="rule-12-27" data-line="556"><a class="number" href="#rule-12-27" title="12/27 · Functions · Source line 556" aria-label="Rule 12/27">27</a><div class="content"><p>Each instance of an enclosing function has its own instance of the nested function.</p></div></article>
-<article class="rule" id="rule-12-28" data-line="557"><a class="number" href="#rule-12-28" title="12/28 · Functions · Source line 557" aria-label="Rule 12/28">28</a><div class="content"><p>A nested function inherits the allocator in effect at the call site (see <a class="reference" href="#section-17-1"><b>17/01–03</b> Current Allocator</a>).</p></div></article>
-<article class="rule" id="rule-12-29" data-line="558"><a class="number" href="#rule-12-29" title="12/29 · Functions · Source line 558" aria-label="Rule 12/29">29</a><div class="content"><p>A nested function cannot be <code>private</code>, <code>external</code> or <code>inline</code>.</p></div></article>
-<article class="rule" id="rule-12-30" data-line="559"><a class="number" href="#rule-12-30" title="12/30 · Functions · Source line 559" aria-label="Rule 12/30">30</a><div class="content"><p>A nested function cannot have declared types or <code>type</code>, <code>comptime</code>, <code>any</code> or typeclass parameters.</p></div></article>
+<article class="rule" id="rule-12-30" data-line="562"><a class="number" href="#rule-12-30" title="12/30 · Functions · Source line 562" aria-label="Rule 12/30">30</a><div class="content"><p>Each instance of an enclosing function has its own instance of the nested function.</p></div></article>
+<article class="rule" id="rule-12-31" data-line="563"><a class="number" href="#rule-12-31" title="12/31 · Functions · Source line 563" aria-label="Rule 12/31">31</a><div class="content"><p>A nested function inherits the allocator in effect at the call site (see <a class="reference" href="#section-17-1"><b>17/01–03</b> Current Allocator</a>).</p></div></article>
+<article class="rule" id="rule-12-32" data-line="564"><a class="number" href="#rule-12-32" title="12/32 · Functions · Source line 564" aria-label="Rule 12/32">32</a><div class="content"><p>A nested function cannot be <code>private</code>, <code>external</code> or <code>inline</code>.</p></div></article>
+<article class="rule" id="rule-12-33" data-line="565"><a class="number" href="#rule-12-33" title="12/33 · Functions · Source line 565" aria-label="Rule 12/33">33</a><div class="content"><p>A nested function cannot have declared types or <code>type</code>, <code>comptime</code>, <code>any</code> or typeclass parameters.</p></div></article>
 </div>
-<h3 id="section-12-31"><a href="#section-12-31">Lambdas</a><a class="back" href="#chapter-12">Functions ↑</a></h3>
+<h3 id="section-12-34"><a href="#section-12-34">Lambdas</a><a class="back" href="#chapter-12">Functions ↑</a></h3>
 <div class="rules">
-<article class="rule illustrated medium" id="rule-12-31" style="--example-width: 49ch" data-line="563"><a class="number" href="#rule-12-31" title="12/31 · Functions · Source line 563" aria-label="Rule 12/31">31</a><div class="content"><p>A lambda is an anonymous function written as <code>fn(parameters) = expression</code>. Its parameter list can be empty or contain comma-separated names, with <code>_</code> for unnamed parameters.</p><p>The surrounding code must supply a function pointer type, which determines the parameter types and return type.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-12-34" style="--example-width: 49ch" data-line="569"><a class="number" href="#rule-12-34" title="12/34 · Functions · Source line 569" aria-label="Rule 12/34">34</a><div class="content"><p>A lambda is an anonymous function written as <code>fn(parameters) = expression</code>. Its parameter list can be empty or contain comma-separated names, with <code>_</code> for unnamed parameters.</p><p>The surrounding code must supply a function pointer type, which determines the parameter types and return type.</p></div><div class="example">
 <figure><pre><code>const decrement: *fn(u8) -&gt; u8 = fn(x) = x - 1</code></pre></figure>
 </div></article>
-<article class="rule medium" id="rule-12-32" data-line="565"><a class="number" href="#rule-12-32" title="12/32 · Functions · Source line 565" aria-label="Rule 12/32">32</a><div class="content"><p>A lambda can use types, functions and compile-time values from enclosing functions. It cannot capture their run-time values.</p></div></article>
+<article class="rule medium" id="rule-12-35" data-line="571"><a class="number" href="#rule-12-35" title="12/35 · Functions · Source line 571" aria-label="Rule 12/35">35</a><div class="content"><p>A lambda can use types, functions and compile-time values from enclosing functions. It cannot capture their run-time values.</p></div></article>
 </div>
-<h3 id="section-12-33"><a href="#section-12-33">Entry Point</a><a class="back" href="#chapter-12">Functions ↑</a></h3>
+<h3 id="section-12-36"><a href="#section-12-36">Entry Point</a><a class="back" href="#chapter-12">Functions ↑</a></h3>
 <div class="rules">
-<article class="rule" id="rule-12-33" data-line="569"><a class="number" href="#rule-12-33" title="12/33 · Functions · Source line 569" aria-label="Rule 12/33">33</a><div class="content"><p>The entry point <code>main</code> takes no parameters and returns <code>void</code>, <code>E!void</code> or <code>!void</code>.</p></div></article>
-<article class="rule" id="rule-12-34" data-line="570"><a class="number" href="#rule-12-34" title="12/34 · Functions · Source line 570" aria-label="Rule 12/34">34</a><div class="content"><p>The entry point cannot be <code>private</code>, <code>external</code> or <code>inline</code>.</p><p>It cannot be called or used as a value.</p></div></article>
-<article class="rule" id="rule-12-35" data-line="571"><a class="number" href="#rule-12-35" title="12/35 · Functions · Source line 571" aria-label="Rule 12/35">35</a><div class="content"><p>If <code>main</code> returns an error, the program writes the case name to standard error and exits with a nonzero status.</p></div></article>
+<article class="rule" id="rule-12-36" data-line="575"><a class="number" href="#rule-12-36" title="12/36 · Functions · Source line 575" aria-label="Rule 12/36">36</a><div class="content"><p>The entry point <code>main</code> takes no parameters and returns <code>void</code>, <code>E!void</code> or <code>!void</code>.</p></div></article>
+<article class="rule" id="rule-12-37" data-line="576"><a class="number" href="#rule-12-37" title="12/37 · Functions · Source line 576" aria-label="Rule 12/37">37</a><div class="content"><p>The entry point cannot be <code>private</code>, <code>external</code>, <code>inline</code> or <code>comptime</code>.</p><p>It cannot be called or used as a value.</p></div></article>
+<article class="rule" id="rule-12-38" data-line="577"><a class="number" href="#rule-12-38" title="12/38 · Functions · Source line 577" aria-label="Rule 12/38">38</a><div class="content"><p>If <code>main</code> returns an error, the program writes the case name to standard error and exits with a nonzero status.</p></div></article>
 </div>
 </section>
 <section class="chapter teal" id="chapter-13" aria-labelledby="title-13">
 <div class="heading"><span class="badge">13</span><h2 id="title-13">Errors</h2><p>23 rules</p><a class="back" href="#chapters">Chapters ↑</a></div>
 <h3 id="section-13-1"><a href="#section-13-1">Error Sets</a><a class="back" href="#chapter-13">Errors ↑</a></h3>
 <div class="rules">
-<article class="rule illustrated" id="rule-13-1" style="--example-width: 24ch" data-line="577"><a class="number" href="#rule-13-1" title="13/01 · Errors · Source line 577" aria-label="Rule 13/01">01</a><div class="content"><p><code>error Name</code> declares an error set. Its cases form an indented block. An empty set has no block.</p></div><div class="example">
+<article class="rule illustrated" id="rule-13-1" style="--example-width: 24ch" data-line="583"><a class="number" href="#rule-13-1" title="13/01 · Errors · Source line 583" aria-label="Rule 13/01">01</a><div class="content"><p><code>error Name</code> declares an error set. Its cases form an indented block. An empty set has no block.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>error ParseError
     Missing
     InvalidDigit: u8
 
 error Never</code></pre></figure>
 </div></article>
-<article class="rule" id="rule-13-2" data-line="578"><a class="number" href="#rule-13-2" title="13/02 · Errors · Source line 578" aria-label="Rule 13/02">02</a><div class="content"><p>An error set can be declared at module level or inside a struct or enum. Its block cannot declare functions or nested types.</p></div></article>
-<article class="rule" id="rule-13-3" data-line="579"><a class="number" href="#rule-13-3" title="13/03 · Errors · Source line 579" aria-label="Rule 13/03">03</a><div class="content"><p>A case declaration consists of a name, optionally followed by <code>: T</code> to specify the type of its value.</p></div></article>
-<article class="rule illustrated medium" id="rule-13-4" style="--example-width: 55ch" data-line="580"><a class="number" href="#rule-13-4" title="13/04 · Errors · Source line 580" aria-label="Rule 13/04">04</a><div class="content"><p><code>E::Case</code> and <code>E::Case { value }</code> construct errors. The set name is required. For a tuple, the braces enclose its elements directly.</p></div><div class="example">
+<article class="rule" id="rule-13-2" data-line="584"><a class="number" href="#rule-13-2" title="13/02 · Errors · Source line 584" aria-label="Rule 13/02">02</a><div class="content"><p>An error set can be declared at module level or inside a struct or enum. Its block cannot declare functions or nested types.</p></div></article>
+<article class="rule" id="rule-13-3" data-line="585"><a class="number" href="#rule-13-3" title="13/03 · Errors · Source line 585" aria-label="Rule 13/03">03</a><div class="content"><p>A case declaration consists of a name, optionally followed by <code>: T</code> to specify the type of its value.</p></div></article>
+<article class="rule illustrated medium" id="rule-13-4" style="--example-width: 55ch" data-line="586"><a class="number" href="#rule-13-4" title="13/04 · Errors · Source line 586" aria-label="Rule 13/04">04</a><div class="content"><p><code>E::Case</code> and <code>E::Case { value }</code> construct errors. The set name is required. For a tuple, the braces enclose its elements directly.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>const missing = ParseError::Missing
 const unexpected = ParseError::InvalidDigit { 'x' }</code></pre></figure>
 </div></article>
-<article class="rule illustrated" id="rule-13-5" style="--example-width: 68ch" data-line="581"><a class="number" href="#rule-13-5" title="13/05 · Errors · Source line 581" aria-label="Rule 13/05">05</a><div class="content"><p><code>A || B</code> combines two error sets. Each case keeps its declaring set, so distinct cases can share a name.</p></div><div class="example">
+<article class="rule illustrated" id="rule-13-5" style="--example-width: 68ch" data-line="587"><a class="number" href="#rule-13-5" title="13/05 · Errors · Source line 587" aria-label="Rule 13/05">05</a><div class="content"><p><code>A || B</code> combines two error sets. Each case keeps its declaring set, so distinct cases can share a name.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>error FileError
     Missing
 
 const file_error: ParseError || FileError = FileError::Missing
 const field_error: ParseError || FileError = ParseError::Missing</code></pre></figure>
 </div></article>
-<article class="rule" id="rule-13-6" data-line="582"><a class="number" href="#rule-13-6" title="13/06 · Errors · Source line 582" aria-label="Rule 13/06">06</a><div class="content"><p>A value of error set <code>A</code> converts implicitly to error set <code>B</code> if <code>B</code> contains every case of <code>A</code>.</p></div></article>
+<article class="rule" id="rule-13-6" data-line="588"><a class="number" href="#rule-13-6" title="13/06 · Errors · Source line 588" aria-label="Rule 13/06">06</a><div class="content"><p>A value of error set <code>A</code> converts implicitly to error set <code>B</code> if <code>B</code> contains every case of <code>A</code>.</p></div></article>
 </div>
 <h3 id="section-13-7"><a href="#section-13-7">Results</a><a class="back" href="#chapter-13">Errors ↑</a></h3>
 <div class="rules">
-<article class="rule" id="rule-13-7" data-line="586"><a class="number" href="#rule-13-7" title="13/07 · Errors · Source line 586" aria-label="Rule 13/07">07</a><div class="content"><p><code>E!T</code> is a result containing either a value of type <code>T</code> or an error from <code>E</code>.</p><p><code>E!void</code> has no value on success.</p></div></article>
-<article class="rule illustrated" id="rule-13-8" style="--example-width: 55ch" data-line="588"><a class="number" href="#rule-13-8" title="13/08 · Errors · Source line 588" aria-label="Rule 13/08">08</a><div class="content"><p>A value of type <code>T</code> or an error from <code>E</code> converts implicitly to <code>E!T</code>.</p></div><div class="example">
+<article class="rule" id="rule-13-7" data-line="592"><a class="number" href="#rule-13-7" title="13/07 · Errors · Source line 592" aria-label="Rule 13/07">07</a><div class="content"><p><code>E!T</code> is a result containing either a value of type <code>T</code> or an error from <code>E</code>.</p><p><code>E!void</code> has no value on success.</p></div></article>
+<article class="rule illustrated" id="rule-13-8" style="--example-width: 55ch" data-line="594"><a class="number" href="#rule-13-8" title="13/08 · Errors · Source line 594" aria-label="Rule 13/08">08</a><div class="content"><p>A value of type <code>T</code> or an error from <code>E</code> converts implicitly to <code>E!T</code>.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>const port: ParseError!u16 = 8080
 const failure: ParseError!u16 = ParseError::Missing</code></pre></figure>
 </div></article>
-<article class="rule" id="rule-13-9" data-line="589"><a class="number" href="#rule-13-9" title="13/09 · Errors · Source line 589" aria-label="Rule 13/09">09</a><div class="content"><p>The success type of a result cannot be an error set.</p></div></article>
-<article class="rule" id="rule-13-10" data-line="590"><a class="number" href="#rule-13-10" title="13/10 · Errors · Source line 590" aria-label="Rule 13/10">10</a><div class="content"><p><code>A!T</code> converts implicitly to <code>B!T</code> if <code>B</code> contains every case of <code>A</code>.</p></div></article>
+<article class="rule" id="rule-13-9" data-line="595"><a class="number" href="#rule-13-9" title="13/09 · Errors · Source line 595" aria-label="Rule 13/09">09</a><div class="content"><p>The success type of a result cannot be an error set.</p></div></article>
+<article class="rule" id="rule-13-10" data-line="596"><a class="number" href="#rule-13-10" title="13/10 · Errors · Source line 596" aria-label="Rule 13/10">10</a><div class="content"><p><code>A!T</code> converts implicitly to <code>B!T</code> if <code>B</code> contains every case of <code>A</code>.</p></div></article>
 </div>
 <h3 id="section-13-11"><a href="#section-13-11">Error Propagation</a><a class="back" href="#chapter-13">Errors ↑</a></h3>
 <div class="rules">
-<article class="rule illustrated medium" id="rule-13-11" style="--example-width: 32ch" data-line="594"><a class="number" href="#rule-13-11" title="13/11 · Errors · Source line 594" aria-label="Rule 13/11">11</a><div class="content"><p><code>try result</code> gives the success value or returns the error from the enclosing function. The function must return a result that covers all errors the operand can produce.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-13-11" style="--example-width: 32ch" data-line="600"><a class="number" href="#rule-13-11" title="13/11 · Errors · Source line 600" aria-label="Rule 13/11">11</a><div class="content"><p><code>try result</code> gives the success value or returns the error from the enclosing function. The function must return a result that covers all errors the operand can produce.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>const port = try read_port()</code></pre></figure>
 </div></article>
-<article class="rule illustrated medium" id="rule-13-12" style="--example-width: 51ch" data-line="595"><a class="number" href="#rule-13-12" title="13/12 · Errors · Source line 595" aria-label="Rule 13/12">12</a><div class="content"><p><code>result catch fallback</code> gives the success value or evaluates <code>fallback</code> on failure. For <code>E!T</code>, the fallback must give a value of type <code>T</code> or end the current path.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-13-12" style="--example-width: 51ch" data-line="601"><a class="number" href="#rule-13-12" title="13/12 · Errors · Source line 601" aria-label="Rule 13/12">12</a><div class="content"><p><code>result catch fallback</code> gives the success value or evaluates <code>fallback</code> on failure. For <code>E!T</code>, the fallback must give a value of type <code>T</code> or end the current path.</p></div><div class="example">
 <figure><figcaption>Fallback value</figcaption><pre><code>const port = read_port() catch 8080</code></pre></figure>
 <figure><figcaption>Early return</figcaption><pre><code>fn is_default_port -&gt; bool
     const port = read_port() catch return false
     return port == 8080</code></pre></figure>
 </div></article>
-<article class="rule" id="rule-13-13" data-line="596"><a class="number" href="#rule-13-13" title="13/13 · Errors · Source line 596" aria-label="Rule 13/13">13</a><div class="content"><p><code>result catch unreachable</code> asserts that the result succeeded. Failure is illegal behavior (see <a class="reference" href="#section-11-89"><b>11/89–94</b> Unreachable</a>).</p></div></article>
+<article class="rule" id="rule-13-13" data-line="602"><a class="number" href="#rule-13-13" title="13/13 · Errors · Source line 602" aria-label="Rule 13/13">13</a><div class="content"><p><code>result catch unreachable</code> asserts that the result succeeded. Failure is illegal behavior (see <a class="reference" href="#section-11-89"><b>11/89–94</b> Unreachable</a>).</p></div></article>
 </div>
 <h3 id="section-13-14"><a href="#section-13-14">Error Set Inference</a><a class="back" href="#chapter-13">Errors ↑</a></h3>
 <div class="rules">
-<article class="rule" id="rule-13-14" data-line="600"><a class="number" href="#rule-13-14" title="13/14 · Errors · Source line 600" aria-label="Rule 13/14">14</a><div class="content"><p><code>!T</code> requests an inferred error set. It can appear only as the return type of a function with a body or a typeclass function.</p></div></article>
-<article class="rule medium" id="rule-13-15" data-line="601"><a class="number" href="#rule-13-15" title="13/15 · Errors · Source line 601" aria-label="Rule 13/15">15</a><div class="content"><p>The compiler combines the error sets of results returned or propagated with <code>try</code>. Returning an error case directly adds its entire declaring set.</p></div></article>
-<article class="rule illustrated" id="rule-13-16" style="--example-width: 52ch" data-line="602"><a class="number" href="#rule-13-16" title="13/16 · Errors · Source line 602" aria-label="Rule 13/16">16</a><div class="content"><p>Returning the remainder of a <code>match</code> or applying <code>try</code> to it adds just the unhandled cases (see <a class="reference" href="#section-11-65"><b>11/65–83</b> Match</a>).</p></div><div class="example">
+<article class="rule" id="rule-13-14" data-line="606"><a class="number" href="#rule-13-14" title="13/14 · Errors · Source line 606" aria-label="Rule 13/14">14</a><div class="content"><p><code>!T</code> requests an inferred error set. It can appear only as the return type of a function with a body or a typeclass function.</p></div></article>
+<article class="rule medium" id="rule-13-15" data-line="607"><a class="number" href="#rule-13-15" title="13/15 · Errors · Source line 607" aria-label="Rule 13/15">15</a><div class="content"><p>The compiler combines the error sets of results returned or propagated with <code>try</code>. Returning an error case directly adds its entire declaring set.</p></div></article>
+<article class="rule illustrated" id="rule-13-16" style="--example-width: 52ch" data-line="608"><a class="number" href="#rule-13-16" title="13/16 · Errors · Source line 608" aria-label="Rule 13/16">16</a><div class="content"><p>Returning the remainder of a <code>match</code> or applying <code>try</code> to it adds just the unhandled cases (see <a class="reference" href="#section-11-65"><b>11/65–83</b> Match</a>).</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>error ParseError
     Missing
     InvalidDigit: u8
@@ -1116,10 +1126,10 @@ fn port_or_default(port: ParseError!u16) -&gt; !u16
         else (_ as rest) return rest</code></pre></figure>
 <figure><figcaption>Inferred error</figcaption><pre><code>ParseError::InvalidDigit</code></pre></figure>
 </div></article>
-<article class="rule medium" id="rule-13-17" data-line="603"><a class="number" href="#rule-13-17" title="13/17 · Errors · Source line 603" aria-label="Rule 13/17">17</a><div class="content"><p>The compiler infers a separate error set for each instance of a function with <code>type</code>, <code>comptime</code> or <code>any</code> parameters or declared types.</p></div></article>
-<article class="rule medium" id="rule-13-18" data-line="604"><a class="number" href="#rule-13-18" title="13/18 · Errors · Source line 604" aria-label="Rule 13/18">18</a><div class="content"><p>When a typeclass function declares <code>!T</code>, each implementation also declares <code>!T</code>. A call uses the selected implementation's error set.</p></div></article>
-<article class="rule" id="rule-13-19" data-line="605"><a class="number" href="#rule-13-19" title="13/19 · Errors · Source line 605" aria-label="Rule 13/19">19</a><div class="content"><p>The error sets of mutually recursive functions are inferred together.</p></div></article>
-<article class="rule illustrated" id="rule-13-20" style="--example-width: 50ch" data-line="606"><a class="number" href="#rule-13-20" title="13/20 · Errors · Source line 606" aria-label="Rule 13/20">20</a><div class="content"><p>A function pointer's return type includes the function's inferred error set.</p></div><div class="example">
+<article class="rule medium" id="rule-13-17" data-line="609"><a class="number" href="#rule-13-17" title="13/17 · Errors · Source line 609" aria-label="Rule 13/17">17</a><div class="content"><p>The compiler infers a separate error set for each instance of a function with <code>type</code>, <code>comptime</code> or <code>any</code> parameters or declared types.</p></div></article>
+<article class="rule medium" id="rule-13-18" data-line="610"><a class="number" href="#rule-13-18" title="13/18 · Errors · Source line 610" aria-label="Rule 13/18">18</a><div class="content"><p>When a typeclass function declares <code>!T</code>, each implementation also declares <code>!T</code>. A call uses the selected implementation's error set.</p></div></article>
+<article class="rule" id="rule-13-19" data-line="611"><a class="number" href="#rule-13-19" title="13/19 · Errors · Source line 611" aria-label="Rule 13/19">19</a><div class="content"><p>The error sets of mutually recursive functions are inferred together.</p></div></article>
+<article class="rule illustrated" id="rule-13-20" style="--example-width: 50ch" data-line="612"><a class="number" href="#rule-13-20" title="13/20 · Errors · Source line 612" aria-label="Rule 13/20">20</a><div class="content"><p>A function pointer's return type includes the function's inferred error set.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>error ParseError
     Missing
 
@@ -1130,24 +1140,24 @@ const read: *fn -&gt; ParseError!u16 = &amp;read_port</code></pre></figure>
 </div>
 <h3 id="section-13-21"><a href="#section-13-21">Empty Error Sets</a><a class="back" href="#chapter-13">Errors ↑</a></h3>
 <div class="rules">
-<article class="rule" id="rule-13-21" data-line="610"><a class="number" href="#rule-13-21" title="13/21 · Errors · Source line 610" aria-label="Rule 13/21">21</a><div class="content"><p>A function declared with <code>!T</code> has an empty inferred error set if it returns no errors.</p></div></article>
-<article class="rule" id="rule-13-22" data-line="611"><a class="number" href="#rule-13-22" title="13/22 · Errors · Source line 611" aria-label="Rule 13/22">22</a><div class="content"><p>When <code>E</code> is empty, <code>E!T</code> always succeeds.</p></div></article>
-<article class="rule" id="rule-13-23" data-line="612"><a class="number" href="#rule-13-23" title="13/23 · Errors · Source line 612" aria-label="Rule 13/23">23</a><div class="content"><p>For an empty error set, <code>try</code> and <code>catch</code> give the success value without a runtime check. The fallback is never evaluated.</p></div></article>
+<article class="rule" id="rule-13-21" data-line="616"><a class="number" href="#rule-13-21" title="13/21 · Errors · Source line 616" aria-label="Rule 13/21">21</a><div class="content"><p>A function declared with <code>!T</code> has an empty inferred error set if it returns no errors.</p></div></article>
+<article class="rule" id="rule-13-22" data-line="617"><a class="number" href="#rule-13-22" title="13/22 · Errors · Source line 617" aria-label="Rule 13/22">22</a><div class="content"><p>When <code>E</code> is empty, <code>E!T</code> always succeeds.</p></div></article>
+<article class="rule" id="rule-13-23" data-line="618"><a class="number" href="#rule-13-23" title="13/23 · Errors · Source line 618" aria-label="Rule 13/23">23</a><div class="content"><p>For an empty error set, <code>try</code> and <code>catch</code> give the success value without a runtime check. The fallback is never evaluated.</p></div></article>
 </div>
 </section>
 <section class="chapter blue" id="chapter-14" aria-labelledby="title-14">
 <div class="heading"><span class="badge">14</span><h2 id="title-14">Modules</h2><p>25 rules</p><a class="back" href="#chapters">Chapters ↑</a></div>
 <h3 id="section-14-1"><a href="#section-14-1">Module Paths</a><a class="back" href="#chapter-14">Modules ↑</a></h3>
 <div class="rules">
-<article class="rule illustrated medium" id="rule-14-1" style="--example-width: 32ch" data-line="618"><a class="number" href="#rule-14-1" title="14/01 · Modules · Source line 618" aria-label="Rule 14/01">01</a><div class="content"><p>Each <code>.mn</code> file defines a module.</p><p>Its path is relative to the program directory, with <code>::</code> between names and no <code>.mn</code> extension.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-14-1" style="--example-width: 32ch" data-line="624"><a class="number" href="#rule-14-1" title="14/01 · Modules · Source line 624" aria-label="Rule 14/01">01</a><div class="content"><p>Each <code>.mn</code> file defines a module.</p><p>Its path is relative to the program directory, with <code>::</code> between names and no <code>.mn</code> extension.</p></div><div class="example">
 <figure><figcaption>File</figcaption><pre><code>shapes/round/circle.mn</code></pre></figure>
 <figure><figcaption>Module</figcaption><pre><code>shapes::round::circle</code></pre></figure>
 </div></article>
-<article class="rule illustrated medium" id="rule-14-2" style="--example-width: 32ch" data-line="619"><a class="number" href="#rule-14-2" title="14/02 · Modules · Source line 619" aria-label="Rule 14/02">02</a><div class="content"><p><code>module.mn</code> defines the module named by its containing directory's path.</p><p>The program root cannot contain <code>module.mn</code>.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-14-2" style="--example-width: 32ch" data-line="625"><a class="number" href="#rule-14-2" title="14/02 · Modules · Source line 625" aria-label="Rule 14/02">02</a><div class="content"><p><code>module.mn</code> defines the module named by its containing directory's path.</p><p>The program root cannot contain <code>module.mn</code>.</p></div><div class="example">
 <figure><figcaption>File</figcaption><pre><code>shapes/module.mn</code></pre></figure>
 <figure><figcaption>Module</figcaption><pre><code>shapes</code></pre></figure>
 </div></article>
-<article class="rule illustrated" id="rule-14-3" style="--example-width: 32ch" data-line="620"><a class="number" href="#rule-14-3" title="14/03 · Modules · Source line 620" aria-label="Rule 14/03">03</a><div class="content"><p>A file <code>name.mn</code> and a directory <code>name/</code> cannot coexist in the same directory.</p></div><div class="example">
+<article class="rule illustrated" id="rule-14-3" style="--example-width: 32ch" data-line="626"><a class="number" href="#rule-14-3" title="14/03 · Modules · Source line 626" aria-label="Rule 14/03">03</a><div class="content"><p>A file <code>name.mn</code> and a directory <code>name/</code> cannot coexist in the same directory.</p></div><div class="example">
 <figure><figcaption class="valid">Valid</figcaption><pre><code>shapes/
 └── circle/
     ├── module.mn
@@ -1157,45 +1167,45 @@ const read: *fn -&gt; ParseError!u16 = &amp;read_port</code></pre></figure>
 └── circle/
     └── area.mn</code></pre></figure>
 </div></article>
-<article class="rule illustrated" id="rule-14-4" style="--example-width: 32ch" data-line="621"><a class="number" href="#rule-14-4" title="14/04 · Modules · Source line 621" aria-label="Rule 14/04">04</a><div class="content"><p>A declaration in a directory's <code>module.mn</code> cannot share a name with a child module or directory.</p></div><div class="example">
+<article class="rule illustrated" id="rule-14-4" style="--example-width: 32ch" data-line="627"><a class="number" href="#rule-14-4" title="14/04 · Modules · Source line 627" aria-label="Rule 14/04">04</a><div class="content"><p>A declaration in a directory's <code>module.mn</code> cannot share a name with a child module or directory.</p></div><div class="example">
 <figure><figcaption>Files</figcaption><pre><code>shapes/
 ├── module.mn
 └── circle.mn</code></pre></figure>
 <figure><figcaption class="invalid">Invalid · shapes/module.mn</figcaption><pre><code>fn circle() = noop</code></pre></figure>
 <figure><figcaption>Conflicting path</figcaption><pre><code>shapes::circle</code></pre></figure>
 </div></article>
-<article class="rule" id="rule-14-5" data-line="622"><a class="number" href="#rule-14-5" title="14/05 · Modules · Source line 622" aria-label="Rule 14/05">05</a><div class="content"><p>The program starts at <code>main</code> in the selected main module, usually <code>main.mn</code> (see <a class="reference" href="#section-12-33"><b>12/33–35</b> Entry Point</a>).</p></div></article>
-<article class="rule medium" id="rule-14-6" data-line="623"><a class="number" href="#rule-14-6" title="14/06 · Modules · Source line 623" aria-label="Rule 14/06">06</a><div class="content"><p>A program includes its main module and every module it references directly or indirectly through imports or paths in code.</p></div></article>
-<article class="rule compact" id="rule-14-7" data-line="624"><a class="number" href="#rule-14-7" title="14/07 · Modules · Source line 624" aria-label="Rule 14/07">07</a><div class="content"><p>A reference to a missing module is a compile-time error.</p></div></article>
+<article class="rule" id="rule-14-5" data-line="628"><a class="number" href="#rule-14-5" title="14/05 · Modules · Source line 628" aria-label="Rule 14/05">05</a><div class="content"><p>The program starts at <code>main</code> in the selected main module, usually <code>main.mn</code> (see <a class="reference" href="#section-12-36"><b>12/36–38</b> Entry Point</a>).</p></div></article>
+<article class="rule medium" id="rule-14-6" data-line="629"><a class="number" href="#rule-14-6" title="14/06 · Modules · Source line 629" aria-label="Rule 14/06">06</a><div class="content"><p>A program includes its main module and every module it references directly or indirectly through imports or paths in code.</p></div></article>
+<article class="rule compact" id="rule-14-7" data-line="630"><a class="number" href="#rule-14-7" title="14/07 · Modules · Source line 630" aria-label="Rule 14/07">07</a><div class="content"><p>A reference to a missing module is a compile-time error.</p></div></article>
 </div>
 <h3 id="section-14-8"><a href="#section-14-8">Top-Level Names</a><a class="back" href="#chapter-14">Modules ↑</a></h3>
 <div class="rules">
-<article class="rule medium" id="rule-14-8" data-line="628"><a class="number" href="#rule-14-8" title="14/08 · Modules · Source line 628" aria-label="Rule 14/08">08</a><div class="content"><p>Top-level declarations and imports must have distinct names within a module.</p><p>Each name is visible throughout the module, even before its declaration.</p></div></article>
-<article class="rule" id="rule-14-9" data-line="629"><a class="number" href="#rule-14-9" title="14/09 · Modules · Source line 629" aria-label="Rule 14/09">09</a><div class="content"><p>A top-level declaration can shadow any built-in type name except <code>void</code>.</p></div></article>
-<article class="rule wide" id="rule-14-10" data-line="630"><a class="number" href="#rule-14-10" title="14/10 · Modules · Source line 630" aria-label="Rule 14/10">10</a><div class="content"><p><code>import mn</code> makes built-in functions and standard library modules available under <code>mn::</code>.</p><p>A program cannot have its own <code>mn.mn</code> or <code>mn</code> directory at the root.</p><p>Outside the standard library, the prefix <code>mn_</code> is reserved.</p></div></article>
+<article class="rule medium" id="rule-14-8" data-line="634"><a class="number" href="#rule-14-8" title="14/08 · Modules · Source line 634" aria-label="Rule 14/08">08</a><div class="content"><p>Top-level declarations and imports must have distinct names within a module.</p><p>Each name is visible throughout the module, even before its declaration.</p></div></article>
+<article class="rule" id="rule-14-9" data-line="635"><a class="number" href="#rule-14-9" title="14/09 · Modules · Source line 635" aria-label="Rule 14/09">09</a><div class="content"><p>A top-level declaration can shadow any built-in type name except <code>void</code>.</p></div></article>
+<article class="rule wide" id="rule-14-10" data-line="636"><a class="number" href="#rule-14-10" title="14/10 · Modules · Source line 636" aria-label="Rule 14/10">10</a><div class="content"><p><code>import mn</code> makes built-in functions and standard library modules available under <code>mn::</code>.</p><p>A program cannot have its own <code>mn.mn</code> or <code>mn</code> directory at the root.</p><p>Outside the standard library, the prefix <code>mn_</code> is reserved.</p></div></article>
 </div>
 <h3 id="section-14-11"><a href="#section-14-11">Imports</a><a class="back" href="#chapter-14">Modules ↑</a></h3>
 <div class="rules">
-<article class="rule medium" id="rule-14-11" data-line="634"><a class="number" href="#rule-14-11" title="14/11 · Modules · Source line 634" aria-label="Rule 14/11">11</a><div class="content"><p><code>import path</code> uses the last segment of the path as the local name.</p><p>Imports are written at module level and can name a directory, a module, a declaration or a nested type.</p><p>Modules can import each other directly or indirectly.</p></div></article>
-<article class="rule illustrated medium" id="rule-14-12" style="--example-width: 34ch" data-line="635"><a class="number" href="#rule-14-12" title="14/12 · Modules · Source line 635" aria-label="Rule 14/12">12</a><div class="content"><p><code>import path as name</code> uses <code>name</code> instead of the last segment of the path.</p><p>With or without <code>as</code>, the local name cannot be a reserved word, <code>module</code> or <code>parent</code>.</p></div><div class="example">
+<article class="rule medium" id="rule-14-11" data-line="640"><a class="number" href="#rule-14-11" title="14/11 · Modules · Source line 640" aria-label="Rule 14/11">11</a><div class="content"><p><code>import path</code> uses the last segment of the path as the local name.</p><p>Imports are written at module level and can name a directory, a module, a declaration or a nested type.</p><p>Modules can import each other directly or indirectly.</p></div></article>
+<article class="rule illustrated medium" id="rule-14-12" style="--example-width: 34ch" data-line="641"><a class="number" href="#rule-14-12" title="14/12 · Modules · Source line 641" aria-label="Rule 14/12">12</a><div class="content"><p><code>import path as name</code> uses <code>name</code> instead of the last segment of the path.</p><p>With or without <code>as</code>, the local name cannot be a reserved word, <code>module</code> or <code>parent</code>.</p></div><div class="example">
 <figure><figcaption class="valid">Valid</figcaption><pre><code>import mn::comptime as checks</code></pre></figure>
 <figure><figcaption class="invalid">Invalid</figcaption><pre><code>import mn::comptime</code></pre></figure>
 </div></article>
-<article class="rule illustrated wide" id="rule-14-13" style="--example-width: 47ch" data-line="636"><a class="number" href="#rule-14-13" title="14/13 · Modules · Source line 636" aria-label="Rule 14/13">13</a><div class="content"><p>Import paths start at the program root unless they are relative.</p><p>Outside an <code>import</code>, a path to another module must start with an imported name, <code>module::</code> or <code>parent::</code> (see <a class="reference" href="#section-14-17"><b>14/17–21</b> Relative Paths</a>).</p></div><div class="example">
+<article class="rule illustrated wide" id="rule-14-13" style="--example-width: 47ch" data-line="642"><a class="number" href="#rule-14-13" title="14/13 · Modules · Source line 642" aria-label="Rule 14/13">13</a><div class="content"><p>Import paths start at the program root unless they are relative.</p><p>Outside an <code>import</code>, a path to another module must start with an imported name, <code>module::</code> or <code>parent::</code> (see <a class="reference" href="#section-14-17"><b>14/17–21</b> Relative Paths</a>).</p></div><div class="example">
 <figure><figcaption>shapes/grid.mn · Imported path</figcaption><pre><code>import shapes::square
 
 fn width -&gt; usize = square::side()</code></pre></figure>
 <figure><figcaption>shapes/grid.mn · Relative path</figcaption><pre><code>fn width -&gt; usize = parent::square::side()</code></pre></figure>
 </div></article>
-<article class="rule illustrated medium" id="rule-14-14" style="--example-width: 62ch" data-line="637"><a class="number" href="#rule-14-14" title="14/14 · Modules · Source line 637" aria-label="Rule 14/14">14</a><div class="content"><p><code>import path::{ names }</code> imports each name as <code>path::name</code>.</p><p>The group contains one or more comma-separated names, each with an optional <code>as</code> alias.</p><p>It can span multiple lines and end with a comma.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-14-14" style="--example-width: 62ch" data-line="643"><a class="number" href="#rule-14-14" title="14/14 · Modules · Source line 643" aria-label="Rule 14/14">14</a><div class="content"><p><code>import path::{ names }</code> imports each name as <code>path::name</code>.</p><p>The group contains one or more comma-separated names, each with an optional <code>as</code> alias.</p><p>It can span multiple lines and end with a comma.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>import mn::text::{ Parser as TextParser, IntegerOptions }</code></pre></figure>
 </div></article>
-<article class="rule illustrated medium" id="rule-14-15" style="--example-width: 38ch" data-line="638"><a class="number" href="#rule-14-15" title="14/15 · Modules · Source line 638" aria-label="Rule 14/15">15</a><div class="content"><p>In a grouped import, <code>self</code> imports the path itself.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-14-15" style="--example-width: 38ch" data-line="644"><a class="number" href="#rule-14-15" title="14/15 · Modules · Source line 644" aria-label="Rule 14/15">15</a><div class="content"><p>In a grouped import, <code>self</code> imports the path itself.</p></div><div class="example">
 <figure><figcaption>Grouped</figcaption><pre><code>import mn::text::{ self, Parser }</code></pre></figure>
 <figure><figcaption>Equivalent</figcaption><pre><code>import mn::text
 import mn::text::Parser</code></pre></figure>
 </div></article>
-<article class="rule illustrated wide" id="rule-14-16" style="--example-width: 32ch" data-line="639"><a class="number" href="#rule-14-16" title="14/16 · Modules · Source line 639" aria-label="Rule 14/16">16</a><div class="content"><p>Using <code>start..end</code> as a value automatically loads <code>mn::range</code>.</p><p>Naming <code>Range</code> still requires an import.</p><p>Using <code>start..end</code> directly as loop or slice bounds does not load the module.</p></div><div class="example">
+<article class="rule illustrated wide" id="rule-14-16" style="--example-width: 32ch" data-line="645"><a class="number" href="#rule-14-16" title="14/16 · Modules · Source line 645" aria-label="Rule 14/16">16</a><div class="content"><p>Using <code>start..end</code> as a value automatically loads <code>mn::range</code>.</p><p>Naming <code>Range</code> still requires an import.</p><p>Using <code>start..end</code> directly as loop or slice bounds does not load the module.</p></div><div class="example">
 <figure><figcaption>Inferred type</figcaption><pre><code>const span = 0..4</code></pre></figure>
 <figure><figcaption>Explicit type</figcaption><pre><code>import mn::range::Range
 
@@ -1204,25 +1214,25 @@ const span: Range = 0..4</code></pre></figure>
 </div>
 <h3 id="section-14-17"><a href="#section-14-17">Relative Paths</a><a class="back" href="#chapter-14">Modules ↑</a></h3>
 <div class="rules">
-<article class="rule illustrated wide" id="rule-14-17" style="--example-width: 45ch" data-line="643"><a class="number" href="#rule-14-17" title="14/17 · Modules · Source line 643" aria-label="Rule 14/17">17</a><div class="content"><p><code>module::</code> refers to the current module's declarations, child modules and directories.</p></div><div class="example">
+<article class="rule illustrated wide" id="rule-14-17" style="--example-width: 45ch" data-line="649"><a class="number" href="#rule-14-17" title="14/17 · Modules · Source line 649" aria-label="Rule 14/17">17</a><div class="content"><p><code>module::</code> refers to the current module's declarations, child modules and directories.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>fn match(value: u8) -&gt; bool = value == 0
 
 fn main = _ = module::match(0)</code></pre></figure>
 </div></article>
-<article class="rule illustrated medium" id="rule-14-18" style="--example-width: 34ch" data-line="644"><a class="number" href="#rule-14-18" title="14/18 · Modules · Source line 644" aria-label="Rule 14/18">18</a><div class="content"><p>Each leading <code>parent::</code> moves up one level in the module path.</p><p>In a directory's <code>module.mn</code>, the first step goes above that directory.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-14-18" style="--example-width: 34ch" data-line="650"><a class="number" href="#rule-14-18" title="14/18 · Modules · Source line 650" aria-label="Rule 14/18">18</a><div class="content"><p>Each leading <code>parent::</code> moves up one level in the module path.</p><p>In a directory's <code>module.mn</code>, the first step goes above that directory.</p></div><div class="example">
 <figure><figcaption>From shapes/round/circle.mn</figcaption><pre><code>import parent::parent::square</code></pre></figure>
 <figure><figcaption>Equivalent</figcaption><pre><code>import shapes::square</code></pre></figure>
 </div></article>
-<article class="rule illustrated medium" id="rule-14-19" style="--example-width: 29ch" data-line="645"><a class="number" href="#rule-14-19" title="14/19 · Modules · Source line 645" aria-label="Rule 14/19">19</a><div class="content"><p>A grouped import from the program root cannot include <code>self</code>, which would import the root itself.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-14-19" style="--example-width: 29ch" data-line="651"><a class="number" href="#rule-14-19" title="14/19 · Modules · Source line 651" aria-label="Rule 14/19">19</a><div class="content"><p>A grouped import from the program root cannot include <code>self</code>, which would import the root itself.</p></div><div class="example">
 <figure><figcaption class="valid">Valid · shapes/circle.mn imports <code>shapes</code></figcaption><pre><code>import parent::{ self }</code></pre></figure>
 <figure><figcaption class="invalid">Invalid · circle.mn would import the program root</figcaption><pre><code>import parent::{ self }</code></pre></figure>
 </div></article>
-<article class="rule" id="rule-14-20" data-line="646"><a class="number" href="#rule-14-20" title="14/20 · Modules · Source line 646" aria-label="Rule 14/20">20</a><div class="content"><p><code>parent::</code> is invalid in <code>main.mn</code>.</p><p>A path cannot go above the program root.</p></div></article>
-<article class="rule medium" id="rule-14-21" data-line="647"><a class="number" href="#rule-14-21" title="14/21 · Modules · Source line 647" aria-label="Rule 14/21">21</a><div class="content"><p><code>module</code> and <code>parent</code> have their relative meanings at the start of a path before <code>::</code>.</p><p>Elsewhere they are ordinary names.</p></div></article>
+<article class="rule" id="rule-14-20" data-line="652"><a class="number" href="#rule-14-20" title="14/20 · Modules · Source line 652" aria-label="Rule 14/20">20</a><div class="content"><p><code>parent::</code> is invalid in <code>main.mn</code>.</p><p>A path cannot go above the program root.</p></div></article>
+<article class="rule medium" id="rule-14-21" data-line="653"><a class="number" href="#rule-14-21" title="14/21 · Modules · Source line 653" aria-label="Rule 14/21">21</a><div class="content"><p><code>module</code> and <code>parent</code> have their relative meanings at the start of a path before <code>::</code>.</p><p>Elsewhere they are ordinary names.</p></div></article>
 </div>
 <h3 id="section-14-22"><a href="#section-14-22">Public Imports</a><a class="back" href="#chapter-14">Modules ↑</a></h3>
 <div class="rules">
-<article class="rule illustrated wide" id="rule-14-22" style="--example-width: 42ch" data-line="651"><a class="number" href="#rule-14-22" title="14/22 · Modules · Source line 651" aria-label="Rule 14/22">22</a><div class="content"><p><code>public import</code> makes a name available locally and lets other modules import it from the current module.</p><p>It applies to every item in a group.</p></div><div class="example">
+<article class="rule illustrated wide" id="rule-14-22" style="--example-width: 42ch" data-line="657"><a class="number" href="#rule-14-22" title="14/22 · Modules · Source line 657" aria-label="Rule 14/22">22</a><div class="content"><p><code>public import</code> makes a name available locally and lets other modules import it from the current module.</p><p>It applies to every item in a group.</p></div><div class="example">
 <figure><figcaption>shapes/geometry.mn</figcaption><pre><code>struct Point
     x: u8</code></pre></figure>
 <figure><figcaption>shapes/module.mn</figcaption><pre><code>public import module::geometry::Point</code></pre></figure>
@@ -1230,41 +1240,41 @@ fn main = _ = module::match(0)</code></pre></figure>
 
 const origin = Point { x = 0 }</code></pre></figure>
 </div></article>
-<article class="rule illustrated medium" id="rule-14-23" style="--example-width: 50ch" data-line="652"><a class="number" href="#rule-14-23" title="14/23 · Modules · Source line 652" aria-label="Rule 14/23">23</a><div class="content"><p>A public import cannot name a private declaration anywhere in its path.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-14-23" style="--example-width: 50ch" data-line="658"><a class="number" href="#rule-14-23" title="14/23 · Modules · Source line 658" aria-label="Rule 14/23">23</a><div class="content"><p>A public import cannot name a private declaration anywhere in its path.</p></div><div class="example">
 <figure><figcaption>stats.mn</figcaption><pre><code>private struct Counter
     struct Options</code></pre></figure>
 <figure><figcaption class="valid">Valid</figcaption><pre><code>import stats::private::Counter::Options</code></pre></figure>
 <figure><figcaption class="invalid">Invalid</figcaption><pre><code>public import stats::private::Counter::Options</code></pre></figure>
 </div></article>
-<article class="rule illustrated medium" id="rule-14-24" style="--example-width: 38ch" data-line="653"><a class="number" href="#rule-14-24" title="14/24 · Modules · Source line 653" aria-label="Rule 14/24">24</a><div class="content"><p>A public import cannot give two different modules or declarations the same path.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-14-24" style="--example-width: 38ch" data-line="659"><a class="number" href="#rule-14-24" title="14/24 · Modules · Source line 659" aria-label="Rule 14/24">24</a><div class="content"><p>A public import cannot give two different modules or declarations the same path.</p></div><div class="example">
 <figure><figcaption>Existing path</figcaption><pre><code>drawing/color.mn → drawing::color</code></pre></figure>
 <figure><figcaption class="invalid">Invalid · drawing/module.mn</figcaption><pre><code>public import terminal::color</code></pre></figure>
 </div></article>
-<article class="rule" id="rule-14-25" data-line="654"><a class="number" href="#rule-14-25" title="14/25 · Modules · Source line 654" aria-label="Rule 14/25">25</a><div class="content"><p>A publicly imported name cannot refer to itself, directly or indirectly.</p></div></article>
+<article class="rule" id="rule-14-25" data-line="660"><a class="number" href="#rule-14-25" title="14/25 · Modules · Source line 660" aria-label="Rule 14/25">25</a><div class="content"><p>A publicly imported name cannot refer to itself, directly or indirectly.</p></div></article>
 </div>
 </section>
 <section class="chapter purple" id="chapter-15" aria-labelledby="title-15">
 <div class="heading"><span class="badge">15</span><h2 id="title-15">Privacy</h2><p>7 rules</p><a class="back" href="#chapters">Chapters ↑</a></div>
 <div class="rules">
-<article class="rule medium" id="rule-15-1" data-line="658"><a class="number" href="#rule-15-1" title="15/01 · Privacy · Source line 658" aria-label="Rule 15/01">01</a><div class="content"><p>Declarations and fields are public by default.</p><p>The <code>public</code> keyword is reserved for imports.</p></div></article>
-<article class="rule medium" id="rule-15-2" data-line="659"><a class="number" href="#rule-15-2" title="15/02 · Privacy · Source line 659" aria-label="Rule 15/02">02</a><div class="content"><p><code>private</code> can precede a top-level declaration.</p><p>In a destructuring declaration, it applies to every name.</p></div></article>
-<article class="rule" id="rule-15-3" data-line="660"><a class="number" href="#rule-15-3" title="15/03 · Privacy · Source line 660" aria-label="Rule 15/03">03</a><div class="content"><p>An instance is visible wherever its type and typeclass are visible.</p></div></article>
-<article class="rule illustrated medium" id="rule-15-4" style="--example-width: 49ch" data-line="661"><a class="number" href="#rule-15-4" title="15/04 · Privacy · Source line 661" aria-label="Rule 15/04">04</a><div class="content"><p>A module uses its own private declarations directly.</p><p>In a path from another module, each private name requires its own <code>private::</code> prefix.</p><p>An unnecessary <code>private</code> marker is a compile-time error.</p></div><div class="example">
+<article class="rule medium" id="rule-15-1" data-line="664"><a class="number" href="#rule-15-1" title="15/01 · Privacy · Source line 664" aria-label="Rule 15/01">01</a><div class="content"><p>Declarations and fields are public by default.</p><p>The <code>public</code> keyword is reserved for imports.</p></div></article>
+<article class="rule medium" id="rule-15-2" data-line="665"><a class="number" href="#rule-15-2" title="15/02 · Privacy · Source line 665" aria-label="Rule 15/02">02</a><div class="content"><p><code>private</code> can precede a top-level declaration.</p><p>In a destructuring declaration, it applies to every name.</p></div></article>
+<article class="rule" id="rule-15-3" data-line="666"><a class="number" href="#rule-15-3" title="15/03 · Privacy · Source line 666" aria-label="Rule 15/03">03</a><div class="content"><p>An instance is visible wherever its type and typeclass are visible.</p></div></article>
+<article class="rule illustrated medium" id="rule-15-4" style="--example-width: 49ch" data-line="667"><a class="number" href="#rule-15-4" title="15/04 · Privacy · Source line 667" aria-label="Rule 15/04">04</a><div class="content"><p>A module uses its own private declarations directly.</p><p>In a path from another module, each private name requires its own <code>private::</code> prefix.</p><p>An unnecessary <code>private</code> marker is a compile-time error.</p></div><div class="example">
 <figure><figcaption>things.mn</figcaption><pre><code>private struct Hidden
 
     private fn make -&gt; Self = {}</code></pre></figure>
 <figure><figcaption class="valid">Valid</figcaption><pre><code>_ = things::private::Hidden::private::make()</code></pre></figure>
 <figure><figcaption class="invalid">Invalid</figcaption><pre><code>_ = things::private::Hidden::make()</code></pre></figure>
 </div></article>
-<article class="rule" id="rule-15-5" data-line="662"><a class="number" href="#rule-15-5" title="15/05 · Privacy · Source line 662" aria-label="Rule 15/05">05</a><div class="content"><p>Outside the declaring module, a private method is called as <code>value.private.method(...)</code>.</p></div></article>
-<article class="rule illustrated wide" id="rule-15-6" style="--example-width: 41ch" data-line="663"><a class="number" href="#rule-15-6" title="15/06 · Privacy · Source line 663" aria-label="Rule 15/06">06</a><div class="content"><p>An import marks a private name with <code>private::</code>.</p><p>The imported name is then used directly.</p><p>In <code>path::private::{ names }</code>, every item must name a private declaration.</p><p>The group cannot include <code>self</code>.</p></div><div class="example">
+<article class="rule" id="rule-15-5" data-line="668"><a class="number" href="#rule-15-5" title="15/05 · Privacy · Source line 668" aria-label="Rule 15/05">05</a><div class="content"><p>Outside the declaring module, a private method is called as <code>value.private.method(...)</code>.</p></div></article>
+<article class="rule illustrated wide" id="rule-15-6" style="--example-width: 41ch" data-line="669"><a class="number" href="#rule-15-6" title="15/06 · Privacy · Source line 669" aria-label="Rule 15/06">06</a><div class="content"><p>An import marks a private name with <code>private::</code>.</p><p>The imported name is then used directly.</p><p>In <code>path::private::{ names }</code>, every item must name a private declaration.</p><p>The group cannot include <code>self</code>.</p></div><div class="example">
 <figure><figcaption>stats.mn</figcaption><pre><code>private fn low -&gt; u8 = 1
 private fn high -&gt; u8 = 2</code></pre></figure>
 <figure><figcaption>main.mn</figcaption><pre><code>import stats::private::{ low, high }
 
 const total = low() + high()</code></pre></figure>
 </div></article>
-<article class="rule illustrated wide" id="rule-15-7" style="--example-width: 48ch" data-line="664"><a class="number" href="#rule-15-7" title="15/07 · Privacy · Source line 664" aria-label="Rule 15/07">07</a><div class="content"><p>In a literal outside the declaring struct, every private field must be supplied as <code>private.name = value</code> or <code>private.name</code>, even if it has a default (see <a class="reference" href="#section-8-24"><b>08/24–26</b> Struct Literals</a>).</p></div><div class="example">
+<article class="rule illustrated wide" id="rule-15-7" style="--example-width: 48ch" data-line="670"><a class="number" href="#rule-15-7" title="15/07 · Privacy · Source line 670" aria-label="Rule 15/07">07</a><div class="content"><p>In a literal outside the declaring struct, every private field must be supplied as <code>private.name = value</code> or <code>private.name</code>, even if it has a default (see <a class="reference" href="#section-8-24"><b>08/24–26</b> Struct Literals</a>).</p></div><div class="example">
 <figure><figcaption>stats.mn</figcaption><pre><code>struct Counter
     private count: u8 = 0</code></pre></figure>
 <figure><figcaption class="valid">Valid</figcaption><pre><code>import stats::Counter
@@ -1282,16 +1292,16 @@ const counter: Counter = {}</code></pre></figure>
 <div class="heading"><span class="badge">16</span><h2 id="title-16">Typeclasses</h2><p>41 rules</p><a class="back" href="#chapters">Chapters ↑</a></div>
 <h3 id="section-16-1"><a href="#section-16-1">Declarations</a><a class="back" href="#chapter-16">Typeclasses ↑</a></h3>
 <div class="rules">
-<article class="rule illustrated medium" id="rule-16-1" style="--example-width: 67ch" data-line="670"><a class="number" href="#rule-16-1" title="16/01 · Typeclasses · Source line 670" aria-label="Rule 16/01">01</a><div class="content"><p>A typeclass defines a set of public functions.</p><p>An instance implements them for a given set of types or type constructors.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-16-1" style="--example-width: 67ch" data-line="676"><a class="number" href="#rule-16-1" title="16/01 · Typeclasses · Source line 676" aria-label="Rule 16/01">01</a><div class="content"><p>A typeclass defines a set of public functions.</p><p>An instance implements them for a given set of types or type constructors.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>typeclass Empty(type T)
     fn is_empty(value: T) -&gt; bool
 
 instance Empty(const(*[]u8))
     fn is_empty(text: const(*[]u8)) -&gt; bool = text.length == 0</code></pre></figure>
 </div></article>
-<article class="rule medium" id="rule-16-2" data-line="671"><a class="number" href="#rule-16-2" title="16/02 · Typeclasses · Source line 671" aria-label="Rule 16/02">02</a><div class="content"><p><code>typeclass Name(...)</code> declares a typeclass with one or more parameters.</p><p>Its functions, if any, form an indented block.</p></div></article>
-<article class="rule medium" id="rule-16-3" data-line="672"><a class="number" href="#rule-16-3" title="16/03 · Typeclasses · Source line 672" aria-label="Rule 16/03">03</a><div class="content"><p><code>type T</code> takes a type.</p><p><code>type F(type)</code> takes a type constructor with one type parameter.</p><p><code>type F(type, type)</code> takes a constructor with two, and so on.</p></div></article>
-<article class="rule illustrated medium" id="rule-16-4" style="--example-width: 55ch" data-line="673"><a class="number" href="#rule-16-4" title="16/04 · Typeclasses · Source line 673" aria-label="Rule 16/04">04</a><div class="content"><p>A function without a body requires an implementation in every instance.</p><p>A function with a body provides a default implementation.</p></div><div class="example">
+<article class="rule medium" id="rule-16-2" data-line="677"><a class="number" href="#rule-16-2" title="16/02 · Typeclasses · Source line 677" aria-label="Rule 16/02">02</a><div class="content"><p><code>typeclass Name(...)</code> declares a typeclass with one or more parameters.</p><p>Its functions, if any, form an indented block.</p></div></article>
+<article class="rule medium" id="rule-16-3" data-line="678"><a class="number" href="#rule-16-3" title="16/03 · Typeclasses · Source line 678" aria-label="Rule 16/03">03</a><div class="content"><p><code>type T</code> takes a type.</p><p><code>type F(type)</code> takes a type constructor with one type parameter.</p><p><code>type F(type, type)</code> takes a constructor with two, and so on.</p></div></article>
+<article class="rule illustrated medium" id="rule-16-4" style="--example-width: 55ch" data-line="679"><a class="number" href="#rule-16-4" title="16/04 · Typeclasses · Source line 679" aria-label="Rule 16/04">04</a><div class="content"><p>A function without a body requires an implementation in every instance.</p><p>A function with a body provides a default implementation.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>typeclass Equal(type T)
     fn equal(a: T, b: T) -&gt; bool
     fn different(a: T, b: T) -&gt; bool = !a.equal(b)
@@ -1299,13 +1309,13 @@ instance Empty(const(*[]u8))
 instance Equal(u8)
     fn equal(a: u8, b: u8) -&gt; bool = a == b</code></pre></figure>
 </div></article>
-<article class="rule medium" id="rule-16-5" data-line="674"><a class="number" href="#rule-16-5" title="16/05 · Typeclasses · Source line 674" aria-label="Rule 16/05">05</a><div class="content"><p>A default implementation can call functions of the typeclass, functions provided by its constraints and functions independent of its type parameters.</p></div></article>
+<article class="rule medium" id="rule-16-5" data-line="680"><a class="number" href="#rule-16-5" title="16/05 · Typeclasses · Source line 680" aria-label="Rule 16/05">05</a><div class="content"><p>A default implementation can call functions of the typeclass, functions provided by its constraints and functions independent of its type parameters.</p></div></article>
 </div>
 <h3 id="section-16-6"><a href="#section-16-6">Instances</a><a class="back" href="#chapter-16">Typeclasses ↑</a></h3>
 <div class="rules">
-<article class="rule medium" id="rule-16-6" data-line="678"><a class="number" href="#rule-16-6" title="16/06 · Typeclasses · Source line 678" aria-label="Rule 16/06">06</a><div class="content"><p><code>instance Class(...)</code> declares an instance at the top level of any module.</p><p>Its function implementations, if any, form an indented block.</p></div></article>
-<article class="rule wide" id="rule-16-7" data-line="679"><a class="number" href="#rule-16-7" title="16/07 · Typeclasses · Source line 679" aria-label="Rule 16/07">07</a><div class="content"><p>An instance defines the typeclass's functions and no others.</p><p>Each implementation must match the declared signature after substituting the instance arguments (see <a class="reference" href="#section-16-34"><b>16/34–36</b> Read-Only Instances</a>).</p><p>Omitted functions use their defaults.</p></div></article>
-<article class="rule illustrated medium" id="rule-16-8" style="--example-width: 53ch" data-line="680"><a class="number" href="#rule-16-8" title="16/08 · Typeclasses · Source line 680" aria-label="Rule 16/08">08</a><div class="content"><p>A generic instance declares type parameters, <code>comptime</code> parameters or both in parentheses after <code>instance</code>.</p></div><div class="example">
+<article class="rule medium" id="rule-16-6" data-line="684"><a class="number" href="#rule-16-6" title="16/06 · Typeclasses · Source line 684" aria-label="Rule 16/06">06</a><div class="content"><p><code>instance Class(...)</code> declares an instance at the top level of any module.</p><p>Its function implementations, if any, form an indented block.</p></div></article>
+<article class="rule wide" id="rule-16-7" data-line="685"><a class="number" href="#rule-16-7" title="16/07 · Typeclasses · Source line 685" aria-label="Rule 16/07">07</a><div class="content"><p>An instance defines the typeclass's functions and no others.</p><p>Each implementation must match the declared signature after substituting the instance arguments (see <a class="reference" href="#section-16-34"><b>16/34–36</b> Read-Only Instances</a>).</p><p>Omitted functions use their defaults.</p></div></article>
+<article class="rule illustrated medium" id="rule-16-8" style="--example-width: 53ch" data-line="686"><a class="number" href="#rule-16-8" title="16/08 · Typeclasses · Source line 686" aria-label="Rule 16/08">08</a><div class="content"><p>A generic instance declares type parameters, <code>comptime</code> parameters or both in parentheses after <code>instance</code>.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>typeclass Length(type T)
     fn length(items: T) -&gt; usize
 
@@ -1321,8 +1331,8 @@ flags.length() = 2</code></pre></figure>
 </div>
 <h3 id="section-16-9"><a href="#section-16-9">Constraints</a><a class="back" href="#chapter-16">Typeclasses ↑</a></h3>
 <div class="rules">
-<article class="rule medium" id="rule-16-9" data-line="684"><a class="number" href="#rule-16-9" title="16/09 · Typeclasses · Source line 684" aria-label="Rule 16/09">09</a><div class="content"><p>A typeclass constraint specifies which instances a type must have.</p><p>Constraints can apply to declared types and type parameters.</p></div></article>
-<article class="rule illustrated medium" id="rule-16-10" style="--example-width: 42ch" data-line="685"><a class="number" href="#rule-16-10" title="16/10 · Typeclasses · Source line 685" aria-label="Rule 16/10">10</a><div class="content"><p>Every instance must satisfy its typeclass's constraints.</p><p>Constraints joined by <code>and</code> must all be satisfied.</p></div><div class="example">
+<article class="rule medium" id="rule-16-9" data-line="690"><a class="number" href="#rule-16-9" title="16/09 · Typeclasses · Source line 690" aria-label="Rule 16/09">09</a><div class="content"><p>A typeclass constraint specifies which instances a type must have.</p><p>Constraints can apply to declared types and type parameters.</p></div></article>
+<article class="rule illustrated medium" id="rule-16-10" style="--example-width: 42ch" data-line="691"><a class="number" href="#rule-16-10" title="16/10 · Typeclasses · Source line 691" aria-label="Rule 16/10">10</a><div class="content"><p>Every instance must satisfy its typeclass's constraints.</p><p>Constraints joined by <code>and</code> must all be satisfied.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>import mn::compare::Order
 import mn::hash::Hash
 
@@ -1330,22 +1340,22 @@ typeclass Key(type T: Hash and Order)
 
 instance Key(u8)</code></pre></figure>
 </div></article>
-<article class="rule illustrated medium" id="rule-16-11" style="--example-width: 24ch" data-line="686"><a class="number" href="#rule-16-11" title="16/11 · Typeclasses · Source line 686" aria-label="Rule 16/11">11</a><div class="content"><p>For a single-parameter typeclass, <code>type T: Class</code> requires an instance of <code>Class(T)</code>.</p><p>For a multi-parameter typeclass, the constraint specifies every argument, including <code>T</code> at least once.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-16-11" style="--example-width: 24ch" data-line="692"><a class="number" href="#rule-16-11" title="16/11 · Typeclasses · Source line 692" aria-label="Rule 16/11">11</a><div class="content"><p>For a single-parameter typeclass, <code>type T: Class</code> requires an instance of <code>Class(T)</code>.</p><p>For a multi-parameter typeclass, the constraint specifies every argument, including <code>T</code> at least once.</p></div><div class="example">
 <figure><pre><code>type T: Hash
 type T: To(T, Path)
 type T: To(Path, T)</code></pre></figure>
 </div></article>
-<article class="rule illustrated medium" id="rule-16-12" style="--example-width: 62ch" data-line="687"><a class="number" href="#rule-16-12" title="16/12 · Typeclasses · Source line 687" aria-label="Rule 16/12">12</a><div class="content"><p>Typeclass arguments in a constraint can refer to enclosing type parameters and to parameters of the same declaration, including later ones.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-16-12" style="--example-width: 62ch" data-line="693"><a class="number" href="#rule-16-12" title="16/12 · Typeclasses · Source line 693" aria-label="Rule 16/12">12</a><div class="content"><p>Typeclass arguments in a constraint can refer to enclosing type parameters and to parameters of the same declaration, including later ones.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>import mn::iterator::Iterator
 
 fn(type I: Iterator(I, E), type E) first(items: *I) -&gt; ?E
     return items.next()</code></pre></figure>
 </div></article>
-<article class="rule medium" id="rule-16-13" data-line="688"><a class="number" href="#rule-16-13" title="16/13 · Typeclasses · Source line 688" aria-label="Rule 16/13">13</a><div class="content"><p>A generic function can call the functions of any typeclass that constrains <code>T</code>, directly or indirectly.</p></div></article>
+<article class="rule medium" id="rule-16-13" data-line="694"><a class="number" href="#rule-16-13" title="16/13 · Typeclasses · Source line 694" aria-label="Rule 16/13">13</a><div class="content"><p>A generic function can call the functions of any typeclass that constrains <code>T</code>, directly or indirectly.</p></div></article>
 </div>
 <h3 id="section-16-14"><a href="#section-16-14">Typeclasses as Parameter Types</a><a class="back" href="#chapter-16">Typeclasses ↑</a></h3>
 <div class="rules">
-<article class="rule illustrated medium" id="rule-16-14" style="--example-width: 50ch" data-line="692"><a class="number" href="#rule-16-14" title="16/14 · Typeclasses · Source line 692" aria-label="Rule 16/14">14</a><div class="content"><p><code>value: Class</code> accepts a value of any type with an instance of <code>Class</code>.</p><p>Each distinct argument type selects a separate function instance.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-16-14" style="--example-width: 50ch" data-line="698"><a class="number" href="#rule-16-14" title="16/14 · Typeclasses · Source line 698" aria-label="Rule 16/14">14</a><div class="content"><p><code>value: Class</code> accepts a value of any type with an instance of <code>Class</code>.</p><p>Each distinct argument type selects a separate function instance.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>import mn::hash::Hash
 
 fn hash_of(value: Hash) -&gt; u64 = value.hash()
@@ -1353,24 +1363,24 @@ fn hash_of(value: Hash) -&gt; u64 = value.hash()
 const number_hash = hash_of(12u8)
 const text_hash = hash_of("hello")</code></pre></figure>
 </div></article>
-<article class="rule illustrated wide" id="rule-16-15" style="--example-width: 46ch" data-line="693"><a class="number" href="#rule-16-15" title="16/15 · Typeclasses · Source line 693" aria-label="Rule 16/15">15</a><div class="content"><p>A single-parameter typeclass is written without arguments.</p><p>For multiple parameters, exactly one <code>_</code> stands for the type of the value.</p><p>The remaining arguments follow the same rules as in <a class="reference" href="#rule-16-12"><b>16/12</b> Constraints</a>.</p></div><div class="example">
+<article class="rule illustrated wide" id="rule-16-15" style="--example-width: 46ch" data-line="699"><a class="number" href="#rule-16-15" title="16/15 · Typeclasses · Source line 699" aria-label="Rule 16/15">15</a><div class="content"><p>A single-parameter typeclass is written without arguments.</p><p>For multiple parameters, exactly one <code>_</code> stands for the type of the value.</p><p>The remaining arguments follow the same rules as in <a class="reference" href="#rule-16-12"><b>16/12</b> Constraints</a>.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>import mn::convert::To
 
 fn convert(type T, value: To(_, T)) -&gt; !T
     return value.to(T)</code></pre></figure>
 </div></article>
-<article class="rule medium" id="rule-16-16" data-line="694"><a class="number" href="#rule-16-16" title="16/16 · Typeclasses · Source line 694" aria-label="Rule 16/16">16</a><div class="content"><p><code>*Class</code> and <code>const(*Class)</code> require a pointer whose target type satisfies the constraint.</p><p>Passing a pointer as <code>value: Class</code> requires an instance for the pointer itself.</p></div></article>
+<article class="rule medium" id="rule-16-16" data-line="700"><a class="number" href="#rule-16-16" title="16/16 · Typeclasses · Source line 700" aria-label="Rule 16/16">16</a><div class="content"><p><code>*Class</code> and <code>const(*Class)</code> require a pointer whose target type satisfies the constraint.</p><p>Passing a pointer as <code>value: Class</code> requires an instance for the pointer itself.</p></div></article>
 </div>
 <h3 id="section-16-17"><a href="#section-16-17">Function Calls</a><a class="back" href="#chapter-16">Typeclasses ↑</a></h3>
 <div class="rules">
-<article class="rule" id="rule-16-17" data-line="698"><a class="number" href="#rule-16-17" title="16/17 · Typeclasses · Source line 698" aria-label="Rule 16/17">17</a><div class="content"><p>A module must declare or import a typeclass to call its functions.</p></div></article>
-<article class="rule medium" id="rule-16-18" data-line="699"><a class="number" href="#rule-16-18" title="16/18 · Typeclasses · Source line 699" aria-label="Rule 16/18">18</a><div class="content"><p><code>Class(T, U)::name(...)</code> specifies the instance to use.</p><p>When the function arguments determine the instance, the call can be written as <code>Class::name(...)</code> (see <a class="reference" href="#section-18-13"><b>18/13–14</b> Type Variables</a>).</p></div></article>
-<article class="rule medium" id="rule-16-19" data-line="700"><a class="number" href="#rule-16-19" title="16/19 · Typeclasses · Source line 700" aria-label="Rule 16/19">19</a><div class="content"><p>Type inference for a braced literal uses the instance determined by the other arguments.</p></div></article>
+<article class="rule" id="rule-16-17" data-line="704"><a class="number" href="#rule-16-17" title="16/17 · Typeclasses · Source line 704" aria-label="Rule 16/17">17</a><div class="content"><p>A module must declare or import a typeclass to call its functions.</p></div></article>
+<article class="rule medium" id="rule-16-18" data-line="705"><a class="number" href="#rule-16-18" title="16/18 · Typeclasses · Source line 705" aria-label="Rule 16/18">18</a><div class="content"><p><code>Class(T, U)::name(...)</code> specifies the instance to use.</p><p>When the function arguments determine the instance, the call can be written as <code>Class::name(...)</code> (see <a class="reference" href="#section-18-13"><b>18/13–14</b> Type Variables</a>).</p></div></article>
+<article class="rule medium" id="rule-16-19" data-line="706"><a class="number" href="#rule-16-19" title="16/19 · Typeclasses · Source line 706" aria-label="Rule 16/19">19</a><div class="content"><p>Type inference for a braced literal uses the instance determined by the other arguments.</p></div></article>
 </div>
 <h3 id="section-16-20"><a href="#section-16-20">Methods</a><a class="back" href="#chapter-16">Typeclasses ↑</a></h3>
 <div class="rules">
-<article class="rule medium" id="rule-16-20" data-line="704"><a class="number" href="#rule-16-20" title="16/20 · Typeclasses · Source line 704" aria-label="Rule 16/20">20</a><div class="content"><p>A typeclass function is a method if its first parameter has type <code>T</code>, <code>*T</code> or <code>const(*T)</code>, where <code>T</code> is any type parameter of the typeclass (see <a class="reference" href="#section-6-23"><b>06/23–26</b> Methods</a>).</p></div></article>
-<article class="rule illustrated medium" id="rule-16-21" style="--example-width: 42ch" data-line="705"><a class="number" href="#rule-16-21" title="16/21 · Typeclasses · Source line 705" aria-label="Rule 16/21">21</a><div class="content"><p>A pointer's own methods take precedence over its target's methods.</p><p>If no method matches a value's type and one matches a pointer to it, the call passes the value's address (see <a class="reference" href="#section-10-62"><b>10/62–68</b> Pointer Operations</a>).</p></div><div class="example">
+<article class="rule medium" id="rule-16-20" data-line="710"><a class="number" href="#rule-16-20" title="16/20 · Typeclasses · Source line 710" aria-label="Rule 16/20">20</a><div class="content"><p>A typeclass function is a method if its first parameter has type <code>T</code>, <code>*T</code> or <code>const(*T)</code>, where <code>T</code> is any type parameter of the typeclass (see <a class="reference" href="#section-6-23"><b>06/23–26</b> Methods</a>).</p></div></article>
+<article class="rule illustrated medium" id="rule-16-21" style="--example-width: 42ch" data-line="711"><a class="number" href="#rule-16-21" title="16/21 · Typeclasses · Source line 711" aria-label="Rule 16/21">21</a><div class="content"><p>A pointer's own methods take precedence over its target's methods.</p><p>If no method matches a value's type and one matches a pointer to it, the call passes the value's address (see <a class="reference" href="#section-10-62"><b>10/62–68</b> Pointer Operations</a>).</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>typeclass Depth(type T)
     fn depth(value: T) -&gt; u8
 
@@ -1385,8 +1395,8 @@ const pointer = &amp;number
 const result = pointer.depth()</code></pre></figure>
 <figure><figcaption>Result</figcaption><pre><code>result = 1</code></pre></figure>
 </div></article>
-<article class="rule" id="rule-16-22" data-line="706"><a class="number" href="#rule-16-22" title="16/22 · Typeclasses · Source line 706" aria-label="Rule 16/22">22</a><div class="content"><p>A typeclass method cannot share a name with a field of its receiver.</p></div></article>
-<article class="rule illustrated medium" id="rule-16-23" style="--example-width: 38ch" data-line="707"><a class="number" href="#rule-16-23" title="16/23 · Typeclasses · Source line 707" aria-label="Rule 16/23">23</a><div class="content"><p>A struct method takes precedence over a typeclass method of the same name.</p><p>When several typeclasses provide the same method, the call must name the typeclass.</p></div><div class="example">
+<article class="rule" id="rule-16-22" data-line="712"><a class="number" href="#rule-16-22" title="16/22 · Typeclasses · Source line 712" aria-label="Rule 16/22">22</a><div class="content"><p>A typeclass method cannot share a name with a field of its receiver.</p></div></article>
+<article class="rule illustrated medium" id="rule-16-23" style="--example-width: 38ch" data-line="713"><a class="number" href="#rule-16-23" title="16/23 · Typeclasses · Source line 713" aria-label="Rule 16/23">23</a><div class="content"><p>A struct method takes precedence over a typeclass method of the same name.</p><p>When several typeclasses provide the same method, the call must name the typeclass.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>typeclass Bits(type T)
     fn size(value: T) -&gt; usize
 
@@ -1405,8 +1415,8 @@ const bytes = Bytes::size(1u16)</code></pre></figure>
 </div>
 <h3 id="section-16-24"><a href="#section-16-24">Instance Selection</a><a class="back" href="#chapter-16">Typeclasses ↑</a></h3>
 <div class="rules">
-<article class="rule wide" id="rule-16-24" data-line="711"><a class="number" href="#rule-16-24" title="16/24 · Typeclasses · Source line 711" aria-label="Rule 16/24">24</a><div class="content"><p>An instance matches when its typeclass arguments fit the requested types and its constraints are satisfied.</p></div></article>
-<article class="rule wide" id="rule-16-25" data-line="712"><a class="number" href="#rule-16-25" title="16/25 · Typeclasses · Source line 712" aria-label="Rule 16/25">25</a><div class="content matching">
+<article class="rule wide" id="rule-16-24" data-line="717"><a class="number" href="#rule-16-24" title="16/24 · Typeclasses · Source line 717" aria-label="Rule 16/24">24</a><div class="content"><p>An instance matches when its typeclass arguments fit the requested types and its constraints are satisfied.</p></div></article>
+<article class="rule wide" id="rule-16-25" data-line="718"><a class="number" href="#rule-16-25" title="16/25 · Typeclasses · Source line 718" aria-label="Rule 16/25">25</a><div class="content matching">
 <p>If no instance matches exactly, pointer and slice arguments can match the fallback types shown below.</p>
 <table aria-label="Pointer and slice instance selection">
 <thead><tr><th scope="col">Argument type</th><th scope="col">Exact match</th><th scope="col">Fallback</th></tr></thead>
@@ -1420,8 +1430,8 @@ const bytes = Bytes::size(1u16)</code></pre></figure>
 </tbody>
 </table>
 </div></article>
-<article class="rule medium" id="rule-16-26" data-line="722"><a class="number" href="#rule-16-26" title="16/26 · Typeclasses · Source line 722" aria-label="Rule 16/26">26</a><div class="content"><p>Read-only matching applies to the outermost pointer or slice.</p><p>Nested types and types selected by a <code>type</code> argument must match exactly.</p></div></article>
-<article class="rule illustrated medium" id="rule-16-27" style="--example-width: 53ch" data-line="723"><a class="number" href="#rule-16-27" title="16/27 · Typeclasses · Source line 723" aria-label="Rule 16/27">27</a><div class="content"><p>An instance is more specific than another if substituting for the other instance's parameters yields the first instance's typeclass arguments.</p><p>Constraints do not affect specificity.</p></div><div class="example">
+<article class="rule medium" id="rule-16-26" data-line="728"><a class="number" href="#rule-16-26" title="16/26 · Typeclasses · Source line 728" aria-label="Rule 16/26">26</a><div class="content"><p>Read-only matching applies to the outermost pointer or slice.</p><p>Nested types and types selected by a <code>type</code> argument must match exactly.</p></div></article>
+<article class="rule illustrated medium" id="rule-16-27" style="--example-width: 53ch" data-line="729"><a class="number" href="#rule-16-27" title="16/27 · Typeclasses · Source line 729" aria-label="Rule 16/27">27</a><div class="content"><p>An instance is more specific than another if substituting for the other instance's parameters yields the first instance's typeclass arguments.</p><p>Constraints do not affect specificity.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>typeclass Label(type T)
     fn label(value: T) -&gt; const(*[]u8)
 
@@ -1433,12 +1443,12 @@ instance Label(*[]u8)
 <figure><figcaption>Selected implementations</figcaption><pre><code>*[]u8  → "bytes"
 *[]u16 → "slice"</code></pre></figure>
 </div></article>
-<article class="rule medium" id="rule-16-28" data-line="724"><a class="number" href="#rule-16-28" title="16/28 · Typeclasses · Source line 724" aria-label="Rule 16/28">28</a><div class="content"><p>Declaring two instances of the same typeclass with the same arguments is a compile-time error.</p><p>Differences in parameter names or constraints do not distinguish the instances.</p></div></article>
-<article class="rule medium" id="rule-16-29" data-line="725"><a class="number" href="#rule-16-29" title="16/29 · Typeclasses · Source line 725" aria-label="Rule 16/29">29</a><div class="content"><p>When several instances match, one must be more specific than every other match.</p><p>A missing required instance or an ambiguous match is a compile-time error.</p></div></article>
+<article class="rule medium" id="rule-16-28" data-line="730"><a class="number" href="#rule-16-28" title="16/28 · Typeclasses · Source line 730" aria-label="Rule 16/28">28</a><div class="content"><p>Declaring two instances of the same typeclass with the same arguments is a compile-time error.</p><p>Differences in parameter names or constraints do not distinguish the instances.</p></div></article>
+<article class="rule medium" id="rule-16-29" data-line="731"><a class="number" href="#rule-16-29" title="16/29 · Typeclasses · Source line 731" aria-label="Rule 16/29">29</a><div class="content"><p>When several instances match, one must be more specific than every other match.</p><p>A missing required instance or an ambiguous match is a compile-time error.</p></div></article>
 </div>
 <h3 id="section-16-30"><a href="#section-16-30">Type Inference</a><a class="back" href="#chapter-16">Typeclasses ↑</a></h3>
 <div class="rules">
-<article class="rule illustrated medium" id="rule-16-30" style="--example-width: 51ch" data-line="729"><a class="number" href="#rule-16-30" title="16/30 · Typeclasses · Source line 729" aria-label="Rule 16/30">30</a><div class="content"><p>Matching <code>F(T)</code> against an argument type infers both the type constructor <code>F</code> and its argument <code>T</code> when both are typeclass parameters.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-16-30" style="--example-width: 51ch" data-line="735"><a class="number" href="#rule-16-30" title="16/30 · Typeclasses · Source line 735" aria-label="Rule 16/30">30</a><div class="content"><p>Matching <code>F(T)</code> against an argument type infers both the type constructor <code>F</code> and its argument <code>T</code> when both are typeclass parameters.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>typeclass Extract(type F(type), type T)
     fn get(item: F(T)) -&gt; T
 
@@ -1454,7 +1464,7 @@ const number = Extract::get(item)</code></pre></figure>
 <figure><figcaption>Inferred types</figcaption><pre><code>F = Box
 T = u16</code></pre></figure>
 </div></article>
-<article class="rule illustrated medium" id="rule-16-31" style="--example-width: 64ch" data-line="730"><a class="number" href="#rule-16-31" title="16/31 · Typeclasses · Source line 730" aria-label="Rule 16/31">31</a><div class="content"><p>An instance infers a <code>comptime</code> parameter from a direct match in its typeclass arguments.</p><p>Expressions that use the parameter are evaluated after inference.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-16-31" style="--example-width: 64ch" data-line="736"><a class="number" href="#rule-16-31" title="16/31 · Typeclasses · Source line 736" aria-label="Rule 16/31">31</a><div class="content"><p>An instance infers a <code>comptime</code> parameter from a direct match in its typeclass arguments.</p><p>Expressions that use the parameter are evaluated after inference.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>fn Switch(comptime on: bool) -&gt; type
     if (on)
         return struct
@@ -1473,14 +1483,14 @@ const result = off.toggle()</code></pre></figure>
 <figure><figcaption>Inferred value</figcaption><pre><code>on = false</code></pre></figure>
 <figure><figcaption>Return type</figcaption><pre><code>Switch(true)</code></pre></figure>
 </div></article>
-<article class="rule medium" id="rule-16-32" data-line="731"><a class="number" href="#rule-16-32" title="16/32 · Typeclasses · Source line 731" aria-label="Rule 16/32">32</a><div class="content"><p>A declared type or an instance parameter that appears solely in a constraint is inferred from the unique instance satisfying that constraint.</p></div></article>
-<article class="rule medium" id="rule-16-33" data-line="732"><a class="number" href="#rule-16-33" title="16/33 · Typeclasses · Source line 732" aria-label="Rule 16/33">33</a><div class="content"><p>Every parameter of a generic instance must be determined by its arguments or constraints when the instance is used.</p></div></article>
+<article class="rule medium" id="rule-16-32" data-line="737"><a class="number" href="#rule-16-32" title="16/32 · Typeclasses · Source line 737" aria-label="Rule 16/32">32</a><div class="content"><p>A declared type or an instance parameter that appears solely in a constraint is inferred from the unique instance satisfying that constraint.</p></div></article>
+<article class="rule medium" id="rule-16-33" data-line="738"><a class="number" href="#rule-16-33" title="16/33 · Typeclasses · Source line 738" aria-label="Rule 16/33">33</a><div class="content"><p>Every parameter of a generic instance must be determined by its arguments or constraints when the instance is used.</p></div></article>
 </div>
 <h3 id="section-16-34"><a href="#section-16-34">Read-Only Instances</a><a class="back" href="#chapter-16">Typeclasses ↑</a></h3>
 <div class="rules">
-<article class="rule" id="rule-16-34" data-line="736"><a class="number" href="#rule-16-34" title="16/34 · Typeclasses · Source line 736" aria-label="Rule 16/34">34</a><div class="content"><p>An implementation can take <code>const(*T)</code> where the typeclass declares <code>*T</code> for a type parameter <code>T</code>.</p></div></article>
-<article class="rule medium" id="rule-16-35" data-line="737"><a class="number" href="#rule-16-35" title="16/35 · Typeclasses · Source line 737" aria-label="Rule 16/35">35</a><div class="content"><p>An instance is read-only if every method it implements with a declared <code>*T</code> receiver takes <code>const(*T)</code> instead.</p><p>Its default methods then use <code>const(*T)</code> for those receivers too.</p></div></article>
-<article class="rule illustrated medium" id="rule-16-36" style="--example-width: 56ch" data-line="738"><a class="number" href="#rule-16-36" title="16/36 · Typeclasses · Source line 738" aria-label="Rule 16/36">36</a><div class="content"><p>A <code>*Class</code> parameter accepts a read-only pointer when the selected instance is read-only.</p><p>Otherwise it requires a writable pointer.</p></div><div class="example">
+<article class="rule" id="rule-16-34" data-line="742"><a class="number" href="#rule-16-34" title="16/34 · Typeclasses · Source line 742" aria-label="Rule 16/34">34</a><div class="content"><p>An implementation can take <code>const(*T)</code> where the typeclass declares <code>*T</code> for a type parameter <code>T</code>.</p></div></article>
+<article class="rule medium" id="rule-16-35" data-line="743"><a class="number" href="#rule-16-35" title="16/35 · Typeclasses · Source line 743" aria-label="Rule 16/35">35</a><div class="content"><p>An instance is read-only if every method it implements with a declared <code>*T</code> receiver takes <code>const(*T)</code> instead.</p><p>Its default methods then use <code>const(*T)</code> for those receivers too.</p></div></article>
+<article class="rule illustrated medium" id="rule-16-36" style="--example-width: 56ch" data-line="744"><a class="number" href="#rule-16-36" title="16/36 · Typeclasses · Source line 744" aria-label="Rule 16/36">36</a><div class="content"><p>A <code>*Class</code> parameter accepts a read-only pointer when the selected instance is read-only.</p><p>Otherwise it requires a writable pointer.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>typeclass Reader(type T)
     fn read(value: *T) -&gt; u8
 
@@ -1495,7 +1505,7 @@ const result = read_byte(&amp;byte)</code></pre></figure>
 </div>
 <h3 id="section-16-37"><a href="#section-16-37">Built-In Instances</a><a class="back" href="#chapter-16">Typeclasses ↑</a></h3>
 <div class="rules">
-<article class="rule illustrated medium" id="rule-16-37" style="--example-width: 45ch" data-line="742"><a class="number" href="#rule-16-37" title="16/37 · Typeclasses · Source line 742" aria-label="Rule 16/37">37</a><div class="content"><p>Every tuple type has a built-in instance of <code>mn::reflection::Tuple</code>.</p><p>Programs cannot declare instances of this typeclass.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-16-37" style="--example-width: 45ch" data-line="748"><a class="number" href="#rule-16-37" title="16/37 · Typeclasses · Source line 748" aria-label="Rule 16/37">37</a><div class="content"><p>Every tuple type has a built-in instance of <code>mn::reflection::Tuple</code>.</p><p>Programs cannot declare instances of this typeclass.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>import mn::reflection::{ self, Tuple }
 
 fn(type T: Tuple) count(_: T) -&gt; usize
@@ -1504,12 +1514,12 @@ fn(type T: Tuple) count(_: T) -&gt; usize
 const empty_length = count({})
 const pair_length = count({ 1u8, true })</code></pre></figure>
 </div></article>
-<article class="rule medium" id="rule-16-38" data-line="743"><a class="number" href="#rule-16-38" title="16/38 · Typeclasses · Source line 743" aria-label="Rule 16/38">38</a><div class="content"><p>Code that depends on a parameter constrained by <code>mn::reflection::Tuple</code> or <code>mn::iterator::Iterable</code> is checked separately for each function instance.</p></div></article>
+<article class="rule medium" id="rule-16-38" data-line="749"><a class="number" href="#rule-16-38" title="16/38 · Typeclasses · Source line 749" aria-label="Rule 16/38">38</a><div class="content"><p>Code that depends on a parameter constrained by <code>mn::reflection::Tuple</code> or <code>mn::iterator::Iterable</code> is checked separately for each function instance.</p></div></article>
 </div>
 <h3 id="section-16-39"><a href="#section-16-39">Fallback Instances</a><a class="back" href="#chapter-16">Typeclasses ↑</a></h3>
 <div class="rules">
-<article class="rule medium" id="rule-16-39" data-line="747"><a class="number" href="#rule-16-39" title="16/39 · Typeclasses · Source line 747" aria-label="Rule 16/39">39</a><div class="content"><p>In <code>mn::memory</code>, <code>instance(type T) Deinit(T)</code> and <code>instance(type T) Clone(T)</code> are fallbacks.</p><p>They apply when no other instance matches.</p></div></article>
-<article class="rule illustrated medium" id="rule-16-40" style="--example-width: 50ch" data-line="748"><a class="number" href="#rule-16-40" title="16/40 · Typeclasses · Source line 748" aria-label="Rule 16/40">40</a><div class="content"><p>A fallback requires a type with no pointers or slices at any depth.</p><p>This restriction includes function pointers.</p></div><div class="example">
+<article class="rule medium" id="rule-16-39" data-line="753"><a class="number" href="#rule-16-39" title="16/39 · Typeclasses · Source line 753" aria-label="Rule 16/39">39</a><div class="content"><p>In <code>mn::memory</code>, <code>instance(type T) Deinit(T)</code> and <code>instance(type T) Clone(T)</code> are fallbacks.</p><p>They apply when no other instance matches.</p></div></article>
+<article class="rule illustrated medium" id="rule-16-40" style="--example-width: 50ch" data-line="754"><a class="number" href="#rule-16-40" title="16/40 · Typeclasses · Source line 754" aria-label="Rule 16/40">40</a><div class="content"><p>A fallback requires a type with no pointers or slices at any depth.</p><p>This restriction includes function pointers.</p></div><div class="example">
 <figure><figcaption class="valid">Valid</figcaption><pre><code>import mn::memory::Deinit
 
 fn main
@@ -1521,32 +1531,32 @@ fn main
     var names: [2]const(*[]u8) = { "A", "B" }
     names.deinit()</code></pre></figure>
 </div></article>
-<article class="rule medium" id="rule-16-41" data-line="749"><a class="number" href="#rule-16-41" title="16/41 · Typeclasses · Source line 749" aria-label="Rule 16/41">41</a><div class="content"><p>A fallback cannot be selected while any part of the type is an unresolved type parameter or an application of a type constructor parameter.</p></div></article>
+<article class="rule medium" id="rule-16-41" data-line="755"><a class="number" href="#rule-16-41" title="16/41 · Typeclasses · Source line 755" aria-label="Rule 16/41">41</a><div class="content"><p>A fallback cannot be selected while any part of the type is an unresolved type parameter or an application of a type constructor parameter.</p></div></article>
 </div>
 </section>
 <section class="chapter cyan" id="chapter-17" aria-labelledby="title-17">
 <div class="heading"><span class="badge">17</span><h2 id="title-17">Allocators</h2><p>10 rules</p><a class="back" href="#chapters">Chapters ↑</a></div>
 <h3 id="section-17-1"><a href="#section-17-1">Current Allocator</a><a class="back" href="#chapter-17">Allocators ↑</a></h3>
 <div class="rules">
-<article class="rule" id="rule-17-1" data-line="755"><a class="number" href="#rule-17-1" title="17/01 · Allocators · Source line 755" aria-label="Rule 17/01">01</a><div class="content"><p>An allocator is a value that provides operations to allocate, resize and free blocks of memory.</p></div></article>
-<article class="rule medium" id="rule-17-2" data-line="756"><a class="number" href="#rule-17-2" title="17/02 · Allocators · Source line 756" aria-label="Rule 17/02">02</a><div class="content"><p>A direct call implicitly passes the current allocator when the function requires it.</p><p>This includes calls to typeclass functions resolved at compile time.</p><p><code>main</code> and top-level code have no default allocator.</p></div></article>
-<article class="rule medium" id="rule-17-3" data-line="757"><a class="number" href="#rule-17-3" title="17/03 · Allocators · Source line 757" aria-label="Rule 17/03">03</a><div class="content"><p>The built-in function <code>mn::memory::allocator()</code> returns the current allocator as <code>*A</code>, where <code>A</code> is the allocator's concrete type.</p></div></article>
+<article class="rule" id="rule-17-1" data-line="761"><a class="number" href="#rule-17-1" title="17/01 · Allocators · Source line 761" aria-label="Rule 17/01">01</a><div class="content"><p>An allocator is a value that provides operations to allocate, resize and free blocks of memory.</p></div></article>
+<article class="rule medium" id="rule-17-2" data-line="762"><a class="number" href="#rule-17-2" title="17/02 · Allocators · Source line 762" aria-label="Rule 17/02">02</a><div class="content"><p>A direct call implicitly passes the current allocator when the function requires it.</p><p>This includes calls to typeclass functions resolved at compile time.</p><p><code>main</code> and top-level code have no default allocator.</p></div></article>
+<article class="rule medium" id="rule-17-3" data-line="763"><a class="number" href="#rule-17-3" title="17/03 · Allocators · Source line 763" aria-label="Rule 17/03">03</a><div class="content"><p>The built-in function <code>mn::memory::allocator()</code> returns the current allocator as <code>*A</code>, where <code>A</code> is the allocator's concrete type.</p></div></article>
 </div>
 <h3 id="section-17-4"><a href="#section-17-4">Setting the Allocator</a><a class="back" href="#chapter-17">Allocators ↑</a></h3>
 <div class="rules">
-<article class="rule illustrated medium" id="rule-17-4" style="--example-width: 32ch" data-line="761"><a class="number" href="#rule-17-4" title="17/04 · Allocators · Source line 761" aria-label="Rule 17/04">04</a><div class="content"><p>To set the allocator in the current context, <code>with</code> takes a writable pointer <code>*A</code>.</p><p>The type <code>A</code> must have an instance of <code>mn::memory::Allocator</code>.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-17-4" style="--example-width: 32ch" data-line="767"><a class="number" href="#rule-17-4" title="17/04 · Allocators · Source line 767" aria-label="Rule 17/04">04</a><div class="content"><p>To set the allocator in the current context, <code>with</code> takes a writable pointer <code>*A</code>.</p><p>The type <code>A</code> must have an instance of <code>mn::memory::Allocator</code>.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>var heap = memory::Heap {}
 with &amp;heap</code></pre></figure>
 </div></article>
-<article class="rule illustrated medium" id="rule-17-5" style="--example-width: 50ch" data-line="762"><a class="number" href="#rule-17-5" title="17/05 · Allocators · Source line 762" aria-label="Rule 17/05">05</a><div class="content"><p>A <code>with</code> statement applies to the rest of its block, including nested blocks.</p><p>The most recent <code>with</code> in scope takes precedence.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-17-5" style="--example-width: 50ch" data-line="768"><a class="number" href="#rule-17-5" title="17/05 · Allocators · Source line 768" aria-label="Rule 17/05">05</a><div class="content"><p>A <code>with</code> statement applies to the rest of its block, including nested blocks.</p><p>The most recent <code>with</code> in scope takes precedence.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>const previous = memory::allocator()
 with &amp;arena
 const source = try filesystem::read(path)
 with previous
 return parse(source)</code></pre></figure>
 </div></article>
-<article class="rule" id="rule-17-6" data-line="763"><a class="number" href="#rule-17-6" title="17/06 · Allocators · Source line 763" aria-label="Rule 17/06">06</a><div class="content"><p>The operand of <code>with</code> is evaluated once, even if no call uses the allocator.</p></div></article>
-<article class="rule illustrated" id="rule-17-7" style="--example-width: 32ch" data-line="764"><a class="number" href="#rule-17-7" title="17/07 · Allocators · Source line 764" aria-label="Rule 17/07">07</a><div class="content"><p><code>mn::memory::None</code> is an allocator.</p><p>Attempting to allocate, resize or free memory through it is a compile-time error.</p></div><div class="example">
+<article class="rule" id="rule-17-6" data-line="769"><a class="number" href="#rule-17-6" title="17/06 · Allocators · Source line 769" aria-label="Rule 17/06">06</a><div class="content"><p>The operand of <code>with</code> is evaluated once, even if no call uses the allocator.</p></div></article>
+<article class="rule illustrated" id="rule-17-7" style="--example-width: 32ch" data-line="770"><a class="number" href="#rule-17-7" title="17/07 · Allocators · Source line 770" aria-label="Rule 17/07">07</a><div class="content"><p><code>mn::memory::None</code> is an allocator.</p><p>Attempting to allocate, resize or free memory through it is a compile-time error.</p></div><div class="example">
 <figure><figcaption class="valid">Valid</figcaption><pre><code>var none = memory::None {}
 with &amp;none
 _ = memory::allocator()</code></pre></figure>
@@ -1557,9 +1567,9 @@ _ = try memory::allocate(u8, 8)</code></pre></figure>
 </div>
 <h3 id="section-17-8"><a href="#section-17-8">Allocator Requirements</a><a class="back" href="#chapter-17">Allocators ↑</a></h3>
 <div class="rules">
-<article class="rule medium" id="rule-17-8" data-line="768"><a class="number" href="#rule-17-8" title="17/08 · Allocators · Source line 768" aria-label="Rule 17/08">08</a><div class="content"><p>A call to <code>mn::memory::allocator()</code> requires a current allocator.</p><p>This requirement passes up the call chain until a function supplies one.</p></div></article>
-<article class="rule medium" id="rule-17-9" data-line="769"><a class="number" href="#rule-17-9" title="17/09 · Allocators · Source line 769" aria-label="Rule 17/09">09</a><div class="content"><p>The compiler infers allocator requirements separately for each function instance.</p><p>It follows recursive calls and ignores branches excluded at compile time.</p></div></article>
-<article class="rule illustrated medium" id="rule-17-10" style="--example-width: 50ch" data-line="770"><a class="number" href="#rule-17-10" title="17/10 · Allocators · Source line 770" aria-label="Rule 17/10">10</a><div class="content"><p>If no allocator is set, calling a function that requires one is a compile-time error.</p><p>Code without a current allocator cannot allocate unless it explicitly obtains or supplies one.</p></div><div class="example">
+<article class="rule medium" id="rule-17-8" data-line="774"><a class="number" href="#rule-17-8" title="17/08 · Allocators · Source line 774" aria-label="Rule 17/08">08</a><div class="content"><p>A call to <code>mn::memory::allocator()</code> requires a current allocator.</p><p>This requirement passes up the call chain until a function supplies one.</p></div></article>
+<article class="rule medium" id="rule-17-9" data-line="775"><a class="number" href="#rule-17-9" title="17/09 · Allocators · Source line 775" aria-label="Rule 17/09">09</a><div class="content"><p>The compiler infers allocator requirements separately for each function instance.</p><p>It follows recursive calls and ignores branches excluded at compile time.</p></div></article>
+<article class="rule illustrated medium" id="rule-17-10" style="--example-width: 50ch" data-line="776"><a class="number" href="#rule-17-10" title="17/10 · Allocators · Source line 776" aria-label="Rule 17/10">10</a><div class="content"><p>If no allocator is set, calling a function that requires one is a compile-time error.</p><p>Code without a current allocator cannot allocate unless it explicitly obtains or supplies one.</p></div><div class="example">
 <figure><figcaption class="valid">Valid</figcaption><pre><code>fn main -&gt; !void
     var heap = memory::Heap {}
     const bytes = try heap.allocate(u8, 8)
@@ -1574,19 +1584,19 @@ _ = try memory::allocate(u8, 8)</code></pre></figure>
 <div class="heading"><span class="badge">18</span><h2 id="title-18">Compile-Time Evaluation</h2><p>31 rules</p><a class="back" href="#chapters">Chapters ↑</a></div>
 <h3 id="section-18-1"><a href="#section-18-1">Compile-Time Values</a><a class="back" href="#chapter-18">Compile-Time Evaluation ↑</a></h3>
 <div class="rules">
-<article class="rule medium" id="rule-18-1" data-line="776"><a class="number" href="#rule-18-1" title="18/01 · Compile-Time Evaluation · Source line 776" aria-label="Rule 18/01">01</a><div class="content"><p>Literals, types and <code>comptime</code> arguments are known at compile time. Expressions computed entirely from known values are also known at compile time.</p></div></article>
-<article class="rule" id="rule-18-2" data-line="777"><a class="number" href="#rule-18-2" title="18/02 · Compile-Time Evaluation · Source line 777" aria-label="Rule 18/02">02</a><div class="content"><p><code>type</code> is the type of all types. Types and values whose types contain <code>type</code> exist only at compile time.</p></div></article>
-<article class="rule illustrated medium" id="rule-18-3" style="--example-width: 47ch" data-line="778"><a class="number" href="#rule-18-3" title="18/03 · Compile-Time Evaluation · Source line 778" aria-label="Rule 18/03">03</a><div class="content"><p>Module-level constants and expressions that determine a type must be known at compile time. A local <code>const</code> can be initialized at run time.</p></div><div class="example">
+<article class="rule medium" id="rule-18-1" data-line="782"><a class="number" href="#rule-18-1" title="18/01 · Compile-Time Evaluation · Source line 782" aria-label="Rule 18/01">01</a><div class="content"><p>Literals, types and <code>comptime</code> arguments are known at compile time. Expressions computed entirely from known values are also known at compile time.</p></div></article>
+<article class="rule" id="rule-18-2" data-line="783"><a class="number" href="#rule-18-2" title="18/02 · Compile-Time Evaluation · Source line 783" aria-label="Rule 18/02">02</a><div class="content"><p><code>type</code> is the type of all types. Types and values whose types contain <code>type</code> exist only at compile time.</p></div></article>
+<article class="rule illustrated medium" id="rule-18-3" style="--example-width: 47ch" data-line="784"><a class="number" href="#rule-18-3" title="18/03 · Compile-Time Evaluation · Source line 784" aria-label="Rule 18/03">03</a><div class="content"><p>Module-level constants and expressions that determine a type must be known at compile time. A local <code>const</code> can be initialized at run time.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>fn twice(value: usize) -&gt; usize = value * 2
 
 const width = twice(4)
 const Row = [width]u8</code></pre></figure>
 </div></article>
-<article class="rule" id="rule-18-4" data-line="779"><a class="number" href="#rule-18-4" title="18/04 · Compile-Time Evaluation · Source line 779" aria-label="Rule 18/04">04</a><div class="content"><p>A function evaluated at compile time gives the same result for the same arguments.</p></div></article>
+<article class="rule" id="rule-18-4" data-line="785"><a class="number" href="#rule-18-4" title="18/04 · Compile-Time Evaluation · Source line 785" aria-label="Rule 18/04">04</a><div class="content"><p>A function evaluated at compile time gives the same result for the same arguments.</p></div></article>
 </div>
 <h3 id="section-18-5"><a href="#section-18-5">Evaluation Rules</a><a class="back" href="#chapter-18">Compile-Time Evaluation ↑</a></h3>
 <div class="rules">
-<article class="rule illustrated medium" id="rule-18-5" style="--example-width: 39ch" data-line="783"><a class="number" href="#rule-18-5" title="18/05 · Compile-Time Evaluation · Source line 783" aria-label="Rule 18/05">05</a><div class="content"><p>A function can be evaluated at compile time even when some branches require run-time evaluation, provided those branches are not taken.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-18-5" style="--example-width: 39ch" data-line="789"><a class="number" href="#rule-18-5" title="18/05 · Compile-Time Evaluation · Source line 789" aria-label="Rule 18/05">05</a><div class="content"><p>A function can be evaluated at compile time even when some branches require run-time evaluation, provided those branches are not taken.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>external fn read_size -&gt; usize
 
 fn size(use_default: bool) -&gt; usize
@@ -1595,25 +1605,25 @@ fn size(use_default: bool) -&gt; usize
 <figure><figcaption class="valid">Valid</figcaption><pre><code>const capacity = size(true)</code></pre></figure>
 <figure><figcaption class="invalid">Invalid</figcaption><pre><code>const capacity = size(false)</code></pre></figure>
 </div></article>
-<article class="rule medium" id="rule-18-6" data-line="784"><a class="number" href="#rule-18-6" title="18/06 · Compile-Time Evaluation · Source line 784" aria-label="Rule 18/06">06</a><div class="content"><p>External functions cannot be evaluated at compile time. Calling one where a compile-time value is required is a compile-time error.</p></div></article>
-<article class="rule" id="rule-18-7" data-line="785"><a class="number" href="#rule-18-7" title="18/07 · Compile-Time Evaluation · Source line 785" aria-label="Rule 18/07">07</a><div class="content"><p>An uncaught error or illegal behavior during compile-time evaluation is a compile-time error.</p></div></article>
-<article class="rule" id="rule-18-8" data-line="786"><a class="number" href="#rule-18-8" title="18/08 · Compile-Time Evaluation · Source line 786" aria-label="Rule 18/08">08</a><div class="content"><p>Exceeding the compiler's limit on evaluation steps or nested calls is a compile-time error.</p></div></article>
-<article class="rule wide" id="rule-18-9" data-line="787"><a class="number" href="#rule-18-9" title="18/09 · Compile-Time Evaluation · Source line 787" aria-label="Rule 18/09">09</a><div class="content"><p><code>mn::comptime::error(message)</code> ends the current block and stops compilation.</p><p>In a function that must run at compile time, the error occurs when execution reaches the call.</p><p>In other functions, it occurs when the call is checked.</p><p>The message must be a <code>const(*[]u8)</code> known at compile time.</p></div></article>
+<article class="rule medium" id="rule-18-6" data-line="790"><a class="number" href="#rule-18-6" title="18/06 · Compile-Time Evaluation · Source line 790" aria-label="Rule 18/06">06</a><div class="content"><p>External functions cannot be evaluated at compile time. Calling one where a compile-time value is required is a compile-time error.</p></div></article>
+<article class="rule" id="rule-18-7" data-line="791"><a class="number" href="#rule-18-7" title="18/07 · Compile-Time Evaluation · Source line 791" aria-label="Rule 18/07">07</a><div class="content"><p>An uncaught error or illegal behavior during compile-time evaluation is a compile-time error.</p></div></article>
+<article class="rule" id="rule-18-8" data-line="792"><a class="number" href="#rule-18-8" title="18/08 · Compile-Time Evaluation · Source line 792" aria-label="Rule 18/08">08</a><div class="content"><p>Exceeding the compiler's limit on evaluation steps or nested calls is a compile-time error.</p></div></article>
+<article class="rule wide" id="rule-18-9" data-line="793"><a class="number" href="#rule-18-9" title="18/09 · Compile-Time Evaluation · Source line 793" aria-label="Rule 18/09">09</a><div class="content"><p><code>mn::comptime::error(message)</code> ends the current block and stops compilation.</p><p>In a function that must run at compile time, the error occurs when execution reaches the call.</p><p>In other functions, it occurs when the call is checked.</p><p>The message must be a <code>const(*[]u8)</code> known at compile time.</p></div></article>
 </div>
 <h3 id="section-18-10"><a href="#section-18-10">Function Parameters</a><a class="back" href="#chapter-18">Compile-Time Evaluation ↑</a></h3>
 <div class="rules">
-<article class="rule illustrated compact" id="rule-18-10" style="--example-width: 46ch" data-line="791"><a class="number" href="#rule-18-10" title="18/10 · Compile-Time Evaluation · Source line 791" aria-label="Rule 18/10">10</a><div class="content"><p><code>type T</code> takes a type as an argument.</p></div><div class="example">
+<article class="rule illustrated compact" id="rule-18-10" style="--example-width: 46ch" data-line="797"><a class="number" href="#rule-18-10" title="18/10 · Compile-Time Evaluation · Source line 797" aria-label="Rule 18/10">10</a><div class="content"><p><code>type T</code> takes a type as an argument.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>fn identity(type T, value: T) -&gt; T = value
 
 const number = identity(u16, 42)</code></pre></figure>
 </div></article>
-<article class="rule illustrated" id="rule-18-11" style="--example-width: 45ch" data-line="792"><a class="number" href="#rule-18-11" title="18/11 · Compile-Time Evaluation · Source line 792" aria-label="Rule 18/11">11</a><div class="content"><p><code>comptime name: T</code> takes a value of type <code>T</code> known at compile time.</p></div><div class="example">
+<article class="rule illustrated" id="rule-18-11" style="--example-width: 45ch" data-line="798"><a class="number" href="#rule-18-11" title="18/11 · Compile-Time Evaluation · Source line 798" aria-label="Rule 18/11">11</a><div class="content"><p><code>comptime name: T</code> takes a value of type <code>T</code> known at compile time.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>fn Buffer(comptime length: usize) -&gt; type
     return [length]u8
 
 const bytes: Buffer(3) = { 1, 2, 3 }</code></pre></figure>
 </div></article>
-<article class="rule illustrated medium" id="rule-18-12" style="--example-width: 48ch" data-line="793"><a class="number" href="#rule-18-12" title="18/12 · Compile-Time Evaluation · Source line 793" aria-label="Rule 18/12">12</a><div class="content"><p><code>name: any</code> accepts a value of any type. Operations on the parameter are checked separately for each argument type. <code>any</code> is valid only as a parameter type.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-18-12" style="--example-width: 48ch" data-line="799"><a class="number" href="#rule-18-12" title="18/12 · Compile-Time Evaluation · Source line 799" aria-label="Rule 18/12">12</a><div class="content"><p><code>name: any</code> accepts a value of any type. Operations on the parameter are checked separately for each argument type. <code>any</code> is valid only as a parameter type.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>fn count(items: any) -&gt; usize = items.length
 
 const pair: [2]u8 = { 1, 2 }
@@ -1623,8 +1633,8 @@ const letters = count("abc")</code></pre></figure>
 </div>
 <h3 id="section-18-13"><a href="#section-18-13">Type Variables</a><a class="back" href="#chapter-18">Compile-Time Evaluation ↑</a></h3>
 <div class="rules">
-<article class="rule medium" id="rule-18-13" data-line="797"><a class="number" href="#rule-18-13" title="18/13 · Compile-Time Evaluation · Source line 797" aria-label="Rule 18/13">13</a><div class="content"><p>Type parameter names must be unique within each parameter list.</p><p>A type variable cannot shadow another type variable.</p><p>If an enclosing scope defines <code>T</code> as a type variable, <code>type T</code> refers to it.</p></div></article>
-<article class="rule illustrated medium" id="rule-18-14" style="--example-width: 39ch" data-line="798"><a class="number" href="#rule-18-14" title="18/14 · Compile-Time Evaluation · Source line 798" aria-label="Rule 18/14">14</a><div class="content"><p>All arguments for the same type variable must specify the same type, whether supplied explicitly or inferred.</p></div><div class="example">
+<article class="rule medium" id="rule-18-13" data-line="803"><a class="number" href="#rule-18-13" title="18/13 · Compile-Time Evaluation · Source line 803" aria-label="Rule 18/13">13</a><div class="content"><p>Type parameter names must be unique within each parameter list.</p><p>A type variable cannot shadow another type variable.</p><p>If an enclosing scope defines <code>T</code> as a type variable, <code>type T</code> refers to it.</p></div></article>
+<article class="rule illustrated medium" id="rule-18-14" style="--example-width: 39ch" data-line="804"><a class="number" href="#rule-18-14" title="18/14 · Compile-Time Evaluation · Source line 804" aria-label="Rule 18/14">14</a><div class="content"><p>All arguments for the same type variable must specify the same type, whether supplied explicitly or inferred.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>typeclass Make(type T)
     fn make(type T) -&gt; T
 
@@ -1636,17 +1646,17 @@ instance Make(u8)
 </div>
 <h3 id="section-18-15"><a href="#section-18-15">Declared Types</a><a class="back" href="#chapter-18">Compile-Time Evaluation ↑</a></h3>
 <div class="rules">
-<article class="rule illustrated" id="rule-18-15" style="--example-width: 46ch" data-line="802"><a class="number" href="#rule-18-15" title="18/15 · Compile-Time Evaluation · Source line 802" aria-label="Rule 18/15">15</a><div class="content"><p><code>fn(type T) name(...)</code> declares a type <code>T</code> inferred from the call. The declaration adds no argument to the call.</p></div><div class="example">
+<article class="rule illustrated" id="rule-18-15" style="--example-width: 46ch" data-line="808"><a class="number" href="#rule-18-15" title="18/15 · Compile-Time Evaluation · Source line 808" aria-label="Rule 18/15">15</a><div class="content"><p><code>fn(type T) name(...)</code> declares a type <code>T</code> inferred from the call. The declaration adds no argument to the call.</p></div><div class="example">
 <figure><figcaption>Declaration</figcaption><pre><code>fn(type T) identity(value: T) -&gt; T = value</code></pre></figure>
 <figure><figcaption>Call</figcaption><pre><code>identity(42u16)</code></pre></figure>
 <figure><figcaption>Inferred type</figcaption><pre><code>T = u16</code></pre></figure>
 </div></article>
-<article class="rule illustrated medium" id="rule-18-16" style="--example-width: 39ch" data-line="803"><a class="number" href="#rule-18-16" title="18/16 · Compile-Time Evaluation · Source line 803" aria-label="Rule 18/16">16</a><div class="content"><p>A declared type can be inferred from the argument types or from the return type required at the call site.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-18-16" style="--example-width: 39ch" data-line="809"><a class="number" href="#rule-18-16" title="18/16 · Compile-Time Evaluation · Source line 809" aria-label="Rule 18/16">16</a><div class="content"><p>A declared type can be inferred from the argument types or from the return type required at the call site.</p></div><div class="example">
 <figure><figcaption>Declaration</figcaption><pre><code>fn(type T) empty -&gt; ?T = null</code></pre></figure>
 <figure><figcaption class="valid">Valid</figcaption><pre><code>const count: ?u8 = empty()</code></pre></figure>
 <figure><figcaption class="invalid">Invalid</figcaption><pre><code>const count = empty()</code></pre></figure>
 </div></article>
-<article class="rule illustrated" id="rule-18-17" style="--example-width: 64ch" data-line="804"><a class="number" href="#rule-18-17" title="18/17 · Compile-Time Evaluation · Source line 804" aria-label="Rule 18/17">17</a><div class="content"><p>A declared type can also be inferred from a typeclass constraint on another declared type or type parameter (see <a class="reference" href="#section-16-30"><b>16/30–33</b> Type Inference</a>).</p></div><div class="example">
+<article class="rule illustrated" id="rule-18-17" style="--example-width: 64ch" data-line="810"><a class="number" href="#rule-18-17" title="18/17 · Compile-Time Evaluation · Source line 810" aria-label="Rule 18/17">17</a><div class="content"><p>A declared type can also be inferred from a typeclass constraint on another declared type or type parameter (see <a class="reference" href="#section-16-30"><b>16/30–33</b> Type Inference</a>).</p></div><div class="example">
 <figure><figcaption>Declaration</figcaption><pre><code>fn(type I: Iterator(I, E), type E) count(items: *I) -&gt; usize
     var total: usize = 0
     while (items.next() != null) total += 1
@@ -1657,29 +1667,29 @@ const length = count(&amp;items)</code></pre></figure>
 <figure><figcaption>Inferred types</figcaption><pre><code>I = Countdown
 E = u32</code></pre></figure>
 </div></article>
-<article class="rule illustrated" id="rule-18-18" style="--example-width: 45ch" data-line="805"><a class="number" href="#rule-18-18" title="18/18 · Compile-Time Evaluation · Source line 805" aria-label="Rule 18/18">18</a><div class="content"><p>When a parameter is a slice, its element type can be inferred from a pointer to an array.</p></div><div class="example">
+<article class="rule illustrated" id="rule-18-18" style="--example-width: 45ch" data-line="811"><a class="number" href="#rule-18-18" title="18/18 · Compile-Time Evaluation · Source line 811" aria-label="Rule 18/18">18</a><div class="content"><p>When a parameter is a slice, its element type can be inferred from a pointer to an array.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>fn(type T) first(items: const(*[]T)) -&gt; T
     return items[0]
 
 const pair: [2]u16 = { 3, 7 }
 const number = first(&amp;pair)</code></pre></figure>
 </div></article>
-<article class="rule" id="rule-18-19" data-line="806"><a class="number" href="#rule-18-19" title="18/19 · Compile-Time Evaluation · Source line 806" aria-label="Rule 18/19">19</a><div class="content"><p>All inferences for the same declared type must agree.</p><p>Implicit conversions apply to values after type inference.</p></div></article>
-<article class="rule" id="rule-18-20" data-line="807"><a class="number" href="#rule-18-20" title="18/20 · Compile-Time Evaluation · Source line 807" aria-label="Rule 18/20">20</a><div class="content"><p>A declared type that remains unknown or ambiguous at the call site is a compile-time error.</p></div></article>
+<article class="rule" id="rule-18-19" data-line="812"><a class="number" href="#rule-18-19" title="18/19 · Compile-Time Evaluation · Source line 812" aria-label="Rule 18/19">19</a><div class="content"><p>All inferences for the same declared type must agree.</p><p>Implicit conversions apply to values after type inference.</p></div></article>
+<article class="rule" id="rule-18-20" data-line="813"><a class="number" href="#rule-18-20" title="18/20 · Compile-Time Evaluation · Source line 813" aria-label="Rule 18/20">20</a><div class="content"><p>A declared type that remains unknown or ambiguous at the call site is a compile-time error.</p></div></article>
 </div>
 <h3 id="section-18-21"><a href="#section-18-21">Function Instances</a><a class="back" href="#chapter-18">Compile-Time Evaluation ↑</a></h3>
 <div class="rules">
-<article class="rule wide" id="rule-18-21" data-line="811"><a class="number" href="#rule-18-21" title="18/21 · Compile-Time Evaluation · Source line 811" aria-label="Rule 18/21">21</a><div class="content"><p>Each distinct combination of these arguments and types selects a separate function instance.</p><ul><li>The arguments to <code>type</code> and <code>comptime</code> parameters.</li><li>The types of arguments to <code>any</code> or typeclass parameters.</li><li>The function's declared types after inference.</li></ul></div></article>
-<article class="rule medium" id="rule-18-22" data-line="815"><a class="number" href="#rule-18-22" title="18/22 · Compile-Time Evaluation · Source line 815" aria-label="Rule 18/22">22</a><div class="content"><p>The compiler checks each instance separately. It checks code independent of the arguments and types even if the function is never called.</p></div></article>
+<article class="rule wide" id="rule-18-21" data-line="817"><a class="number" href="#rule-18-21" title="18/21 · Compile-Time Evaluation · Source line 817" aria-label="Rule 18/21">21</a><div class="content"><p>Each distinct combination of these arguments and types selects a separate function instance.</p><ul><li>The arguments to <code>type</code> and <code>comptime</code> parameters.</li><li>The types of arguments to <code>any</code> or typeclass parameters.</li><li>The function's declared types after inference.</li></ul></div></article>
+<article class="rule medium" id="rule-18-22" data-line="821"><a class="number" href="#rule-18-22" title="18/22 · Compile-Time Evaluation · Source line 821" aria-label="Rule 18/22">22</a><div class="content"><p>The compiler checks each instance separately. It checks code independent of the arguments and types even if the function is never called.</p></div></article>
 </div>
 <h3 id="section-18-23"><a href="#section-18-23">Functions Returning Types</a><a class="back" href="#chapter-18">Compile-Time Evaluation ↑</a></h3>
 <div class="rules">
-<article class="rule medium" id="rule-18-23" data-line="819"><a class="number" href="#rule-18-23" title="18/23 · Compile-Time Evaluation · Source line 819" aria-label="Rule 18/23">23</a><div class="content"><p>A function returning <code>type</code> can define an unnamed struct with <code>return struct</code> or <code>return inline struct</code>.</p><p>The indented block is omitted when empty.</p><p>The struct can use local types in scope at the return statement.</p></div></article>
-<article class="rule" id="rule-18-24" data-line="820"><a class="number" href="#rule-18-24" title="18/24 · Compile-Time Evaluation · Source line 820" aria-label="Rule 18/24">24</a><div class="content"><p>Repeated calls to the same function with the same arguments give the same unnamed struct type.</p></div></article>
+<article class="rule medium" id="rule-18-23" data-line="825"><a class="number" href="#rule-18-23" title="18/23 · Compile-Time Evaluation · Source line 825" aria-label="Rule 18/23">23</a><div class="content"><p>A function returning <code>type</code> can define an unnamed struct with <code>return struct</code> or <code>return inline struct</code>.</p><p>The indented block is omitted when empty.</p><p>The struct can use local types in scope at the return statement.</p></div></article>
+<article class="rule" id="rule-18-24" data-line="826"><a class="number" href="#rule-18-24" title="18/24 · Compile-Time Evaluation · Source line 826" aria-label="Rule 18/24">24</a><div class="content"><p>Repeated calls to the same function with the same arguments give the same unnamed struct type.</p></div></article>
 </div>
 <h3 id="section-18-25"><a href="#section-18-25">Type Constructor Inference</a><a class="back" href="#chapter-18">Compile-Time Evaluation ↑</a></h3>
 <div class="rules">
-<article class="rule illustrated medium" id="rule-18-25" style="--example-width: 53ch" data-line="824"><a class="number" href="#rule-18-25" title="18/25 · Compile-Time Evaluation · Source line 824" aria-label="Rule 18/25">25</a><div class="content"><p>In <code>F(_)::name(...)</code>, the arguments to <code>name</code> determine each <code>_</code> in <code>F(_)</code>.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-18-25" style="--example-width: 53ch" data-line="830"><a class="number" href="#rule-18-25" title="18/25 · Compile-Time Evaluation · Source line 830" aria-label="Rule 18/25">25</a><div class="content"><p>In <code>F(_)::name(...)</code>, the arguments to <code>name</code> determine each <code>_</code> in <code>F(_)</code>.</p></div><div class="example">
 <figure><figcaption>Declaration</figcaption><pre><code>fn Pair(type A, type B) -&gt; type
     return struct
         first: A
@@ -1693,7 +1703,7 @@ Pair(_, u16)::make(5u8, 8u16)
 Pair(_, _)::make(5u8, 8u16)</code></pre></figure>
 <figure><figcaption class="invalid">Invalid</figcaption><pre><code>Pair::make(5u8, 8u16)</code></pre></figure>
 </div></article>
-<article class="rule illustrated medium" id="rule-18-26" style="--example-width: 53ch" data-line="825"><a class="number" href="#rule-18-26" title="18/26 · Compile-Time Evaluation · Source line 825" aria-label="Rule 18/26">26</a><div class="content"><p>Type arguments must be explicit when choosing which struct to return depends on a type argument being inferred.</p></div><div class="example">
+<article class="rule illustrated medium" id="rule-18-26" style="--example-width: 53ch" data-line="831"><a class="number" href="#rule-18-26" title="18/26 · Compile-Time Evaluation · Source line 831" aria-label="Rule 18/26">26</a><div class="content"><p>Type arguments must be explicit when choosing which struct to return depends on a type argument being inferred.</p></div><div class="example">
 <figure><figcaption>Declaration</figcaption><pre><code>fn Box(type T, type Tag) -&gt; type
     if Tag == void
         return struct
@@ -1713,22 +1723,22 @@ Box(_, bool)::make(5u8, true)</code></pre></figure>
 </div>
 <h3 id="section-18-27"><a href="#section-18-27">Reflection</a><a class="back" href="#chapter-18">Compile-Time Evaluation ↑</a></h3>
 <div class="rules">
-<article class="rule" id="rule-18-27" data-line="829"><a class="number" href="#rule-18-27" title="18/27 · Compile-Time Evaluation · Source line 829" aria-label="Rule 18/27">27</a><div class="content"><p><code>mn::size(T)</code> and <code>mn::alignment(T)</code> return the size and alignment of <code>T</code> in bytes as <code>usize</code> values.</p></div></article>
-<article class="rule illustrated" id="rule-18-28" style="--example-width: 40ch" data-line="830"><a class="number" href="#rule-18-28" title="18/28 · Compile-Time Evaluation · Source line 830" aria-label="Rule 18/28">28</a><div class="content"><p><code>mn::reflection::length(T)</code> returns the number of elements in tuple type <code>T</code> as a <code>usize</code>.</p></div><div class="example">
+<article class="rule" id="rule-18-27" data-line="835"><a class="number" href="#rule-18-27" title="18/27 · Compile-Time Evaluation · Source line 835" aria-label="Rule 18/27">27</a><div class="content"><p><code>mn::size(T)</code> and <code>mn::alignment(T)</code> return the size and alignment of <code>T</code> in bytes as <code>usize</code> values.</p></div></article>
+<article class="rule illustrated" id="rule-18-28" style="--example-width: 40ch" data-line="836"><a class="number" href="#rule-18-28" title="18/28 · Compile-Time Evaluation · Source line 836" aria-label="Rule 18/28">28</a><div class="content"><p><code>mn::reflection::length(T)</code> returns the number of elements in tuple type <code>T</code> as a <code>usize</code>.</p></div><div class="example">
 <figure><figcaption>Expression</figcaption><pre><code>mn::reflection::length([i32, bool])</code></pre></figure>
 <figure><figcaption>Result</figcaption><pre><code>2</code></pre></figure>
 </div></article>
-<article class="rule illustrated" id="rule-18-29" style="--example-width: 39ch" data-line="831"><a class="number" href="#rule-18-29" title="18/29 · Compile-Time Evaluation · Source line 831" aria-label="Rule 18/29">29</a><div class="content"><p><code>mn::reflection::join(A, B)</code> returns the tuple type containing the elements of <code>A</code> followed by those of <code>B</code>.</p></div><div class="example">
+<article class="rule illustrated" id="rule-18-29" style="--example-width: 39ch" data-line="837"><a class="number" href="#rule-18-29" title="18/29 · Compile-Time Evaluation · Source line 837" aria-label="Rule 18/29">29</a><div class="content"><p><code>mn::reflection::join(A, B)</code> returns the tuple type containing the elements of <code>A</code> followed by those of <code>B</code>.</p></div><div class="example">
 <figure><figcaption>Expression</figcaption><pre><code>mn::reflection::join([u8], [bool])</code></pre></figure>
 <figure><figcaption>Result</figcaption><pre><code>[u8, bool]</code></pre></figure>
 </div></article>
-<article class="rule illustrated" id="rule-18-30" style="--example-width: 39ch" data-line="832"><a class="number" href="#rule-18-30" title="18/30 · Compile-Time Evaluation · Source line 832" aria-label="Rule 18/30">30</a><div class="content"><p><code>mn::reflection::name(T)</code> returns the fully qualified name of <code>T</code> as a <code>const(*[]u8)</code> known at compile time. For an unnamed struct, the name includes the constructor and its arguments.</p></div><div class="example">
+<article class="rule illustrated" id="rule-18-30" style="--example-width: 39ch" data-line="838"><a class="number" href="#rule-18-30" title="18/30 · Compile-Time Evaluation · Source line 838" aria-label="Rule 18/30">30</a><div class="content"><p><code>mn::reflection::name(T)</code> returns the fully qualified name of <code>T</code> as a <code>const(*[]u8)</code> known at compile time. For an unnamed struct, the name includes the constructor and its arguments.</p></div><div class="example">
 <figure><figcaption>Example</figcaption><pre><code>import geometry::Point as Position
 
 mn::reflection::name(*Position)</code></pre></figure>
 <figure><figcaption>Result</figcaption><pre><code>"*geometry::Point"</code></pre></figure>
 </div></article>
-<article class="rule illustrated" id="rule-18-31" style="--example-width: 55ch" data-line="833"><a class="number" href="#rule-18-31" title="18/31 · Compile-Time Evaluation · Source line 833" aria-label="Rule 18/31">31</a><div class="content"><p><code>mn::reflection::has_instance(T, Class)</code> returns a compile-time <code>bool</code> indicating whether an instance of <code>Class(T)</code> matches (see <a class="reference" href="#section-16-24"><b>16/24–29</b> Instance Selection</a>).</p><p><code>Class</code> must take a single type.</p></div><div class="example">
+<article class="rule illustrated" id="rule-18-31" style="--example-width: 55ch" data-line="839"><a class="number" href="#rule-18-31" title="18/31 · Compile-Time Evaluation · Source line 839" aria-label="Rule 18/31">31</a><div class="content"><p><code>mn::reflection::has_instance(T, Class)</code> returns a compile-time <code>bool</code> indicating whether an instance of <code>Class(T)</code> matches (see <a class="reference" href="#section-16-24"><b>16/24–29</b> Instance Selection</a>).</p><p><code>Class</code> must take a single type.</p></div><div class="example">
 <figure><figcaption>true</figcaption><pre><code>reflection::has_instance([u8, bool], reflection::Tuple)</code></pre></figure>
 <figure><figcaption>false</figcaption><pre><code>reflection::has_instance(u8, reflection::Tuple)</code></pre></figure>
 </div></article>

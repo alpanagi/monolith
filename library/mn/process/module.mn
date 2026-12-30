@@ -33,7 +33,6 @@ struct Stdin
 
 
 instance Reader(Stdin)
-
     fn read(_: const(*Stdin), buffer: *[]u8) -> !usize = read_descriptor(0, buffer)
 
 
@@ -64,7 +63,6 @@ struct Stdout
 
 
 instance Writer(Stdout)
-
     fn write(_: const(*Stdout), bytes: const(*[]u8)) -> !void = write_descriptor(1, bytes)
 
 

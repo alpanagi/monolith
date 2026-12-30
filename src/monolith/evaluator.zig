@@ -52,11 +52,15 @@ pub const Evaluator = struct {
     }
 
     pub fn evaluate(self: *Evaluator, expression: *const ast.Expression) EvaluateError!Value {
+        return self.expectCaught(expression.location, try self.evaluateResult(expression));
+    }
+
+    pub fn evaluateResult(self: *Evaluator, expression: *const ast.Expression) EvaluateError!Value {
         var frame = self.detachedFrame();
         const caller_frame = self.frame;
         self.frame = &frame;
         defer self.frame = caller_frame;
-        return self.expectCaught(expression.location, try self.evaluateExpression(expression));
+        return self.evaluateExpression(expression);
     }
 
     pub fn readText(self: *Evaluator, allocator: std.mem.Allocator, location: token.Location, value: Value) EvaluateError![]const u8 {
@@ -203,6 +207,7 @@ pub const Evaluator = struct {
             },
             .field_access => |access| self.isKnownWith(access.value.*, calls),
             .call => |call| {
+                if (call.known != null) return true;
                 if (!calls or call.deferred_bindings != null) return false;
                 const callee_resolution = switch (call.callee) {
                     inline else => |name| name.resolution,
@@ -247,7 +252,10 @@ pub const Evaluator = struct {
     }
 
     fn evaluateExpression(self: *Evaluator, expression: *const ast.Expression) EvaluateError!Value {
-        if (self.findFunctionCall(expression)) |call| return self.evaluateCall(expression.location, call);
+        if (self.findFunctionCall(expression)) |call| {
+            if (call.known) |known| return known.*;
+            return self.evaluateCall(expression.location, call);
+        }
         if (findStructType(expression)) |struct_type| return self.evaluateStructType(expression.location, struct_type);
         return self.evaluateOtherExpression(expression);
     }
@@ -406,7 +414,10 @@ pub const Evaluator = struct {
     fn findCell(self: *Evaluator, location: token.Location, resolution: ast.Resolution) EvaluateError!*Value {
         if (self.frame) |frame| {
             switch (resolution) {
-                .parameter => |index| return &frame.parameters[index],
+                .parameter => |index| {
+                    if (index >= frame.parameters.len) return self.fail(location, error.CannotEvaluate);
+                    return &frame.parameters[index];
+                },
                 .local => |statement| {
                     if (frame.locals.get(statement)) |cell| return cell;
                 },

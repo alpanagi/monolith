@@ -548,6 +548,12 @@
 - An inline function cannot be used as a value or have its address taken.
 - An external function cannot be inline.
 
+### Compile-Time Functions
+
+- The compiler evaluates each call to a `comptime fn` at compile time and replaces the call with its result. All arguments, including the receiver, must be known at compile time.
+- A typeclass default and each instance implementation can specify `comptime` independently. A typeclass function without a body cannot specify `comptime`.
+- A `comptime fn` cannot be `external` or `inline`. Its address cannot be taken.
+
 ### Nested Functions
 
 - A nested function is declared as a statement in a block. Its name is visible from its declaration to the end of the block, including in its own body.
@@ -567,7 +573,7 @@
 ### Entry Point
 
 - The entry point `main` takes no parameters and returns `void`, `E!void` or `!void`.
-- The entry point cannot be `private`, `external` or `inline`. It cannot be called or used as a value.
+- The entry point cannot be `private`, `external`, `inline` or `comptime`. It cannot be called or used as a value.
 - If `main` returns an error, the program writes the case name to standard error and exits with a nonzero status.
 
 ## Errors
@@ -619,7 +625,7 @@
 - `module.mn` defines the module named by its containing directory's path. The program root cannot contain `module.mn`.
 - A file `name.mn` and a directory `name/` cannot coexist in the same directory.
 - A declaration in a directory's `module.mn` cannot share a name with a child module or directory.
-- The program starts at `main` in the selected main module, usually `main.mn` (see 12/33–35 Entry Point).
+- The program starts at `main` in the selected main module, usually `main.mn` (see 12/36–38 Entry Point).
 - A program includes its main module and every module it references directly or indirectly through imports or paths in code.
 - A reference to a missing module is a compile-time error.
 

@@ -1,13 +1,10 @@
 typeclass To(type T, type U)
-
     fn to(value: T, type U) -> !U
 
 
 typeclass ToOwned(type T, type U)
-
     fn to_owned(value: *T) -> !U
 
 
 typeclass View(type T, type U)
-
     fn view_as(value: T, type U) -> U

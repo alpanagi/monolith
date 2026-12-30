@@ -10,7 +10,6 @@ const entropy = mn_runtime_random_entropy
 
 
 typeclass Generator(type G)
-
     fn next(generator: *G) -> u64
 
 
@@ -31,7 +30,6 @@ struct Xoshiro256
 
 
 instance Generator(Xoshiro256)
-
     fn next(generator: *Xoshiro256) -> u64
         const state = &generator.private.state
         const scaled = math::multiply_wrapping(state[1], 5)

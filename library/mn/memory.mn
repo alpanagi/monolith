@@ -13,7 +13,6 @@ error Error
 
 
 typeclass Allocator(type A)
-
     fn allocate(allocator: *A, type T, count: usize) -> Error!*[]T
     fn(type T) resize(allocator: *A, items: *[]T, count: usize) -> bool
     fn(type T) free(allocator: *A, items: const(*[]T))
@@ -49,12 +48,10 @@ fn(type T) destroy(pointer: const(*T))
 
 
 struct Heap
-
     fn init -> Self = {}
 
 
 instance Allocator(Heap)
-
     fn allocate(_: *Heap, type T, count: usize) -> Error!*[]T
         if (count == 0) return {}
         if mn::size(T) == 0
@@ -75,7 +72,6 @@ struct None
 
 
 instance Allocator(None)
-
     fn allocate(_: *None, type T, _: usize) -> Error!*[]T = unreachable
 
     fn(type T) resize(_: *None, _: *[]T, _: usize) -> bool = unreachable
@@ -117,7 +113,6 @@ struct ArenaBlock
 
 
 instance(type P: Allocator) Allocator(Arena(P))
-
     fn allocate(arena: *Arena(P), type T, count: usize) -> Error!*[]T
         const size = mn::size(T) * count
         const alignment = mn::alignment(T)
@@ -157,7 +152,6 @@ instance(type P: Allocator) Allocator(Arena(P))
 
 
 instance(type P: Allocator) Deinit(Arena(P))
-
     fn deinit(arena: *Arena(P)) = arena.free_all()
 
 
@@ -200,12 +194,10 @@ fn equal(one: const(*[]u8), two: const(*[]u8)) -> bool
 
 
 typeclass Deinit(type T)
-
     fn deinit(value: *T)
 
 
 instance(type T) Deinit(T)
-
     inline fn deinit(_: *T) = noop
 
 
@@ -238,22 +230,18 @@ struct Box
 
 
 instance Deinit(Box)
-
     fn deinit(box: *Box) = box.release(mn::memory::allocator())
 
 
 typeclass Clone(type T)
-
     fn clone(value: const(*T)) -> Error!T
 
 
 instance(type T) Clone(T)
-
     inline fn clone(value: const(*T)) -> Error!T = value.*
 
 
 instance Clone(const(*[]u8))
-
     fn clone(value: const(*const(*[]u8))) -> Error!const(*[]u8)
         const bytes = try allocate(u8, value.*.length)
         copy(bytes, value.*)
@@ -261,7 +249,6 @@ instance Clone(const(*[]u8))
 
 
 instance Clone(*[]u8)
-
     fn clone(value: const(**[]u8)) -> Error!*[]u8
         const bytes = try allocate(u8, value.*.length)
         copy(bytes, value.*)

@@ -33,7 +33,6 @@ struct Build
 
 
 instance Deinit(Build)
-
     fn deinit(build: *Build)
         while build.executables.pop() as var executable
             executable.deinit()
@@ -70,7 +69,6 @@ struct Executable
 
 
 instance Deinit(Executable)
-
     fn deinit(executable: *Executable) = executable.libraries.deinit()
 
 
@@ -114,7 +112,6 @@ struct Library
 
 
 instance Deinit(Library)
-
     fn deinit(library: *Library)
         library.exposed_functions.deinit()
         library.exposed_modules.deinit()
@@ -142,7 +139,6 @@ struct TestSuite
 
 
 instance Deinit(TestSuite)
-
     fn deinit(suite: *TestSuite) = suite.libraries.deinit()
 
 
@@ -153,5 +149,4 @@ struct Command
 
 
 instance Deinit(Command)
-
     fn deinit(command: *Command) = command.arguments.deinit()

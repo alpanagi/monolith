@@ -75,7 +75,10 @@ pub const NameResolver = struct {
             self.module_index = index;
             try self.resolveModule();
         }
-        for (self.pending.items) |pending| try self.resolvePendingMethod(pending);
+        for (self.pending.items) |pending| {
+            if (pending.resolution.* == null) try self.resolvePendingMethod(pending);
+        }
+        self.pending.clearRetainingCapacity();
         try self.expectSingleInstances();
     }
 
@@ -135,7 +138,7 @@ pub const NameResolver = struct {
         self.module_index = function.module;
         const declaration = ast.findDeclaration(self.loader.modules.items[function.module], function.declaration);
         const signature = declaration.kind.function_definition.signature;
-        if (ast.isGeneric(signature) or signature.@"inline" or ast.isMain(signature) or std.mem.eql(u8, name, "main")) {
+        if (ast.isGeneric(signature) or signature.@"inline" or signature.compile_time or ast.isMain(signature) or std.mem.eql(u8, name, "main")) {
             return self.fail(declaration.location, error.InvalidExposure);
         }
         for (functions.items) |previous| {
@@ -1634,9 +1637,17 @@ pub const NameResolver = struct {
         const self: *NameResolver = @ptrCast(@alignCast(context));
         const module = self.loader.modules.items[function.module];
         const definition = ast.findDeclaration(module, function.declaration).kind.function_definition;
-        if (definition.body_progress == .done) return;
         const caller_module_index = self.module_index;
         defer self.module_index = caller_module_index;
+        if (definition.body_progress == .done) {
+            for (self.pending.items) |pending| {
+                const owner = pending.owner orelse continue;
+                if (pending.resolution.* != null or !std.meta.eql(owner, function)) continue;
+                try self.resolveAllSignatures();
+                try self.resolvePendingMethod(pending);
+            }
+            return;
+        }
         const pending_start = self.pending.items.len;
         try self.resolveFunctionBody(function.module, function.declaration);
         try self.resolveAllSignatures();
@@ -3143,7 +3154,7 @@ pub const NameResolver = struct {
         var expansion_steps: usize = 0;
         const block: Block = .{
             .expansion_steps = &expansion_steps,
-            .compile_time_function = return_type.kind != .inferred_type and types.isCompileTimeOnly(ast.extractType(return_type)),
+            .compile_time_function = function.signature.compile_time or (return_type.kind != .inferred_type and types.isCompileTimeOnly(ast.extractType(return_type))),
             .parameters = parameters,
             .parameter_uses = parameter_uses,
             .locals = &locals,
@@ -4476,6 +4487,7 @@ pub const NameResolver = struct {
             const pending: PendingMethod = .{
                 .resolution = resolution,
                 .method = target.method,
+                .owner = self.current_function,
                 .location = location,
                 .module = self.module_index,
             };
@@ -4556,6 +4568,7 @@ pub const NameResolver = struct {
             const pending: PendingMethod = .{
                 .resolution = resolution,
                 .method = target.method,
+                .owner = self.current_function,
                 .location = location,
                 .module = self.module_index,
             };
@@ -5270,6 +5283,7 @@ pub const NameResolver = struct {
             try self.pending.append(allocator, .{
                 .resolution = resolution,
                 .method = target.method,
+                .owner = self.current_function,
                 .location = location,
                 .module = self.module_index,
                 .value = true,
@@ -5740,6 +5754,7 @@ const StructCount = struct {
 };
 
 const PendingMethod = struct {
+    owner: ?ast.Resolution.Function,
     resolution: *?ast.Resolution,
     method: Method,
     location: token.Location,
@@ -5989,7 +6004,7 @@ fn describeError(name_error: NameError) []const u8 {
         error.ReversedRange => "range starts after its end",
         error.StepLimit => "comptime for exceeds the compile-time evaluation step limit",
         error.PrivateExposure => "a library cannot expose a private function",
-        error.InvalidExposure => "a library cannot expose main, an inline function or a generic function",
+        error.InvalidExposure => "a library cannot expose main or an inline, comptime or generic function",
         error.DuplicateFunction => "function is already defined",
         error.DuplicateConstant => "constant is already defined",
         error.DuplicateStruct => "struct is already defined",

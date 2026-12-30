@@ -118,7 +118,6 @@ fn find_descriptor_error(code: isize) -> Error = match code
 
 
 instance stream::Reader(File)
-
     fn read(file: const(*File), buffer: *[]u8) -> !usize
         const count = mn_runtime_io_read(file.private.descriptor, buffer)
         if (count < 0) return find_descriptor_error(count)
@@ -126,7 +125,6 @@ instance stream::Reader(File)
 
 
 instance stream::Writer(File)
-
     fn write(file: const(*File), bytes: const(*[]u8)) -> !void
         const code = mn_runtime_io_write(file.private.descriptor, bytes)
         if (code < 0) return find_descriptor_error(code)
@@ -217,32 +215,26 @@ inline struct Path
 
 
 instance Hash(Path)
-
     fn hash(path: const(*Path)) -> u64 = hash::splitmix64(hash::fnv1a64(path.private.bytes))
 
 
 instance Equal(Path)
-
     fn equal(one: const(*Path), two: const(*Path)) -> bool = Equal::equal(&one.private.bytes, &two.private.bytes)
 
 
 instance Clone(Path)
-
     fn clone(path: const(*Path)) -> memory::Error!Path = { private.bytes = try path.private.bytes.clone() }
 
 
 instance Deinit(Path)
-
     fn deinit(path: *Path) = memory::free(path.private.bytes)
 
 
 instance To(const(*[]u8), Path)
-
     fn to(text: const(*[]u8), type U) -> !U = build_path(text)
 
 
 instance To(Path, *[]u8)
-
     fn to(path: Path, type U) -> !U
         const text = try memory::allocate(u8, path.private.bytes.length)
         memory::copy(text, path.private.bytes)
@@ -250,22 +242,18 @@ instance To(Path, *[]u8)
 
 
 instance View(const(*[]u8), Path)
-
     fn view_as(text: const(*[]u8), type U) -> U = { private.bytes = text }
 
 
 instance View(Path, const(*[]u8))
-
     fn view_as(path: Path, type U) -> U = path.private.bytes
 
 
 instance(type E: Encoder) Encode(Path, E)
-
     fn encode(path: const(*Path), encoder: *E) -> !void = encoder.byte_slice(path.private.bytes)
 
 
 instance(type D: Decoder) Decode(Path, D)
-
     fn decode(decoder: *D) -> !Path
         const bytes = try decoder.byte_slice()
         return { private.bytes = bytes }

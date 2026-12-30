@@ -148,6 +148,7 @@ pub const FunctionSignature = struct {
     typeclass_receiver: ?usize = null,
     progress: Progress = .pending,
     @"inline": bool = false,
+    compile_time: bool = false,
     inferred_error_set: ?token.Location = null,
     error_set: ?*types.Enum = null,
     private: bool = false,
@@ -526,6 +527,7 @@ pub const InferredType = struct {
 };
 
 pub const Call = struct {
+    known: ?*const Value = null,
     callee: Name,
     queried_typeclass: ?Resolution.Typeclass = null,
     deferred_bindings: ?[]const types.Bound = null,
@@ -2532,6 +2534,7 @@ fn cloneFunctionSignature(
         .self_parameter = signature.self_parameter,
         .typeclass_receiver = signature.typeclass_receiver,
         .@"inline" = signature.@"inline",
+        .compile_time = signature.compile_time,
         .inferred_error_set = signature.inferred_error_set,
         .private = signature.private,
     };

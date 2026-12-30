@@ -64,7 +64,6 @@ fn BinaryEncoder(type W: Writer) -> type
 
 
 instance(type W: Writer) Encoder(BinaryEncoder(W))
-
     fn i8(self: *BinaryEncoder(W), value: i8) -> !void = self.write_unsigned(u8, copy_bits(u8, i8, &value))
     fn i16(self: *BinaryEncoder(W), value: i16) -> !void = self.write_unsigned(u16, copy_bits(u16, i16, &value))
     fn i32(self: *BinaryEncoder(W), value: i32) -> !void = self.write_unsigned(u32, copy_bits(u32, i32, &value))
@@ -111,7 +110,6 @@ instance(type W: Writer) Encoder(BinaryEncoder(W))
 
 
 instance(type W: Writer) Deinit(BinaryEncoder(W))
-
     fn deinit(encoder: *BinaryEncoder(W))
         while encoder.private.buffers.pop() as var buffer
             buffer.bytes.deinit()
@@ -165,7 +163,6 @@ fn BinaryDecoder(type R: Reader) -> type
 
 
 instance(type R: Reader) Decoder(BinaryDecoder(R))
-
     fn i8(self: *BinaryDecoder(R)) -> !i8
         const bits = try self.read(u8)
         return copy_bits(i8, u8, &bits)
@@ -272,7 +269,6 @@ instance(type R: Reader) Decoder(BinaryDecoder(R))
 
 
 instance(type R: Reader) Deinit(BinaryDecoder(R))
-
     fn deinit(decoder: *BinaryDecoder(R)) = decoder.private.remaining.deinit()
 
 

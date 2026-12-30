@@ -40,7 +40,6 @@ struct Thread
 
 private fn Entry(type A, comptime function: *fn(*A)) -> type
     return struct
-
         fn run(argument: *void) -> *void
             var none = memory::None {}
             with &none

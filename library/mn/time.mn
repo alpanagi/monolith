@@ -25,14 +25,12 @@ struct WallTime
 
 
 instance(type W: Writer) Encode(WallTime, binary::BinaryEncoder(W))
-
     fn encode(wall_time: const(*WallTime), encoder: *binary::BinaryEncoder(W)) -> !void
         try encoder.i64(wall_time.seconds)
         try encoder.u32(wall_time.nanoseconds)
 
 
 instance(type R: Reader) Decode(WallTime, binary::BinaryDecoder(R))
-
     fn decode(decoder: *binary::BinaryDecoder(R)) -> !WallTime
         const seconds = try decoder.i64()
         const nanoseconds = try decoder.u32()
@@ -40,7 +38,6 @@ instance(type R: Reader) Decode(WallTime, binary::BinaryDecoder(R))
 
 
 instance(type W: Writer) Encode(WallTime, yaml::YamlEncoder(W))
-
     fn encode(wall_time: const(*WallTime), encoder: *yaml::YamlEncoder(W)) -> !void
         try encoder.begin_structure()
         try encoder.field("seconds")
@@ -51,7 +48,6 @@ instance(type W: Writer) Encode(WallTime, yaml::YamlEncoder(W))
 
 
 instance Decode(WallTime, yaml::YamlDecoder)
-
     fn decode(decoder: *yaml::YamlDecoder) -> !WallTime
         try decoder.structure()
         try decoder.field("seconds")
@@ -62,12 +58,10 @@ instance Decode(WallTime, yaml::YamlDecoder)
 
 
 instance Equal(WallTime)
-
     fn equal(one: const(*WallTime), two: const(*WallTime)) -> bool = one.seconds == two.seconds and one.nanoseconds == two.nanoseconds
 
 
 instance Order(WallTime)
-
     fn order(one: const(*WallTime), two: const(*WallTime)) -> Ordering
         const seconds = one.seconds.order(&two.seconds)
         if (seconds != ::Equal) return seconds
@@ -81,10 +75,8 @@ struct MonotonicTime
 
 
 instance Equal(MonotonicTime)
-
     fn equal(one: const(*MonotonicTime), two: const(*MonotonicTime)) -> bool = one.nanoseconds == two.nanoseconds
 
 
 instance Order(MonotonicTime)
-
     fn order(one: const(*MonotonicTime), two: const(*MonotonicTime)) -> Ordering = one.nanoseconds.order(&two.nanoseconds)

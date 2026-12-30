@@ -7,17 +7,14 @@ error Error
 
 
 typeclass Reader(type R)
-
     fn read(reader: *R, buffer: *[]u8) -> !usize
 
 
 typeclass Writer(type W)
-
     fn write(writer: *W, bytes: const(*[]u8)) -> !void
 
 
 instance Reader(SliceIterator(const(*[]u8)))
-
     fn read(source: *SliceIterator(const(*[]u8)), buffer: *[]u8) -> !usize
         var count = source.remaining.length
         if (buffer.length < count) count = buffer.length
@@ -27,7 +24,6 @@ instance Reader(SliceIterator(const(*[]u8)))
 
 
 instance Reader(SliceIterator(*[]u8))
-
     fn read(source: *SliceIterator(*[]u8), buffer: *[]u8) -> !usize
         var count = source.remaining.length
         if (buffer.length < count) count = buffer.length
@@ -75,7 +71,6 @@ fn BufferedReader(type R: Reader) -> type
 
 
 instance(type R: Reader) Reader(BufferedReader(R))
-
     fn read(self: *BufferedReader(R), destination: *[]u8) -> !usize
         if (destination.length == 0) return 0
         if self.private.start == self.private.end

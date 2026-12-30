@@ -45,7 +45,6 @@ struct SplitIterator
 
 
 instance Iterator(SplitIterator, const(*[]u8))
-
     fn next(iterator: *SplitIterator) -> ?const(*[]u8)
         const remaining = iterator.private.remaining orelse return null
         for index in 0..remaining.length
@@ -62,7 +61,6 @@ error Error
 
 
 typeclass Parser(type T, type U, type O)
-
     fn parse_as(text: T, type U, options: O) -> !U
 
 
@@ -124,87 +122,70 @@ enum BytesBase
 
 
 instance Parser(const(*[]u8), i8, IntegerOptions)
-
     fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), i16, IntegerOptions)
-
     fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), i32, IntegerOptions)
-
     fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), i64, IntegerOptions)
-
     fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), i128, IntegerOptions)
-
     fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), isize, IntegerOptions)
-
     fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), u8, IntegerOptions)
-
     fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), u16, IntegerOptions)
-
     fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), u32, IntegerOptions)
-
     fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), u64, IntegerOptions)
-
     fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), u128, IntegerOptions)
-
     fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), usize, IntegerOptions)
-
     fn parse_as(text: const(*[]u8), type U, options: IntegerOptions) -> !U = parse_integer(U, text, options.base)
 
 
 instance Parser(const(*[]u8), f16, [])
-
     fn parse_as(text: const(*[]u8), type U, _: []) -> !U = parse_float(U, text)
 
 
 instance Parser(const(*[]u8), f32, [])
-
     fn parse_as(text: const(*[]u8), type U, _: []) -> !U = parse_float(U, text)
 
 
 instance Parser(const(*[]u8), f64, [])
-
     fn parse_as(text: const(*[]u8), type U, _: []) -> !U = parse_float(U, text)
 
 
 instance Parser(const(*[]u8), f128, [])
-
     fn parse_as(text: const(*[]u8), type U, _: []) -> !U = parse_float(U, text)
 
 
 instance Parser(const(*[]u8), *[]u8, BytesOptions)
-
     fn parse_as(text: const(*[]u8), type U, options: BytesOptions) -> !U
         if options.base as base
             return parse_bytes(text, base)

@@ -4275,6 +4275,10 @@ pub const Generator = struct {
             },
             .call => |call| {
                 const resolution = ast.extractResolution(call.callee);
+                if (call.known) |value| {
+                    if (isZeroSized(expression.type.?)) return writer.writeAll("(void)0");
+                    return self.generateKnownValue(allocator, reached, writer, value.*, expression.type.?, .expression);
+                }
                 if (resolution == .builtin and resolution.builtin == .panic) {
                     return self.generatePanic(allocator, reached, writer, expression);
                 }
@@ -6857,6 +6861,7 @@ fn collectScopeChildren(
     var children: std.ArrayList(*const ast.Expression) = .empty;
     switch (expression.kind) {
         .call => |call| {
+            if (call.known != null) return &.{};
             if (call.findField()) |field| try children.append(allocator, field);
             for (call.arguments) |*argument| try children.append(allocator, &argument.value);
         },
@@ -7476,7 +7481,7 @@ fn isCompileTimeFunction(declaration: ast.Declaration) bool {
     if (declaration.kind != .function_definition) return false;
     const signature = declaration.kind.function_definition.signature;
     const definition = declaration.kind.function_definition;
-    if (ast.isGeneric(signature) or definition.pattern or definition.check_only) return true;
+    if (signature.compile_time or ast.isGeneric(signature) or definition.pattern or definition.check_only) return true;
     if (types.isCompileTimeOnly(ast.extractType(signature.return_type))) return true;
     for (signature.parameters) |parameter| {
         if (types.isCompileTimeOnly(ast.extractType(parameter.type))) return true;
@@ -30572,4 +30577,83 @@ test "integration: passes string literals into an optional slice field and argum
     const result = try std.process.run(allocator, std.testing.io, .{ .argv = &.{"./main"}, .cwd = .{ .dir = build_directory } });
     try std.testing.expectEqualStrings("engine\neditor\n", result.stdout);
     try std.testing.expectEqual(0, result.term.exited);
+}
+
+test "comptime fn: runtime code uses only results of ordinary calls and selected defaults" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const allocator = arena.allocator();
+    const path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &directory.sub_path });
+    var loader = @import("monolith").Loader.init(path, "library");
+    const source =
+        \\struct Marker
+        \\comptime fn mark -> Marker = {}
+        \\private comptime fn square(value: u32) -> u32 = value * value
+        \\typeclass Component(type T)
+        \\    comptime fn id -> u32 = square(4)
+        \\instance Component(u8)
+        \\instance Component(bool)
+        \\    fn id -> u32 = 3
+        \\fn add(value: u32) -> u32
+        \\    _ = mark()
+        \\    const number = square(5)
+        \\    return number + value + Component(u8)::id() + Component(bool)::id()
+    ;
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = source });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var registry: types.Registry = .{};
+    var analyzer = @import("monolith").Analyzer.init(&arena, std.testing.io, &loader, &registry);
+    var generator = Generator.init(try analyzer.analyze());
+    const files = try generator.generateFiles(allocator);
+    for (files) |file| {
+        try std.testing.expect(std.mem.indexOf(u8, file.contents, "(void){") == null);
+        try std.testing.expect(std.mem.indexOf(u8, file.contents, "square") == null);
+        try std.testing.expect(std.mem.indexOf(u8, file.contents, "u8_Component_id") == null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, files[1].contents, "25u") != null);
+    try std.testing.expect(std.mem.indexOf(u8, files[1].contents, "16u") != null);
+    try std.testing.expect(std.mem.indexOf(u8, files[1].contents, "bool_Component_id") != null);
+}
+
+test "comptime fn: a default uses a method when evaluating a condition before code generation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const allocator = arena.allocator();
+    const path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &directory.sub_path });
+    var loader = @import("monolith").Loader.init(path, "library");
+    const source =
+        \\import mn
+        \\import mn::hash::Hash
+        \\import mn::reflection
+        \\inline struct ComponentId
+        \\    value: u64
+        \\    inline fn init(comptime value: u64) -> Self = { value }
+        \\typeclass Component(type T)
+        \\    comptime fn id -> ComponentId
+        \\        const name = reflection::name(T)
+        \\        return ComponentId::init(name.hash())
+        \\struct Position
+        \\instance Component(Position)
+        \\fn identifier(type T: Component) -> u64 = Component(T)::id().value
+        \\fn main -> !void
+        \\    const first = identifier(Position)
+        \\    if (first != Component(Position)::id().value) mn::panic("unstable")
+    ;
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = source });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var registry: types.Registry = .{};
+    var analyzer = @import("monolith").Analyzer.init(&arena, std.testing.io, &loader, &registry);
+    var generator = Generator.init(try analyzer.analyze());
+    const files = try generator.generateFiles(allocator);
+    for (files) |file| {
+        if (!std.mem.eql(u8, file.path, "main.c")) continue;
+        try std.testing.expect(std.mem.indexOf(u8, file.contents, "Component_id") == null);
+        try std.testing.expect(std.mem.indexOf(u8, file.contents, "_hash(") == null);
+        return;
+    }
+    return error.TestExpectedEqual;
 }

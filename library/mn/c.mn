@@ -7,7 +7,6 @@ inline struct CString
 
 
 instance To(const(*[]u8), CString)
-
     fn to(text: const(*[]u8), type U) -> !U
         const bytes = try memory::allocate(u8, text.length + 1)
         memory::copy(bytes[..text.length], text)
@@ -16,7 +15,6 @@ instance To(const(*[]u8), CString)
 
 
 instance ToOwned(*[]u8, CString)
-
     fn to_owned(text: **[]u8) -> !CString
         const length = text.*.length
         var bytes = text.*
@@ -31,7 +29,6 @@ instance ToOwned(*[]u8, CString)
 
 
 instance Deinit(CString)
-
     fn deinit(string: *CString)
         var length: usize = 0
         while (string.private.pointer[length] != 0) length += 1

@@ -89,7 +89,6 @@ struct TrackingAllocator
 
 
 instance Allocator(TrackingAllocator)
-
     fn allocate(tracking: *TrackingAllocator, type T, count: usize) -> memory::Error!*[]T
         if (count == 0) return {}
         if mn::size(T) == 0
@@ -118,7 +117,6 @@ instance Allocator(TrackingAllocator)
 
 
 instance Deinit(TrackingAllocator)
-
     fn deinit(tracking: *TrackingAllocator)
         for entry in tracking.private.entries[0..tracking.private.count]
             if (entry.is_live) mn_runtime_memory_free(entry.address)

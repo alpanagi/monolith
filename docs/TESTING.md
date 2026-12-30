@@ -12,7 +12,7 @@
 
 ## Function Replacements
 
-- `with path = replacement` replaces a function in a test. The statement can appear at any depth in the test block. Using it outside a test is a compile-time error.
+- `with path = replacement` replaces a function in a test. Neither function can be a `comptime fn`. The statement can appear at any depth in the test block. Using it outside a test is a compile-time error.
 - The path can name a top-level function, a function declared in a type or an external function. A path to a module, type or constant is a compile-time error.
 - The replacement is a function path or `value.name`, where `value` is a local constant or variable in scope in the test. `value.name` binds `value` as the first argument, by value or by pointer as in a method call. Any other form is a compile-time error.
 - The signatures must match in type parameters, constraints, parameter types and return type, including the error set. The comparison excludes a bound first argument. The compiler compares generic types for each instance used. A mismatch is a compile-time error showing both functions and their signatures.

@@ -249,6 +249,7 @@ test "analyze: rejects invalid shared library functions and conflicting exposed 
         .{ .source = "external fn value -> i32", .failure = error.NotAFunction },
         .{ .source = "fn value(type T, number: T) -> T = number", .failure = error.InvalidExposure },
         .{ .source = "inline fn value -> i32 = 1", .failure = error.InvalidExposure },
+        .{ .source = "comptime fn value -> i32 = 1", .failure = error.InvalidExposure },
         .{ .source = "struct Data\n    number: i32\nfn value(data: Data) -> i32 = data.number", .failure = error.InternalStructInExternalFunction },
         .{ .source = "import mn::memory\nfn value -> memory::Error!usize\n    const bytes = try memory::allocate(u8, 2)\n    defer memory::free(bytes)\n    return bytes.length", .failure = error.MissingAllocator },
         .{ .source = "fn main = noop", .function = "first::main", .failure = error.InvalidExposure },

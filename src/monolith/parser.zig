@@ -195,7 +195,7 @@ pub const Parser = struct {
         if (self.tokens[offset.*].kind != .keyword_private) return false;
         const next = self.tokens[offset.* + 1].kind;
         if (next == .keyword_private) return self.fail(offset.* + 1, error.RepeatedPrivate);
-        if (next != .keyword_fn and next != .keyword_inline and !self.isTypeDeclaration(offset.* + 1)) return false;
+        if (next != .keyword_fn and next != .keyword_inline and next != .keyword_comptime and !self.isTypeDeclaration(offset.* + 1)) return false;
         offset.* += 1;
         return true;
     }
@@ -228,6 +228,7 @@ pub const Parser = struct {
         if (self.isTypeDeclaration(position)) return null;
         _ = self.match(&position, .keyword_external) orelse return null;
         if (self.tokens[position].kind == .keyword_inline) return self.fail(position, error.InlineExternal);
+        if (self.tokens[position].kind == .keyword_comptime) return self.fail(position, error.ComptimeExternal);
         const signature = (try self.parseFunctionSignature(allocator, &position, null)) orelse {
             return self.fail(position, error.ExpectedFunctionKeyword);
         };
@@ -239,6 +240,17 @@ pub const Parser = struct {
         return signature;
     }
 
+    fn parseFunctionModifiers(self: *Parser, position: *usize) ParseError!?std.meta.Tag(token.TokenKind) {
+        const modifier = std.meta.activeTag(self.tokens[position.*].kind);
+        if (modifier != .keyword_inline and modifier != .keyword_comptime) return null;
+        position.* += 1;
+        const next = self.tokens[position.*].kind;
+        if (next == .keyword_external) return self.fail(position.*, if (modifier == .keyword_inline) error.InlineExternal else error.ComptimeExternal);
+        if ((modifier == .keyword_inline and next == .keyword_comptime) or
+            (modifier == .keyword_comptime and next == .keyword_inline)) return self.fail(position.*, error.ComptimeInline);
+        return modifier;
+    }
+
     fn parseFunctionDefinition(
         self: *Parser,
         allocator: std.mem.Allocator,
@@ -248,13 +260,13 @@ pub const Parser = struct {
     ) ParseError!?ast.FunctionDefinition {
         var position = offset.*;
         if (self.isTypeDeclaration(position)) return null;
-        const inlined = self.match(&position, .keyword_inline) != null;
-        if (inlined and self.tokens[position].kind == .keyword_external) return self.fail(position, error.InlineExternal);
+        const modifier = try self.parseFunctionModifiers(&position);
         var signature = (try self.parseFunctionSignature(allocator, &position, receiver)) orelse {
-            if (inlined) return self.fail(position, error.ExpectedFunctionKeyword);
+            if (modifier != null) return self.fail(position, error.ExpectedFunctionKeyword);
             return null;
         };
-        signature.@"inline" = inlined;
+        signature.@"inline" = modifier == .keyword_inline;
+        signature.compile_time = modifier == .keyword_comptime;
         const body = (try self.parseFunctionBody(allocator, &position, depth)) orelse {
             return self.fail(position, error.ExpectedBlock);
         };
@@ -627,7 +639,7 @@ pub const Parser = struct {
         switch (self.tokens[start].kind) {
             .keyword_private => {
                 const next = self.tokens[start + 1].kind;
-                if (next == .keyword_fn or next == .keyword_inline or next == .keyword_external) return self.fail(start, error.PrivateNestedFunction);
+                if (next == .keyword_fn or next == .keyword_inline or next == .keyword_comptime or next == .keyword_external) return self.fail(start, error.PrivateNestedFunction);
                 return null;
             },
             .keyword_external => {
@@ -638,10 +650,12 @@ pub const Parser = struct {
                 if (self.tokens[start + 1].kind == .keyword_fn) return self.fail(start, error.InlineNestedFunction);
                 return null;
             },
+            .keyword_comptime => if (self.tokens[start + 1].kind != .keyword_fn) return null,
             .keyword_fn => {},
             else => return null,
         }
-        const name = self.findNestedFunctionName(start) orelse return null;
+        const keyword = if (self.tokens[start].kind == .keyword_comptime) start + 1 else start;
+        const name = self.findNestedFunctionName(keyword) orelse return null;
         if (self.tokens[name].kind != .identifier) return self.fail(name, error.ExpectedIdentifier);
         var position = start;
         const definition = try allocator.create(ast.FunctionDefinition);
@@ -1589,16 +1603,18 @@ pub const Parser = struct {
         while (try self.matchBlockLine(&position, depth, outer)) {
             const start = position;
             if (self.isTypeDeclaration(position)) return self.fail(position, error.MisplacedTypeDeclaration);
-            const inlined = self.match(&position, .keyword_inline) != null;
+            const modifier = try self.parseFunctionModifiers(&position);
             const parsed = try self.parseFunctionSignature(allocator, &position, null);
             var signature = parsed orelse {
                 return self.fail(position, error.ExpectedFunctionKeyword);
             };
             setTypeclassReceiver(&signature, parameters);
-            signature.@"inline" = inlined;
+            signature.@"inline" = modifier == .keyword_inline;
+            signature.compile_time = modifier == .keyword_comptime;
             try functions.append(allocator, signature);
             const body = (try self.parseFunctionBody(allocator, &position, depth)) orelse {
-                if (inlined) return self.fail(start, error.InlineSignature);
+                if (signature.@"inline") return self.fail(start, error.InlineSignature);
+                if (signature.compile_time) return self.fail(start, error.ComptimeSignature);
                 try defaults.append(allocator, null);
                 continue;
             };
@@ -2945,6 +2961,9 @@ pub const ParseError = error{
     ElseNotLast,
     NamedCases,
     MisplacedAny,
+    ComptimeInline,
+    ComptimeSignature,
+    ComptimeExternal,
     InlineExternal,
     InlineExternalStruct,
     InlineStructFieldCount,
@@ -3151,6 +3170,9 @@ fn describeError(parse_error: ParseError) []const u8 {
         error.InlineExternal => "an external function cannot be inline",
         error.InlineExternalStruct => "an external struct cannot be inline, since C gives it its layout",
         error.InlineStructFieldCount => "an inline struct has exactly one field, which it is in the generated program",
+        error.ComptimeSignature => "a typeclass function without a body cannot be comptime",
+        error.ComptimeExternal => "an external function cannot be comptime",
+        error.ComptimeInline => "a function cannot be both inline and comptime",
         error.InlineSignature => "a typeclass function without a body cannot be inline",
         error.RangeOperand => "a range cannot be an operand",
         error.DiscardedValueName => "'as' needs a name, leave it out to leave the value without a name",

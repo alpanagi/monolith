@@ -2,87 +2,70 @@ import mn::memory
 
 
 typeclass Equal(type T)
-
     fn equal(one: const(*T), two: const(*T)) -> bool
 
 
 instance Equal(i8)
-
     fn equal(one: const(*i8), two: const(*i8)) -> bool = one.* == two.*
 
 
 instance Equal(i16)
-
     fn equal(one: const(*i16), two: const(*i16)) -> bool = one.* == two.*
 
 
 instance Equal(i32)
-
     fn equal(one: const(*i32), two: const(*i32)) -> bool = one.* == two.*
 
 
 instance Equal(i64)
-
     fn equal(one: const(*i64), two: const(*i64)) -> bool = one.* == two.*
 
 
 instance Equal(i128)
-
     fn equal(one: const(*i128), two: const(*i128)) -> bool = one.* == two.*
 
 
 instance Equal(isize)
-
     fn equal(one: const(*isize), two: const(*isize)) -> bool = one.* == two.*
 
 
 instance Equal(u8)
-
     fn equal(one: const(*u8), two: const(*u8)) -> bool = one.* == two.*
 
 
 instance Equal(u16)
-
     fn equal(one: const(*u16), two: const(*u16)) -> bool = one.* == two.*
 
 
 instance Equal(u32)
-
     fn equal(one: const(*u32), two: const(*u32)) -> bool = one.* == two.*
 
 
 instance Equal(u64)
-
     fn equal(one: const(*u64), two: const(*u64)) -> bool = one.* == two.*
 
 
 instance Equal(u128)
-
     fn equal(one: const(*u128), two: const(*u128)) -> bool = one.* == two.*
 
 
 instance Equal(usize)
-
     fn equal(one: const(*usize), two: const(*usize)) -> bool = one.* == two.*
 
 
 instance Equal(bool)
-
     fn equal(one: const(*bool), two: const(*bool)) -> bool = one.* == two.*
 
 
 instance Equal(const(*[]u8))
-
     fn equal(one: const(*const(*[]u8)), two: const(*const(*[]u8))) -> bool = memory::equal(one.*, two.*)
 
 
 instance Equal(*[]u8)
-
     fn equal(one: const(**[]u8), two: const(**[]u8)) -> bool = memory::equal(one.*, two.*)
 
 
 instance(type A: Equal, comptime N: usize) Equal([N]A)
-
     fn equal(one: const(*[N]A), two: const(*[N]A)) -> bool
         if N == 0
             return true
@@ -93,7 +76,6 @@ instance(type A: Equal, comptime N: usize) Equal([N]A)
 
 
 typeclass Order(type T: Equal)
-
     fn order(one: const(*T), two: const(*T)) -> Ordering
 
     fn is_less_than(one: const(*T), two: const(*T)) -> bool = Order::order(one, two) == ::Less
@@ -107,7 +89,6 @@ enum Ordering
 
 
 instance Order(i8)
-
     fn order(one: const(*i8), two: const(*i8)) -> Ordering
         if (one.* < two.*) return ::Less
         if (one.* > two.*) return ::Greater
@@ -115,7 +96,6 @@ instance Order(i8)
 
 
 instance Order(i16)
-
     fn order(one: const(*i16), two: const(*i16)) -> Ordering
         if (one.* < two.*) return ::Less
         if (one.* > two.*) return ::Greater
@@ -123,7 +103,6 @@ instance Order(i16)
 
 
 instance Order(i32)
-
     fn order(one: const(*i32), two: const(*i32)) -> Ordering
         if (one.* < two.*) return ::Less
         if (one.* > two.*) return ::Greater
@@ -131,7 +110,6 @@ instance Order(i32)
 
 
 instance Order(i64)
-
     fn order(one: const(*i64), two: const(*i64)) -> Ordering
         if (one.* < two.*) return ::Less
         if (one.* > two.*) return ::Greater
@@ -139,7 +117,6 @@ instance Order(i64)
 
 
 instance Order(i128)
-
     fn order(one: const(*i128), two: const(*i128)) -> Ordering
         if (one.* < two.*) return ::Less
         if (one.* > two.*) return ::Greater
@@ -147,7 +124,6 @@ instance Order(i128)
 
 
 instance Order(isize)
-
     fn order(one: const(*isize), two: const(*isize)) -> Ordering
         if (one.* < two.*) return ::Less
         if (one.* > two.*) return ::Greater
@@ -155,7 +131,6 @@ instance Order(isize)
 
 
 instance Order(u8)
-
     fn order(one: const(*u8), two: const(*u8)) -> Ordering
         if (one.* < two.*) return ::Less
         if (one.* > two.*) return ::Greater
@@ -163,7 +138,6 @@ instance Order(u8)
 
 
 instance Order(u16)
-
     fn order(one: const(*u16), two: const(*u16)) -> Ordering
         if (one.* < two.*) return ::Less
         if (one.* > two.*) return ::Greater
@@ -171,7 +145,6 @@ instance Order(u16)
 
 
 instance Order(u32)
-
     fn order(one: const(*u32), two: const(*u32)) -> Ordering
         if (one.* < two.*) return ::Less
         if (one.* > two.*) return ::Greater
@@ -179,7 +152,6 @@ instance Order(u32)
 
 
 instance Order(u64)
-
     fn order(one: const(*u64), two: const(*u64)) -> Ordering
         if (one.* < two.*) return ::Less
         if (one.* > two.*) return ::Greater
@@ -187,7 +159,6 @@ instance Order(u64)
 
 
 instance Order(u128)
-
     fn order(one: const(*u128), two: const(*u128)) -> Ordering
         if (one.* < two.*) return ::Less
         if (one.* > two.*) return ::Greater
@@ -195,7 +166,6 @@ instance Order(u128)
 
 
 instance Order(usize)
-
     fn order(one: const(*usize), two: const(*usize)) -> Ordering
         if (one.* < two.*) return ::Less
         if (one.* > two.*) return ::Greater
@@ -203,12 +173,10 @@ instance Order(usize)
 
 
 instance Order(const(*[]u8))
-
     fn order(one: const(*const(*[]u8)), two: const(*const(*[]u8))) -> Ordering = order_bytes(one.*, two.*)
 
 
 instance Order(*[]u8)
-
     fn order(one: const(**[]u8), two: const(**[]u8)) -> Ordering = order_bytes(one.*, two.*)
 
 

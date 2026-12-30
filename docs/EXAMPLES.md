@@ -561,7 +561,15 @@ fn add(a: u8, b: u8) -> u8 = a + b
 const pointer: *fn(u8, u8) -> u8 = &add
 ```
 
-### 12/26 Access to enclosing parameters
+### 12/24 Compile-time functions
+
+```mn
+comptime fn square(value: u32) -> u32 = value * value
+
+fn add_offset(value: u32) -> u32 = value + square(4)
+```
+
+### 12/29 Access to enclosing parameters
 
 Valid
 
@@ -579,7 +587,7 @@ fn scale(factor: u8, value: u8) -> u8
     return multiply(value)
 ```
 
-### 12/31 Lambdas
+### 12/34 Lambdas
 
 ```mn
 const decrement: *fn(u8) -> u8 = fn(x) = x - 1
