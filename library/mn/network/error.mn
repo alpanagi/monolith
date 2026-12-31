@@ -1,0 +1,6 @@
+error Error
+    PermissionDenied
+    UnsupportedFamily
+    UnsupportedProtocol
+    InsufficientResources
+    Unknown

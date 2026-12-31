@@ -1,0 +1,150 @@
+import mn::network
+import mn::test::expect
+
+import vendor::libc
+
+
+test "open_socket: translates EACCES to PermissionDenied"
+    const TestContext = struct
+        value: i32
+
+        fn fail_socket(_: i32, _: i32, _: i32) -> i32 = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = { value = libc::EACCES }
+    with libc::socket = TestContext::fail_socket
+    with libc::__errno_location = context.__errno_location
+
+    try expect(network::open_socket(::IPv4, ::TCP) == network::Error::PermissionDenied)
+
+
+test "open_socket: translates EPERM to PermissionDenied"
+    const TestContext = struct
+        value: i32
+
+        fn fail_socket(_: i32, _: i32, _: i32) -> i32 = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = { value = libc::EPERM }
+    with libc::socket = TestContext::fail_socket
+    with libc::__errno_location = context.__errno_location
+
+    try expect(network::open_socket(::IPv4, ::TCP) == network::Error::PermissionDenied)
+
+
+test "open_socket: translates EAFNOSUPPORT to UnsupportedFamily"
+    const TestContext = struct
+        value: i32
+
+        fn fail_socket(_: i32, _: i32, _: i32) -> i32 = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = { value = libc::EAFNOSUPPORT }
+    with libc::socket = TestContext::fail_socket
+    with libc::__errno_location = context.__errno_location
+
+    try expect(network::open_socket(::IPv4, ::TCP) == network::Error::UnsupportedFamily)
+
+
+test "open_socket: translates EPROTONOSUPPORT to UnsupportedProtocol"
+    const TestContext = struct
+        value: i32
+
+        fn fail_socket(_: i32, _: i32, _: i32) -> i32 = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = { value = libc::EPROTONOSUPPORT }
+    with libc::socket = TestContext::fail_socket
+    with libc::__errno_location = context.__errno_location
+
+    try expect(network::open_socket(::IPv4, ::TCP) == network::Error::UnsupportedProtocol)
+
+
+test "open_socket: translates EMFILE to InsufficientResources"
+    const TestContext = struct
+        value: i32
+
+        fn fail_socket(_: i32, _: i32, _: i32) -> i32 = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = { value = libc::EMFILE }
+    with libc::socket = TestContext::fail_socket
+    with libc::__errno_location = context.__errno_location
+
+    try expect(network::open_socket(::IPv4, ::TCP) == network::Error::InsufficientResources)
+
+
+test "open_socket: translates ENFILE to InsufficientResources"
+    const TestContext = struct
+        value: i32
+
+        fn fail_socket(_: i32, _: i32, _: i32) -> i32 = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = { value = libc::ENFILE }
+    with libc::socket = TestContext::fail_socket
+    with libc::__errno_location = context.__errno_location
+
+    try expect(network::open_socket(::IPv4, ::TCP) == network::Error::InsufficientResources)
+
+
+test "open_socket: translates ENOBUFS to InsufficientResources"
+    const TestContext = struct
+        value: i32
+
+        fn fail_socket(_: i32, _: i32, _: i32) -> i32 = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = { value = libc::ENOBUFS }
+    with libc::socket = TestContext::fail_socket
+    with libc::__errno_location = context.__errno_location
+
+    try expect(network::open_socket(::IPv4, ::TCP) == network::Error::InsufficientResources)
+
+
+test "open_socket: translates ENOMEM to InsufficientResources"
+    const TestContext = struct
+        value: i32
+
+        fn fail_socket(_: i32, _: i32, _: i32) -> i32 = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = { value = libc::ENOMEM }
+    with libc::socket = TestContext::fail_socket
+    with libc::__errno_location = context.__errno_location
+
+    try expect(network::open_socket(::IPv4, ::TCP) == network::Error::InsufficientResources)
+
+
+test "open_socket: translates an unmapped errno to Unknown"
+    const TestContext = struct
+        value: i32
+
+        fn fail_socket(_: i32, _: i32, _: i32) -> i32 = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = { value = -1 }
+    with libc::socket = TestContext::fail_socket
+    with libc::__errno_location = context.__errno_location
+
+    try expect(network::open_socket(::IPv4, ::TCP) == network::Error::Unknown)
+
+
+test "opens and closes an IPv4 TCP socket"
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    defer network::close_socket(socket)
+
+
+test "opens and closes an IPv4 UDP socket"
+    const socket = try network::open_socket(::IPv4, ::UDP)
+    defer network::close_socket(socket)
+
+
+test "opens and closes an IPv6 TCP socket"
+    const socket = try network::open_socket(::IPv6, ::TCP)
+    defer network::close_socket(socket)
+
+
+test "opens and closes an IPv6 UDP socket"
+    const socket = try network::open_socket(::IPv6, ::UDP)
+    defer network::close_socket(socket)

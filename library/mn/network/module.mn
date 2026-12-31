@@ -1,0 +1,29 @@
+public import module::address_family::AddressFamily
+public import module::error::Error
+public import module::protocol::Protocol
+public import module::socket::Socket
+
+import vendor::libc
+
+
+fn open_socket(family: AddressFamily, protocol: Protocol) -> Error!Socket
+    const domain = match family
+        case (IPv4) libc::AF_INET
+        case (IPv6) libc::AF_INET6
+    const kind = match protocol
+        case (TCP) libc::SOCK_STREAM
+        case (UDP) libc::SOCK_DGRAM
+
+    const handle = libc::socket(domain, kind, 0)
+    if (handle >= 0) return { private.handle = handle }
+
+    return match libc::__errno_location().*
+        case (libc::EACCES, libc::EPERM) Error::PermissionDenied
+        case (libc::EAFNOSUPPORT) Error::UnsupportedFamily
+        case (libc::EPROTONOSUPPORT) Error::UnsupportedProtocol
+        case (libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM) Error::InsufficientResources
+        else Error::Unknown
+
+
+fn close_socket(socket: Socket)
+    _ = libc::close(socket.private.handle)

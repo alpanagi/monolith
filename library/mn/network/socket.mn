@@ -1,0 +1,2 @@
+struct Socket
+    private handle: i32
