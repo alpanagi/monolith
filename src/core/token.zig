@@ -58,6 +58,7 @@ pub const TokenKind = union(enum) {
     comma,
     dot,
     dot_dot,
+    ellipsis,
     equals,
     equals_equals,
     exclamation_mark,

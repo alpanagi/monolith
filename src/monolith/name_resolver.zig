@@ -44,7 +44,7 @@ pub const NameResolver = struct {
     type_checker: ?*TypeChecker = null,
     pending: std.ArrayList(PendingMethod) = .empty,
     resolved_branchings: std.AutoHashMapUnmanaged(*const ast.Statement, void) = .empty,
-    checked_external_enums: std.AutoHashMapUnmanaged(*const types.Enum, void) = .empty,
+    external_types: ExternalTypes,
     nested_types: std.ArrayList(NestedType) = .empty,
     struct_depth: usize = 0,
     deferred_external_structs: std.ArrayList(DeferredExternalStruct) = .empty,
@@ -64,7 +64,13 @@ pub const NameResolver = struct {
         loader: *Loader,
         type_registry: *types.Registry,
     ) NameResolver {
-        return .{ .arena = arena, .io = io, .loader = loader, .types = type_registry };
+        return .{
+            .arena = arena,
+            .io = io,
+            .loader = loader,
+            .types = type_registry,
+            .external_types = .{ .allocator = arena.allocator() },
+        };
     }
 
     pub fn resolve(self: *NameResolver) ResolveError!void {
@@ -1547,8 +1553,10 @@ pub const NameResolver = struct {
         self.bindings = &.{};
         defer self.module_index = caller_module_index;
         defer self.bindings = caller_bindings;
+        if (signature.variadic and signature.declared.len != 0) return self.fail(signature.declared[0].location, error.GenericVariadicFunction);
         for (signature.parameters) |parameter| {
             if (parameter.kind == .any) return self.fail(parameter.type.location, error.AnyInExternalFunction);
+            if (signature.variadic and parameter.kind != .run_time) return self.fail(parameter.location, error.GenericVariadicFunction);
         }
         if (signature.inferred_error_set) |location| return self.fail(location, error.MisplacedInferredErrorSet);
         try self.resolveFunctionTypes(signature);
@@ -1556,51 +1564,12 @@ pub const NameResolver = struct {
     }
 
     fn expectExternalSignatureType(self: *NameResolver, written: ast.Expression) ResolveError!void {
-        const rejected = try self.findInternalStruct(ast.extractType(written)) orelse return;
+        const rejected = try self.external_types.findInternalStruct(ast.extractType(written)) orelse return;
         const failure = self.fail(written.location, error.InternalStructInExternalFunction);
         if (!rejected.@"inline") return failure;
         const format = "`{s}` is an inline struct over `{s}`, and a struct in an external function's parameters or return type must be an external struct";
         self.failure.?.message = try self.renderInlineRefusal(format, rejected);
         return failure;
-    }
-
-    fn findInternalStruct(self: *NameResolver, value_type: types.Type) std.mem.Allocator.Error!?types.Struct {
-        switch (value_type) {
-            .@"struct" => |structure| {
-                if (structure.external) return null;
-                if (structure.@"inline" and try self.findInternalStruct(structure.fields[0].type) == null) return null;
-                return structure;
-            },
-            .@"enum" => |enumeration| {
-                const checked = try self.checked_external_enums.getOrPut(self.arena.allocator(), enumeration);
-                if (checked.found_existing) return null;
-                for (enumeration.cases) |case| {
-                    const payload = case.type orelse continue;
-                    if (try self.findInternalStruct(payload)) |rejected| return rejected;
-                }
-            },
-            .pointer => |pointer| return self.findInternalStruct(pointer.target),
-            .array => |array| return self.findInternalStruct(array.element),
-            .slice => |slice| return self.findInternalStruct(slice.element),
-            .optional => |optional| return self.findInternalStruct(optional.child),
-            .result => |result| {
-                if (try self.findInternalStruct(.{ .@"enum" = result.error_set })) |rejected| return rejected;
-                return self.findInternalStruct(result.value);
-            },
-            .tuple => |tuple| {
-                for (tuple.elements) |element| {
-                    if (try self.findInternalStruct(element)) |rejected| return rejected;
-                }
-            },
-            .function => |function| {
-                for (function.parameters) |parameter| {
-                    if (try self.findInternalStruct(parameter)) |rejected| return rejected;
-                }
-                return self.findInternalStruct(function.return_type);
-            },
-            .number, .boolean, .void, .type, .variable, .application => {},
-        }
-        return null;
     }
 
     fn renderInlineRefusal(self: *NameResolver, comptime format: []const u8, inline_struct: types.Struct) std.mem.Allocator.Error![]const u8 {
@@ -5636,6 +5605,7 @@ pub const NameError = error{
     StructContainsItself,
     CallInArrayLength,
     AnyInExternalFunction,
+    GenericVariadicFunction,
     InlineValue,
     ReservedImport,
     ParenthesizedCaseValue,
@@ -6028,6 +5998,7 @@ fn describeError(name_error: NameError) []const u8 {
         error.StructContainsItself => "struct contains itself",
         error.InlineValue => "an inline function cannot be used as a value",
         error.AnyInExternalFunction => "an external function cannot have an 'any' parameter",
+        error.GenericVariadicFunction => "a variadic external function cannot declare type or comptime parameters",
         error.CallInArrayLength => "the length of an array in a type cannot come from a call, since nothing runs there",
         error.ReservedImport => "an import cannot make a reserved name available, use 'as' to name it",
         error.ParenthesizedCaseValue => "a case's value is written in braces, not parentheses, e.g. `Token::Number{ 42 }`",
@@ -6107,6 +6078,55 @@ fn describeError(name_error: NameError) []const u8 {
         error.GenericNestedFunction => "a function inside a function cannot have type, comptime or any parameters, parameters whose type is a typeclass, or declared types for now",
     };
 }
+
+pub fn containsInternalStruct(allocator: std.mem.Allocator, value_type: types.Type) std.mem.Allocator.Error!bool {
+    var external_types: ExternalTypes = .{ .allocator = allocator };
+    return try external_types.findInternalStruct(value_type) != null;
+}
+
+const ExternalTypes = struct {
+    allocator: std.mem.Allocator,
+    checked_enums: std.AutoHashMapUnmanaged(*const types.Enum, void) = .empty,
+
+    fn findInternalStruct(self: *ExternalTypes, value_type: types.Type) std.mem.Allocator.Error!?types.Struct {
+        switch (value_type) {
+            .@"struct" => |structure| {
+                if (structure.external) return null;
+                if (structure.@"inline" and try self.findInternalStruct(structure.fields[0].type) == null) return null;
+                return structure;
+            },
+            .@"enum" => |enumeration| {
+                const checked = try self.checked_enums.getOrPut(self.allocator, enumeration);
+                if (checked.found_existing) return null;
+                for (enumeration.cases) |case| {
+                    const payload = case.type orelse continue;
+                    if (try self.findInternalStruct(payload)) |rejected| return rejected;
+                }
+            },
+            .pointer => |pointer| return self.findInternalStruct(pointer.target),
+            .array => |array| return self.findInternalStruct(array.element),
+            .slice => |slice| return self.findInternalStruct(slice.element),
+            .optional => |optional| return self.findInternalStruct(optional.child),
+            .result => |result| {
+                if (try self.findInternalStruct(.{ .@"enum" = result.error_set })) |rejected| return rejected;
+                return self.findInternalStruct(result.value);
+            },
+            .tuple => |tuple| {
+                for (tuple.elements) |element| {
+                    if (try self.findInternalStruct(element)) |rejected| return rejected;
+                }
+            },
+            .function => |function| {
+                for (function.parameters) |parameter| {
+                    if (try self.findInternalStruct(parameter)) |rejected| return rejected;
+                }
+                return self.findInternalStruct(function.return_type);
+            },
+            .number, .boolean, .void, .type, .variable, .application => {},
+        }
+        return null;
+    }
+};
 
 fn isExternalFieldType(value_type: types.Type) bool {
     if (types.findUnwrappedField(value_type)) |field| return isExternalFieldType(field.type);
@@ -18350,6 +18370,12 @@ test "resolveEnum: accepts an enum that points to itself" {
 
     const enumeration = ast.extractType(loader.modules.items[0].declarations[1].kind.function_definition.signature.parameters[0].type).@"enum";
     try std.testing.expectEqual(enumeration, enumeration.cases[1].type.?.pointer.target.@"enum");
+}
+
+test "resolveExternalSignature: variadic functions require concrete fixed parameters" {
+    try expectSomeCall("external fn(type T) take(tag: i32, ...)", error.GenericVariadicFunction);
+    try expectSomeCall("external fn take(comptime tag: i32, ...)", error.GenericVariadicFunction);
+    try expectSomeCall("external fn take(type T, ...)", error.GenericVariadicFunction);
 }
 
 test "resolveExternalSignature: rejects an any parameter" {

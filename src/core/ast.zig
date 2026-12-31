@@ -143,6 +143,7 @@ pub const FunctionSignature = struct {
     name: []const u8,
     declared: []InstanceParameter = &.{},
     parameters: []TypedName,
+    variadic: bool = false,
     return_type: Expression,
     self_parameter: SelfParameter = .none,
     typeclass_receiver: ?usize = null,

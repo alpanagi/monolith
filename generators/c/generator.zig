@@ -1955,7 +1955,7 @@ pub const Generator = struct {
         try self.generateExternalType(writer, ast.extractType(signature.return_type), external);
         try writer.writeByte(' ');
         try writer.writeAll(self.names[self.module_index][index].?);
-        try self.generateParameters(allocator, writer, signature.parameters, extractBody(kind), external);
+        try self.generateParameters(allocator, writer, signature, extractBody(kind), external);
     }
 
     fn generateExternalType(self: *Generator, writer: *std.Io.Writer, value_type: types.Type, external: bool) WriteError!void {
@@ -1967,12 +1967,13 @@ pub const Generator = struct {
         self: *Generator,
         allocator: std.mem.Allocator,
         writer: *std.Io.Writer,
-        parameters: []const ast.TypedName,
+        signature: ast.FunctionSignature,
         body: []const ast.Statement,
         external: bool,
     ) WriteError!void {
         try writer.writeByte('(');
         var written = false;
+        const parameters = signature.parameters;
         const chosen = try hasChosenBlock(allocator, body);
         for (parameters, 0..) |parameter, index| {
             const parameter_type = ast.extractType(parameter.type);
@@ -1983,6 +1984,10 @@ pub const Generator = struct {
             try self.generateExternalType(writer, parameter_type, external);
             if (named) try writer.print(" {s}", .{parameter.name});
             written = true;
+        }
+        if (signature.variadic) {
+            if (written) try writer.writeAll(", ");
+            try writer.writeAll("...");
         }
         try writer.writeByte(')');
     }
@@ -5159,10 +5164,23 @@ pub const Generator = struct {
         const parameters = ast.extractFunctionSignature(declaration).parameters;
         try writer.writeByte('(');
         var written = false;
-        for (call.arguments, parameters) |*argument, parameter| {
+        for (call.arguments[0..parameters.len], parameters) |*argument, parameter| {
             if (isZeroSized(argument.value.type.?)) continue;
             if (written) try writer.writeAll(", ");
             try self.generateConverted(allocator, reached, writer, &argument.value, ast.extractType(parameter.type));
+            written = true;
+        }
+        for (call.arguments[parameters.len..]) |*argument| {
+            if (written) try writer.writeAll(", ");
+            const value_type = findInlineRepresentation(argument.value.type.?);
+            const cast = switch (value_type) {
+                .number => |number| number != .f128,
+                .boolean, .pointer => true,
+                else => isPointerOptional(value_type),
+            };
+            if (cast) try self.generateCastStart(writer, value_type);
+            try self.generateOperand(allocator, reached, writer, &argument.value);
+            if (cast) try writer.writeByte(')');
             written = true;
         }
         try writer.writeByte(')');
@@ -29876,6 +29894,75 @@ test "containsType: keeps arrays of pointers that differ in mutability apart" {
         "#pragma once\n\n#include \"runtime/monolith.h\"\n\ntypedef struct mn_array_2_pointer_i32 mn_array_2_pointer_i32;\ntypedef struct mn_array_2_pointer_const_i32 mn_array_2_pointer_const_i32;\n\nvoid mn_main_take(mn_array_2_pointer_i32, mn_array_2_pointer_const_i32);\n",
         files[0].contents,
     );
+}
+
+test "integration: passes typed arguments through external variadic calls" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var program_directory = std.testing.tmpDir(.{});
+    defer program_directory.cleanup();
+    const program_path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &program_directory.sub_path });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data =
+        \\external fn check_arguments(tag: i32, ...) -> i32
+        \\external fn check_without_fixed_parameters(...) -> i32
+        \\external fn exit(status: i32)
+        \\
+        \\fn twice(value: i32) -> i32 = return value + value
+        \\
+        \\fn main()
+        \\    var value: i32 = 61
+        \\    exit(check_arguments(0) + check_arguments(1, 200u8, 2.5f32, -4i64, &value, &twice) + check_without_fixed_parameters(9i32) + check_arguments(0, 1.0f128))
+    });
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "check.c", .data =
+        \\#include <stdarg.h>
+        \\#include <stdint.h>
+        \\
+        \\typedef int32_t (*callback_type)(int32_t);
+        \\
+        \\int32_t check_arguments(int32_t tag, ...) {
+        \\    if (tag == 0) return 0;
+        \\    va_list arguments;
+        \\    va_start(arguments, tag);
+        \\    int narrow = va_arg(arguments, int);
+        \\    double real = va_arg(arguments, double);
+        \\    int64_t wide = va_arg(arguments, int64_t);
+        \\    int32_t *pointer = va_arg(arguments, int32_t *);
+        \\    callback_type callback = va_arg(arguments, callback_type);
+        \\    va_end(arguments);
+        \\    return !(tag == 1 && narrow == 200 && real == 2.5 && wide == -4 && *pointer == 61 && callback(3) == 6);
+        \\}
+        \\
+        \\int32_t check_without_fixed_parameters(...) {
+        \\    va_list arguments;
+        \\    va_start(arguments);
+        \\    int32_t value = va_arg(arguments, int32_t);
+        \\    va_end(arguments);
+        \\    return value != 9;
+        \\}
+    });
+    var loader = @import("monolith").Loader.init(program_path, "library");
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var type_registry: types.Registry = .{};
+    var analyzer = @import("monolith").Analyzer.init(&arena, std.testing.io, &loader, &type_registry);
+    var generator = Generator.init(try analyzer.analyze());
+    const files = try generator.generateFiles(allocator);
+
+    try program_directory.dir.createDirPath(std.testing.io, "generated/runtime");
+    for (files) |file| {
+        const path = try std.fs.path.join(allocator, &.{ "generated", file.path });
+        try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = file.contents });
+    }
+    const runtime_header = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "generators/c/runtime/monolith.h", allocator, .unlimited);
+    try program_directory.dir.writeFile(std.testing.io, .{ .sub_path = "generated/runtime/monolith.h", .data = runtime_header });
+    const compiled = try std.process.run(allocator, std.testing.io, .{
+        .argv = &.{ "gcc", "-std=c23", "-pedantic-errors", "-DMN_SOFTWARE_F128", "generated/main.c", "check.c", "-o", "main" },
+        .cwd = .{ .dir = program_directory.dir },
+    });
+    try std.testing.expectEqualStrings("", compiled.stderr);
+    try std.testing.expectEqual(0, compiled.term.exited);
+    const result = try std.process.run(allocator, std.testing.io, .{ .argv = &.{"./main"}, .cwd = .{ .dir = program_directory.dir } });
+    try std.testing.expectEqual(0, result.term.exited);
 }
 
 test "integration: checks a run-time condition that calls a function with a type argument" {

@@ -1975,6 +1975,7 @@ pub const TypeChecker = struct {
     ) bool {
         const one = self.extractSignature(.{ .function = original });
         const two = self.extractSignature(.{ .function = replacing });
+        if (one.variadic != two.variadic) return false;
         const generic = ast.isGeneric(one);
         if (generic != ast.isGeneric(two)) return false;
         if (one.declared.len != two.declared.len) return false;
@@ -2026,6 +2027,7 @@ pub const TypeChecker = struct {
         const visible = signature.parameters[0..countVisibleParameters(signature.parameters)];
         var parameters: std.ArrayList([]const u8) = .empty;
         for (visible[@min(skip, visible.len)..]) |parameter| try parameters.append(allocator, try self.renderParameter(parameter));
+        if (signature.variadic) try parameters.append(allocator, "...");
         var declared: std.ArrayList([]const u8) = .empty;
         for (signature.declared) |type_name| try declared.append(allocator, try std.fmt.allocPrint(allocator, "type {s}", .{type_name.name}));
         const header = if (declared.items.len == 0) "fn" else try std.fmt.allocPrint(allocator, "fn({s})", .{try std.mem.join(allocator, ", ", declared.items)});
@@ -4210,14 +4212,24 @@ pub const TypeChecker = struct {
         if (ast.isMain(callee) and !self.isNestedFunction(resolution)) {
             return self.fail(expression.location, error.MainCalled);
         }
-        if (call.arguments.len != callee.parameters.len) {
+        if (call.arguments.len < callee.parameters.len or (!callee.variadic and call.arguments.len > callee.parameters.len)) {
             return self.fail(expression.location, error.ArgumentCountMismatch);
         }
-        for (call.arguments, callee.parameters) |*argument, parameter| {
+        for (call.arguments[0..callee.parameters.len], callee.parameters) |*argument, parameter| {
             if (argument.name != null) return self.fail(argument.location, error.NamedArgument);
             if (parameter.hidden and argument.value.kind == .address_of and argument.value.kind.address_of.kind == .composite_literal) continue;
             const parameter_type = try self.substituteTypeclass(argument.location, ast.extractType(parameter.type), call.typeclass_arguments);
             try self.checkExpression(parameters, &argument.value, parameter_type);
+        }
+        for (call.arguments[callee.parameters.len..]) |*argument| {
+            if (argument.name != null) return self.fail(argument.location, error.NamedArgument);
+            const value_type = try self.inferType(parameters, &argument.value);
+            if (!isConcreteType(value_type) or types.isCompileTimeOnly(value_type) or types.isZeroSized(value_type)) {
+                return self.fail(argument.location, error.VariadicArgumentType);
+            }
+            if (try @import("name_resolver.zig").containsInternalStruct(self.arena.allocator(), value_type)) {
+                return self.fail(argument.location, error.VariadicArgumentType);
+            }
         }
         expression.kind.call.@"inline" = callee.@"inline" and resolution == .function;
         const result = try self.substituteTypeclass(expression.location, ast.extractType(callee.return_type), call.typeclass_arguments);
@@ -5521,6 +5533,9 @@ pub const TypeChecker = struct {
         if (function == .function and self.extractSignature(function).compile_time) {
             return self.fail(operand.location, error.ComptimeAddress);
         }
+        if (function == .function and self.extractSignature(function).variadic) {
+            return self.fail(operand.location, error.VariadicFunctionAddress);
+        }
         if (function == .function and ast.isGeneric(self.extractSignature(function))) {
             return self.fail(operand.location, error.GenericValue);
         }
@@ -6357,6 +6372,8 @@ pub const CheckError = error{
     ComptimeReplacement,
     ComptimeMain,
     ComptimeAddress,
+    VariadicFunctionAddress,
+    VariadicArgumentType,
     InlineMain,
     PrivateMain,
     PrivateField,
@@ -6508,6 +6525,8 @@ fn describeError(check_error: CheckError) []const u8 {
         error.ComptimeReplacement => "a comptime function cannot replace another function or be replaced",
         error.ComptimeMain => "main cannot be comptime",
         error.ComptimeAddress => "cannot take the address of a comptime function",
+        error.VariadicFunctionAddress => "cannot take the address of a variadic function",
+        error.VariadicArgumentType => "a variadic argument must have a concrete, non-zero-sized C-compatible type",
         error.InlineMain => "main cannot be inline",
         error.PrivateMain => "main cannot be private, since the program starts at it",
         error.PrivateField => "the field is private to the module of its struct",
@@ -38988,4 +39007,37 @@ test "comptime fn: a compile-time call cannot have a runtime replacement" {
 test "comptime fn: accepts an argument chosen by a compile-time branch" {
     try expectTypeBinding("comptime fn square(value: u32) -> u32 = value * value", "fn apply -> u32 = square(if (true) 5 else 3)", null);
     try expectTypeBinding("comptime fn square(value: u32) -> u32 = value * value", "fn apply(flag: bool) -> u32 = square(if (flag) 5 else 3)", error.CannotEvaluate);
+}
+
+test "variadic external call accepts zero or more arguments and checks fixed parameters" {
+    const declaration = "external fn variadic(tag: i32, ...) -> i32";
+    try expectTypeBinding(declaration, "fn main\n    _ = variadic(1)\n    _ = variadic(2, 3u8, 4.0f32, true, \"sample\")", null);
+    try expectTypeBinding(
+        declaration ++ "\nconst NUMBER: u16 = 5\ncomptime fn flag -> bool = true",
+        "fn main = _ = variadic(1, NUMBER, flag(), NUMBER + 1)",
+        null,
+    );
+    try expectTypeBinding(declaration, "fn main = _ = variadic()", error.ArgumentCountMismatch);
+    try expectTypeBinding(declaration, "fn main = _ = variadic(true, 3u8)", error.TypeMismatch);
+    try expectTypeBinding(declaration, "fn main = _ = variadic(1, extra = 3u8)", error.NamedArgument);
+}
+
+test "variadic external call rejects a non-C-compatible argument and function address" {
+    const declaration = "external fn variadic(tag: i32, ...) -> i32";
+    try expectTypeBinding(declaration ++ "\nstruct Internal\n    value: u8", "fn call(value: Internal) = _ = variadic(1, value)", error.VariadicArgumentType);
+    try expectTypeBinding(declaration, "fn main = _ = variadic(1, u8)", error.VariadicArgumentType);
+    try expectTypeBinding(declaration ++ "\nfn empty = noop", "fn main = _ = variadic(1, empty())", error.VariadicArgumentType);
+    try expectTypeBinding(declaration, "fn main = _ = variadic(1, 7)", error.UnknownValueType);
+    try expectTypeBinding(declaration, "fn main\n    const callback = &variadic\n    _ = callback", error.VariadicFunctionAddress);
+}
+
+test "variadic external call replacement must have matching variadicity" {
+    const declarations =
+        \\external fn original(tag: i32, ...) -> i32
+        \\external fn alternate(tag: i32, ...) -> i32
+        \\fn fixed(tag: i32) -> i32 = tag
+        \\fn main = noop
+    ;
+    try expectTypeBinding(declarations, "test \"replacement\"\n    with original = alternate\n    _ = original(1, 2u8)", null);
+    try expectTypeBinding(declarations, "test \"replacement\"\n    with original = fixed\n    _ = original(1, 2u8)", error.ReplacementSignatureMismatch);
 }

@@ -522,7 +522,7 @@
 
 ### Arguments and Calls
 
-- `name(arguments)` calls a function or function pointer. Each parameter requires one argument, in declaration order. A call with no arguments uses `name()`.
+- `name(arguments)` calls a function or function pointer. Each fixed parameter requires one argument, in declaration order. A call with no arguments uses `name()`.
 - A `type` argument can be written as `_` if the compiler can infer it (see 10/73–78 Type Inference). Inferred types must satisfy the same constraints as explicit types.
 - `_` cannot replace a value argument, including a `comptime` argument.
 
@@ -532,14 +532,14 @@
 - `const alias = name` gives a function another name at compile time.
 - `&name` gives a pointer to a function. At run time, functions are stored and passed by address.
 - If `F` is a function type, `*F` is its pointer type. `const(*F)` and `*[many]F` are invalid.
-- Taking the address of a function with declared types or `type`, `comptime`, `any` or typeclass parameters is a compile-time error.
+- Taking the address of a variadic function or a function with declared types or `type`, `comptime`, `any` or typeclass parameters is a compile-time error.
 - A function whose address is taken cannot inherit the caller's allocator. If it needs that allocator, it must receive it as an explicit parameter (see 17/08–10 Allocator Requirements).
 
 ### External Functions
 
-- `external fn` declares a function defined outside the program. The declaration has no body. External functions do not inherit the caller's allocator.
-- An external function cannot declare a parameter as `any`, a typeclass or a pointer to a typeclass.
-- Structs in parameter and return types must be `external`. This applies recursively, including through pointers and callback signatures. An `inline` struct counts as its field. The check stops at each `external struct`, whose fields are checked separately (see 06/19–22 External Structs).
+- `external fn` declares a function defined outside the program. The declaration has no body. External functions do not inherit the caller's allocator. Only an external function can end its parameter list with `...`, as in `external fn write_values(count: i32, ...)`. The fixed parameters may be omitted.
+- An external function cannot declare a parameter as `any`, a typeclass or a pointer to a typeclass. A variadic declaration cannot have type or `comptime` parameters. A call may supply zero or more additional positional arguments. The compiler must be able to infer a concrete runtime type of nonzero size for each one. C's default argument promotions apply to these arguments. For example, `write_values(2, 7u8, 1.5f32)` passes the last two values as C `int` and `double`.
+- Structs in parameter types, return types and variadic arguments must be `external`. This applies recursively, including through pointers and callback signatures. An `inline` struct counts as its field. The check stops at each `external struct`, whose fields are checked separately (see 06/19–22 External Structs).
 
 ### Inline Functions
 

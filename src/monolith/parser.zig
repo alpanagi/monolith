@@ -229,7 +229,7 @@ pub const Parser = struct {
         _ = self.match(&position, .keyword_external) orelse return null;
         if (self.tokens[position].kind == .keyword_inline) return self.fail(position, error.InlineExternal);
         if (self.tokens[position].kind == .keyword_comptime) return self.fail(position, error.ComptimeExternal);
-        const signature = (try self.parseFunctionSignature(allocator, &position, null)) orelse {
+        const signature = (try self.parseFunctionSignature(allocator, &position, null, true)) orelse {
             return self.fail(position, error.ExpectedFunctionKeyword);
         };
         if (self.tokens[position].kind == .equals or self.opensBlock(position)) {
@@ -261,7 +261,7 @@ pub const Parser = struct {
         var position = offset.*;
         if (self.isTypeDeclaration(position)) return null;
         const modifier = try self.parseFunctionModifiers(&position);
-        var signature = (try self.parseFunctionSignature(allocator, &position, receiver)) orelse {
+        var signature = (try self.parseFunctionSignature(allocator, &position, receiver, false)) orelse {
             if (modifier != null) return self.fail(position, error.ExpectedFunctionKeyword);
             return null;
         };
@@ -308,14 +308,16 @@ pub const Parser = struct {
         allocator: std.mem.Allocator,
         offset: *usize,
         receiver: ?ast.Expression,
+        external: bool,
     ) ParseError!?ast.FunctionSignature {
         var position = offset.*;
         _ = self.match(&position, .keyword_fn) orelse return null;
         const declared = try self.parseTypeParameters(allocator, &position, false);
         const name = try self.expectName(&position);
         var parameters: []ast.TypedName = &.{};
+        var variadic = false;
         if (self.match(&position, .left_parenthesis) != null) {
-            parameters = try self.parseParameters(allocator, &position);
+            parameters = try self.parseParameters(allocator, &position, if (external) &variadic else null);
             _ = try self.expect(&position, .right_parenthesis, error.ExpectedRightParenthesis);
         }
         var inferred_error_set: ?token.Location = null;
@@ -336,6 +338,7 @@ pub const Parser = struct {
             .name = name,
             .declared = declared,
             .parameters = parameters,
+            .variadic = variadic,
             .return_type = return_type,
             .inferred_error_set = inferred_error_set,
         };
@@ -345,10 +348,19 @@ pub const Parser = struct {
         self: *Parser,
         allocator: std.mem.Allocator,
         offset: *usize,
+        variadic: ?*bool,
     ) ParseError![]ast.TypedName {
         var position = offset.*;
         var parameters: std.ArrayList(ast.TypedName) = .empty;
         while (self.tokens[position].kind != .right_parenthesis) {
+            if (self.tokens[position].kind == .ellipsis) {
+                const marker = variadic orelse return self.fail(position, error.VariadicDefinition);
+                marker.* = true;
+                position += 1;
+                _ = self.match(&position, .comma);
+                if (self.tokens[position].kind != .right_parenthesis) return self.fail(position, error.VariadicNotLast);
+                break;
+            }
             const parameter = (try self.parseParameter(allocator, &position)) orelse {
                 return self.fail(position, error.ExpectedIdentifier);
             };
@@ -1604,7 +1616,7 @@ pub const Parser = struct {
             const start = position;
             if (self.isTypeDeclaration(position)) return self.fail(position, error.MisplacedTypeDeclaration);
             const modifier = try self.parseFunctionModifiers(&position);
-            const parsed = try self.parseFunctionSignature(allocator, &position, null);
+            const parsed = try self.parseFunctionSignature(allocator, &position, null, false);
             var signature = parsed orelse {
                 return self.fail(position, error.ExpectedFunctionKeyword);
             };
@@ -2929,6 +2941,8 @@ pub const ParseError = error{
     ExpectedColon,
     ExpectedFunctionKeyword,
     ExternalFunctionBody,
+    VariadicDefinition,
+    VariadicNotLast,
     ExpectedTypeParameter,
     ExpectedCase,
     ExpectedErrorCase,
@@ -3135,6 +3149,8 @@ fn describeError(parse_error: ParseError) []const u8 {
         error.ExpectedColon => "expected ':'",
         error.ExpectedFunctionKeyword => "expected 'fn' or 'struct'",
         error.ExternalFunctionBody => "external functions have no body",
+        error.VariadicDefinition => "only an external function can declare ...",
+        error.VariadicNotLast => "... must be last in the parameter list",
         error.ExpectedTypeParameter => "expected a type parameter, e.g. type T",
         error.ExpectedCase => "expected a case or a function",
         error.ExpectedErrorCase => "expected a case",
@@ -3411,6 +3427,39 @@ test "parseFunctionDeclaration: parses an external function" {
     try std.testing.expectEqualStrings("stdout_write", declaration.kind.function_declaration.name);
     try std.testing.expectEqual(1, declaration.kind.function_declaration.parameters.len);
     try std.testing.expectEqual(token.Location{ .row = 1, .column = 1 }, declaration.location);
+}
+
+test "parseFunctionDeclaration: accepts variadic externals with and without fixed parameters" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var lexer = @import("lexer.zig").Lexer.init(
+        \\external fn write(handle: *void, option: i32, ...) -> i32
+        \\external fn read(...)
+        \\external fn close(handle: *void,)
+    );
+    try lexer.lex(&arena);
+    var parser = Parser.init(lexer.tokens.items);
+    const module = try parser.parse(&arena);
+    try std.testing.expectEqual(2, module.declarations[0].kind.function_declaration.parameters.len);
+    try std.testing.expectEqual(0, module.declarations[1].kind.function_declaration.parameters.len);
+    try std.testing.expect(module.declarations[0].kind.function_declaration.variadic);
+    try std.testing.expect(module.declarations[1].kind.function_declaration.variadic);
+    try std.testing.expect(!module.declarations[2].kind.function_declaration.variadic);
+}
+
+test "parseParameters: rejects variadic definitions and parameters after the ellipsis" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]struct { source: []const u8, failure: ParseError }{
+        .{ .source = "fn write(...) = noop", .failure = error.VariadicDefinition },
+        .{ .source = "external fn write(..., value: i32)", .failure = error.VariadicNotLast },
+        .{ .source = "external fn write(value: i32, ..., ...)", .failure = error.VariadicNotLast },
+    }) |example| {
+        var lexer = @import("lexer.zig").Lexer.init(example.source);
+        try lexer.lex(&arena);
+        var parser = Parser.init(lexer.tokens.items);
+        try std.testing.expectError(example.failure, parser.parse(&arena));
+    }
 }
 
 test "parseFunctionDeclaration: rejects a body" {

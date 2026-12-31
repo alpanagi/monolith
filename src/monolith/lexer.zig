@@ -7,6 +7,7 @@ const types = core.types;
 const Failure = core.Failure;
 
 const three_character_symbols = std.StaticStringMap(token.TokenKind).initComptime(.{
+    .{ "...", .ellipsis },
     .{ "<<=", .shift_left_equals },
     .{ ">>=", .shift_right_equals },
 });
