@@ -1,5 +1,6 @@
 import mn
 import mn::network
+import mn::stream::Reader
 import mn::stream::Writer
 import mn::test::expect
 
@@ -721,6 +722,322 @@ test "write: translates an unmapped errno to Unknown"
 
     const socket = try network::open_socket(::IPv4, ::TCP)
     try expect(socket.write("abcd") == network::Error::Unknown)
+
+
+test "read: passes the socket handle and buffer to libc::recv"
+    const TestContext = struct
+        handle: i32
+        buffer: *void
+        length: usize
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+
+        fn recv(self: *Self, handle: i32, buffer: *void, length: usize, _: i32) -> isize
+            self.handle = handle
+            self.buffer = buffer
+            self.length = length
+            return 0
+
+    var context: TestContext = undefined
+    context.handle = -1
+    with libc::socket = TestContext::socket
+    with libc::recv = context.recv
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    var buffer: [4]u8 = { 11, 22, 33, 44 }
+    const destination = buffer[..]
+    _ = try socket.read(destination)
+
+    try expect(context.handle == 42)
+    try expect(context.buffer == mn::cast(*void, destination.pointer))
+    try expect(context.length == destination.length)
+
+
+test "read: returns the number of bytes received"
+    const TestContext = struct
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+
+        fn recv(_: i32, buffer: *void, _: usize, _: i32) -> isize
+            const bytes = mn::cast(*[many]u8, buffer)
+            bytes[0] = 55
+            bytes[1] = 66
+            return 2
+
+    with libc::socket = TestContext::socket
+    with libc::recv = TestContext::recv
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    var buffer: [4]u8 = { 11, 22, 33, 44 }
+    try expect((try socket.read(buffer[..])) == 2)
+    try expect(buffer[0] == 55 and buffer[1] == 66)
+
+
+test "read: preserves the remainder of the buffer"
+    const TestContext = struct
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+
+        fn recv(_: i32, buffer: *void, _: usize, _: i32) -> isize
+            const bytes = mn::cast(*[many]u8, buffer)
+            bytes[0] = 55
+            bytes[1] = 66
+            return 2
+
+    with libc::socket = TestContext::socket
+    with libc::recv = TestContext::recv
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    var buffer: [4]u8 = { 11, 22, 33, 44 }
+    _ = try socket.read(buffer[..])
+    const expected: [4]u8 = { 55, 66, 33, 44 }
+    try expect(buffer == expected)
+
+
+test "read: retries an interrupted read"
+    const TestContext = struct
+        interrupted: bool = false
+        value: i32 = libc::EINTR
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+
+        fn recv(self: *Self, _: i32, buffer: *void, _: usize, _: i32) -> isize
+            if (!self.interrupted)
+                self.interrupted = true
+                return -1
+
+            const bytes = mn::cast(*[many]u8, buffer)
+            bytes[0] = 55
+            bytes[1] = 66
+            return 2
+
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::recv = context.recv
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    var buffer: [4]u8 = { 11, 22, 33, 44 }
+    try expect((try socket.read(buffer[..])) == 2)
+    try expect(buffer[0] == 55 and buffer[1] == 66)
+
+
+test "read: skips empty buffers"
+    const TestContext = struct
+        attempted: bool = false
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+
+        fn recv(self: *Self, _: i32, _: *void, _: usize, _: i32) -> isize
+            self.attempted = true
+            return 0
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::recv = context.recv
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    var buffer: [4]u8 = { 11, 22, 33, 44 }
+    try expect((try socket.read(buffer[0..0])) == 0)
+    try expect(!context.attempted)
+
+
+test "read: translates ENOTCONN to NotConnected"
+    const TestContext = struct
+        value: i32 = libc::ENOTCONN
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_recv(_: i32, _: *void, _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::recv = TestContext::fail_recv
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    var buffer: [4]u8 = { 11, 22, 33, 44 }
+    try expect(socket.read(buffer[..]) == network::Socket::Error::NotConnected)
+
+
+test "read: translates EBADF to InvalidSocket"
+    const TestContext = struct
+        value: i32 = libc::EBADF
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_recv(_: i32, _: *void, _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::recv = TestContext::fail_recv
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    var buffer: [4]u8 = { 11, 22, 33, 44 }
+    try expect(socket.read(buffer[..]) == network::Error::InvalidSocket)
+
+
+test "read: translates ENOTSOCK to InvalidSocket"
+    const TestContext = struct
+        value: i32 = libc::ENOTSOCK
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_recv(_: i32, _: *void, _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::recv = TestContext::fail_recv
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    var buffer: [4]u8 = { 11, 22, 33, 44 }
+    try expect(socket.read(buffer[..]) == network::Error::InvalidSocket)
+
+
+test "read: translates ECONNRESET to ConnectionReset"
+    const TestContext = struct
+        value: i32 = libc::ECONNRESET
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_recv(_: i32, _: *void, _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::recv = TestContext::fail_recv
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    var buffer: [4]u8 = { 11, 22, 33, 44 }
+    try expect(socket.read(buffer[..]) == network::Socket::Error::ConnectionReset)
+
+
+test "read: translates ECONNREFUSED to ConnectionRefused"
+    const TestContext = struct
+        value: i32 = libc::ECONNREFUSED
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_recv(_: i32, _: *void, _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::recv = TestContext::fail_recv
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    var buffer: [4]u8 = { 11, 22, 33, 44 }
+    try expect(socket.read(buffer[..]) == network::Error::ConnectionRefused)
+
+
+test "read: translates ETIMEDOUT to ReadTimedOut"
+    const TestContext = struct
+        value: i32 = libc::ETIMEDOUT
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_recv(_: i32, _: *void, _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::recv = TestContext::fail_recv
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    var buffer: [4]u8 = { 11, 22, 33, 44 }
+    try expect(socket.read(buffer[..]) == network::Socket::Error::ReadTimedOut)
+
+
+test "read: translates EAGAIN to WouldBlock"
+    const TestContext = struct
+        value: i32 = libc::EAGAIN
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_recv(_: i32, _: *void, _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::recv = TestContext::fail_recv
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    var buffer: [4]u8 = { 11, 22, 33, 44 }
+    try expect(socket.read(buffer[..]) == network::Socket::Error::WouldBlock)
+
+
+test "read: translates ENETUNREACH to NetworkUnreachable"
+    const TestContext = struct
+        value: i32 = libc::ENETUNREACH
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_recv(_: i32, _: *void, _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::recv = TestContext::fail_recv
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    var buffer: [4]u8 = { 11, 22, 33, 44 }
+    try expect(socket.read(buffer[..]) == network::Error::NetworkUnreachable)
+
+
+test "read: translates EHOSTUNREACH to HostUnreachable"
+    const TestContext = struct
+        value: i32 = libc::EHOSTUNREACH
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_recv(_: i32, _: *void, _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::recv = TestContext::fail_recv
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    var buffer: [4]u8 = { 11, 22, 33, 44 }
+    try expect(socket.read(buffer[..]) == network::Error::HostUnreachable)
+
+
+test "read: translates ENOMEM to InsufficientResources"
+    const TestContext = struct
+        value: i32 = libc::ENOMEM
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_recv(_: i32, _: *void, _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::recv = TestContext::fail_recv
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    var buffer: [4]u8 = { 11, 22, 33, 44 }
+    try expect(socket.read(buffer[..]) == network::Error::InsufficientResources)
+
+
+test "read: translates an unmapped errno to Unknown"
+    const TestContext = struct
+        value: i32 = -1
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_recv(_: i32, _: *void, _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::recv = TestContext::fail_recv
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    var buffer: [4]u8 = { 11, 22, 33, 44 }
+    try expect(socket.read(buffer[..]) == network::Error::Unknown)
 
 
 test "opens and closes an IPv4 TCP socket"

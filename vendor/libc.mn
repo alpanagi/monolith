@@ -2,6 +2,7 @@ external fn __errno_location -> *i32
 external fn close(handle: i32) -> i32
 external fn connect(handle: i32, address: const(*sockaddr), length: u32) -> i32
 external fn htons(port: u16) -> u16
+external fn recv(handle: i32, buffer: *void, length: usize, flags: i32) -> isize
 external fn send(handle: i32, buffer: const(*void), length: usize, flags: i32) -> isize
 external fn socket(domain: i32, kind: i32, protocol: i32) -> i32
 
@@ -24,6 +25,7 @@ const ENETUNREACH: i32 = 101
 const ENOBUFS: i32 = 105
 const ENOMEM: i32 = 12
 const ENOTCONN: i32 = 107
+const ENOTSOCK: i32 = 88
 const EPERM: i32 = 1
 const EPIPE: i32 = 32
 const EPROTONOSUPPORT: i32 = 93

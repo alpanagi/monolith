@@ -11,9 +11,32 @@ struct Socket
         NotConnected
         ConnectionReset
         BrokenPipe
+        ReadTimedOut
         WriteTimedOut
         WouldBlock
         MessageTooLarge
+
+
+instance stream::Reader(Socket)
+    fn read(socket: const(*Socket), buffer: *[]u8) -> !usize
+        if (buffer.length == 0) return 0
+
+        while true
+            const count = libc::recv(socket.handle, buffer.pointer, buffer.length, 0)
+            if (count >= 0) return mn::convert(usize, count)
+
+            match libc::__errno_location().*
+                case (libc::EINTR) continue
+                case (libc::ENOTCONN) return Socket::Error::NotConnected
+                case (libc::EBADF, libc::ENOTSOCK) return mn::network::Error::InvalidSocket
+                case (libc::ECONNRESET) return Socket::Error::ConnectionReset
+                case (libc::ECONNREFUSED) return mn::network::Error::ConnectionRefused
+                case (libc::ETIMEDOUT) return Socket::Error::ReadTimedOut
+                case (libc::EAGAIN) return Socket::Error::WouldBlock
+                case (libc::ENETUNREACH) return mn::network::Error::NetworkUnreachable
+                case (libc::EHOSTUNREACH) return mn::network::Error::HostUnreachable
+                case (libc::ENOMEM) return mn::network::Error::InsufficientResources
+                else return mn::network::Error::Unknown
 
 
 instance stream::Writer(Socket)
