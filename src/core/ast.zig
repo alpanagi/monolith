@@ -7,7 +7,6 @@ const Value = @import("value.zig").Value;
 
 pub const module_root = "";
 pub const module_parent = "^";
-pub const module_vendor = "0vendor";
 pub const case_without_enum_message = "a leading :: names a case or a function of the expected type, and no enum or struct is expected here; use module:: for a declaration of this module, and the name of its error set for an error";
 pub const case_without_known_enum_message = "a leading :: names a case or a function of the expected type, and that type is not known from the surrounding code; use module:: for a declaration of this module";
 
@@ -1268,7 +1267,6 @@ pub fn renderPath(allocator: std.mem.Allocator, path: Path) std.mem.Allocator.Er
 pub fn renderName(name: []const u8) []const u8 {
     if (std.mem.eql(u8, name, module_root)) return "module";
     if (std.mem.eql(u8, name, module_parent)) return "parent";
-    if (std.mem.eql(u8, name, module_vendor)) return "vendor";
     return name;
 }
 

@@ -457,7 +457,7 @@ pub const Loader = struct {
             const names = try std.mem.concat(allocator, []const u8, &.{ &.{self.test_directory.?.path}, path[1..] });
             return std.fs.path.join(allocator, names);
         }
-        const names = try std.mem.concat(allocator, []const u8, &.{ &.{ self.chooseRoot(path[0]), ast.renderName(path[0]) }, path[1..] });
+        const names = try std.mem.concat(allocator, []const u8, &.{ &.{self.chooseRoot(path[0])}, path });
         return std.fs.path.join(allocator, names);
     }
 
@@ -535,10 +535,6 @@ pub const Loader = struct {
         for (declarations) |*declaration| {
             if (declaration.kind != .import) continue;
             const import = &declaration.kind.import;
-            if (isInstalledRoot(module_path[0]) and std.mem.eql(u8, import.path[0], "vendor")) {
-                import.path = try std.mem.concat(allocator, []const u8, &.{ &.{ast.module_vendor}, import.path[1..] });
-                continue;
-            }
             const count = ast.countRelativeNames(import.path);
             if (count == 0) continue;
             const base = findRelativeBase(module_path, import.path) orelse {
@@ -589,7 +585,7 @@ pub const LoadError = LexError ||
     error{ ReservedModuleName, ModuleNextToDirectory, InvalidModuleName, NoModuleAbove, RootImport };
 
 pub fn isRootModuleName(name: []const u8) bool {
-    return isName(name) and types.findBuiltInType(name) == null and !isLanguageModule(name);
+    return isName(name) and types.findBuiltInType(name) == null and !isInstalledRoot(name);
 }
 
 pub fn findRelativeBase(module_path: ast.Path, path: ast.Path) ?ast.Path {
@@ -625,7 +621,7 @@ pub fn isLanguageModule(name: []const u8) bool {
 }
 
 fn isInstalledRoot(name: []const u8) bool {
-    return isLanguageModule(name) or std.mem.eql(u8, name, ast.module_vendor);
+    return isLanguageModule(name) or std.mem.eql(u8, name, "vendor");
 }
 
 pub fn isLanguageNamespace(path: ast.Path) bool {
@@ -692,7 +688,7 @@ fn parseExposurePath(allocator: std.mem.Allocator, path: []const u8) std.mem.All
     var names = std.mem.splitSequence(u8, path, "::");
     while (names.next()) |name| {
         if (!isWord(name) or std.mem.eql(u8, name, "_")) return null;
-        if (parts.items.len == 0 and !isRootModuleName(name) and !isLanguageModule(name)) return null;
+        if (parts.items.len == 0 and !isRootModuleName(name) and !isInstalledRoot(name)) return null;
         try parts.append(allocator, name);
     }
     return parts.items;
@@ -2073,69 +2069,4 @@ test "resolveRelativeImports: rejects an import of the root of the program" {
     try std.testing.expectError(error.RootImport, loader.loadMainModule(&arena, io, "main"));
     try std.testing.expectEqualDeep(@as(ast.Path, &.{"shapes"}), loader.failure.?.module.?);
     try std.testing.expectEqualStrings("`parent` names the root of the program from `shapes`, and the root is not a module that can be imported", loader.failure.?.message);
-}
-
-test "loadMainModule: vendor imports load from their own roots in either order" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const io = std.testing.io;
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &directory.sub_path });
-    const program_path = try std.fs.path.join(allocator, &.{ root, "program" });
-    const compiler_path = try std.fs.path.join(allocator, &.{ root, "compiler" });
-    const program_vendor = try std.fs.path.join(allocator, &.{ program_path, "vendor", "example.mn" });
-    const compiler_vendor = try std.fs.path.join(allocator, &.{ compiler_path, "vendor", "example.mn" });
-
-    try directory.dir.createDirPath(io, "program/vendor");
-    try directory.dir.createDirPath(io, "compiler/mn");
-    try directory.dir.createDirPath(io, "compiler/vendor");
-    try directory.dir.writeFile(io, .{ .sub_path = "program/vendor/example.mn", .data = "" });
-    try directory.dir.writeFile(io, .{ .sub_path = "compiler/vendor/example.mn", .data = "" });
-    try directory.dir.writeFile(io, .{ .sub_path = "program/client.mn", .data = "import vendor::example" });
-    try directory.dir.writeFile(io, .{ .sub_path = "compiler/mn/client.mn", .data = "import vendor::example" });
-
-    for ([_][]const u8{
-        "import mn::client as installed\nimport client",
-        "import client\nimport mn::client as installed",
-    }) |source| {
-        try directory.dir.writeFile(io, .{ .sub_path = "program/main.mn", .data = source });
-        var loader = Loader.init(program_path, compiler_path);
-        try loader.loadMainModule(&arena, io, "main");
-
-        var program_vendor_count: usize = 0;
-        var compiler_vendor_count: usize = 0;
-        for (loader.modules.items) |module| {
-            if (std.mem.eql(u8, module.source_file, program_vendor)) program_vendor_count += 1;
-            if (std.mem.eql(u8, module.source_file, compiler_vendor)) compiler_vendor_count += 1;
-        }
-        try std.testing.expectEqual(1, compiler_vendor_count);
-        try std.testing.expectEqual(1, program_vendor_count);
-    }
-}
-
-test "loadMainModule: missing vendor imports do not fall through to the other root" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const io = std.testing.io;
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &directory.sub_path });
-    const program_path = try std.fs.path.join(allocator, &.{ root, "program" });
-    const compiler_path = try std.fs.path.join(allocator, &.{ root, "compiler" });
-
-    try directory.dir.createDirPath(io, "program/vendor");
-    try directory.dir.createDirPath(io, "compiler/mn");
-    try directory.dir.createDirPath(io, "compiler/vendor");
-    try directory.dir.writeFile(io, .{ .sub_path = "program/vendor/local.mn", .data = "" });
-    try directory.dir.writeFile(io, .{ .sub_path = "compiler/vendor/installed.mn", .data = "" });
-    try directory.dir.writeFile(io, .{ .sub_path = "program/main.mn", .data = "import vendor::installed\nimport mn::client" });
-    try directory.dir.writeFile(io, .{ .sub_path = "compiler/mn/client.mn", .data = "import vendor::local" });
-
-    var loader = Loader.init(program_path, compiler_path);
-    try loader.loadMainModule(&arena, io, "main");
-
-    try std.testing.expectEqual(2, loader.modules.items.len);
 }
