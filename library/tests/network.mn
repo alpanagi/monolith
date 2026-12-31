@@ -1,5 +1,6 @@
 import mn
 import mn::network
+import mn::stream::Writer
 import mn::test::expect
 
 import vendor::libc
@@ -391,6 +392,335 @@ test "connect: translates an unmapped errno to Unknown"
 
     const socket = try network::open_socket(::IPv4, ::TCP)
     try expect(network::connect(socket, ::IPv4 { { 127, 3, 5, 7 } }, 4660) == network::Error::Unknown)
+
+
+test "write: passes the socket handle and bytes to libc::send"
+    const TestContext = struct
+        handle: i32 = -1
+        payload_matches: bool = false
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+
+        fn send(self: *Self, handle: i32, bytes: const(*void), length: usize, _: i32) -> isize
+            if (length != 4) return -1
+            self.handle = handle
+            self.payload_matches = mn::memory::equal(mn::cast(const(*[many]u8), bytes)[0..length], "abcd")
+            return 4
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::send = context.send
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    try socket.write("abcd")
+
+    try expect(context.handle == 42)
+    try expect(context.payload_matches)
+
+
+test "write: sends the remaining bytes after a partial write"
+    const TestContext = struct
+        sent_prefix: bool = false
+        sent_suffix: bool = false
+        value: i32 = libc::EPIPE
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+
+        fn send(self: *Self, _: i32, bytes: const(*void), length: usize, _: i32) -> isize
+            if (!self.sent_prefix)
+                if (length != 4) return -1
+                if (!mn::memory::equal(mn::cast(const(*[many]u8), bytes)[0..length], "abcd")) return -1
+                self.sent_prefix = true
+                return 2
+
+            if (self.sent_suffix or length != 2) return -1
+            if (!mn::memory::equal(mn::cast(const(*[many]u8), bytes)[0..length], "cd")) return -1
+            self.sent_suffix = true
+            return 2
+
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::send = context.send
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    try socket.write("abcd")
+    try expect(context.sent_suffix)
+
+
+test "write: retries an interrupted write"
+    const TestContext = struct
+        interrupted: bool = false
+        sent: bool = false
+        value: i32 = libc::EPIPE
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+
+        fn send(self: *Self, _: i32, bytes: const(*void), length: usize, _: i32) -> isize
+            self.value = libc::EPIPE
+            if (self.sent or length != 4) return -1
+            if (!mn::memory::equal(mn::cast(const(*[many]u8), bytes)[0..length], "abcd")) return -1
+
+            if (!self.interrupted)
+                self.interrupted = true
+                self.value = libc::EINTR
+                return -1
+
+            self.sent = true
+            return 4
+
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::send = context.send
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    try socket.write("abcd")
+    try expect(context.sent)
+
+
+test "write: skips empty writes"
+    const TestContext = struct
+        attempted: bool = false
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+
+        fn send(self: *Self, _: i32, _: const(*void), _: usize, _: i32) -> isize
+            self.attempted = true
+            return 0
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::send = context.send
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    try socket.write("")
+    try expect(!context.attempted)
+
+
+test "write: translates ENOTCONN to NotConnected"
+    const TestContext = struct
+        value: i32 = libc::ENOTCONN
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_send(_: i32, _: const(*void), _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::send = TestContext::fail_send
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    try expect(socket.write("abcd") == network::Socket::Error::NotConnected)
+
+
+test "write: translates EBADF to InvalidSocket"
+    const TestContext = struct
+        value: i32 = libc::EBADF
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_send(_: i32, _: const(*void), _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::send = TestContext::fail_send
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    try expect(socket.write("abcd") == network::Error::InvalidSocket)
+
+
+test "write: translates ECONNRESET to ConnectionReset"
+    const TestContext = struct
+        value: i32 = libc::ECONNRESET
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_send(_: i32, _: const(*void), _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::send = TestContext::fail_send
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    try expect(socket.write("abcd") == network::Socket::Error::ConnectionReset)
+
+
+test "write: translates EPIPE to BrokenPipe"
+    const TestContext = struct
+        value: i32 = libc::EPIPE
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_send(_: i32, _: const(*void), _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::send = TestContext::fail_send
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    try expect(socket.write("abcd") == network::Socket::Error::BrokenPipe)
+
+
+test "write: translates ETIMEDOUT to WriteTimedOut"
+    const TestContext = struct
+        value: i32 = libc::ETIMEDOUT
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_send(_: i32, _: const(*void), _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::send = TestContext::fail_send
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    try expect(socket.write("abcd") == network::Socket::Error::WriteTimedOut)
+
+
+test "write: translates EAGAIN to WouldBlock"
+    const TestContext = struct
+        value: i32 = libc::EAGAIN
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_send(_: i32, _: const(*void), _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::send = TestContext::fail_send
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    try expect(socket.write("abcd") == network::Socket::Error::WouldBlock)
+
+
+test "write: translates EACCES to PermissionDenied"
+    const TestContext = struct
+        value: i32 = libc::EACCES
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_send(_: i32, _: const(*void), _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::send = TestContext::fail_send
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::UDP)
+    try expect(socket.write("abcd") == network::Error::PermissionDenied)
+
+
+test "write: translates EMSGSIZE to MessageTooLarge"
+    const TestContext = struct
+        value: i32 = libc::EMSGSIZE
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_send(_: i32, _: const(*void), _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::send = TestContext::fail_send
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::UDP)
+    try expect(socket.write("abcd") == network::Socket::Error::MessageTooLarge)
+
+
+test "write: translates ENETUNREACH to NetworkUnreachable"
+    const TestContext = struct
+        value: i32 = libc::ENETUNREACH
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_send(_: i32, _: const(*void), _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::send = TestContext::fail_send
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    try expect(socket.write("abcd") == network::Error::NetworkUnreachable)
+
+
+test "write: translates EHOSTUNREACH to HostUnreachable"
+    const TestContext = struct
+        value: i32 = libc::EHOSTUNREACH
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_send(_: i32, _: const(*void), _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::send = TestContext::fail_send
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    try expect(socket.write("abcd") == network::Error::HostUnreachable)
+
+
+test "write: translates ENOBUFS to InsufficientResources"
+    const TestContext = struct
+        value: i32 = libc::ENOBUFS
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_send(_: i32, _: const(*void), _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::send = TestContext::fail_send
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    try expect(socket.write("abcd") == network::Error::InsufficientResources)
+
+
+test "write: translates ENOMEM to InsufficientResources"
+    const TestContext = struct
+        value: i32 = libc::ENOMEM
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_send(_: i32, _: const(*void), _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::send = TestContext::fail_send
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    try expect(socket.write("abcd") == network::Error::InsufficientResources)
+
+
+test "write: translates an unmapped errno to Unknown"
+    const TestContext = struct
+        value: i32 = -1
+
+        fn socket(_: i32, _: i32, _: i32) -> i32 = 42
+        fn fail_send(_: i32, _: const(*void), _: usize, _: i32) -> isize = -1
+        fn __errno_location(self: *Self) -> *i32 = &self.value
+
+    var context: TestContext = {}
+    with libc::socket = TestContext::socket
+    with libc::send = TestContext::fail_send
+    with libc::__errno_location = context.__errno_location
+
+    const socket = try network::open_socket(::IPv4, ::TCP)
+    try expect(socket.write("abcd") == network::Error::Unknown)
 
 
 test "opens and closes an IPv4 TCP socket"

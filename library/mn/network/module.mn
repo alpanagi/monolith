@@ -17,7 +17,7 @@ fn open_socket(family: AddressFamily, protocol: Protocol) -> Error!Socket
         case (UDP) libc::SOCK_DGRAM
 
     const handle = libc::socket(domain, kind, 0)
-    if (handle >= 0) return { private.handle = handle }
+    if (handle >= 0) return { handle }
 
     return match libc::__errno_location().*
         case (libc::EACCES, libc::EPERM) Error::PermissionDenied
@@ -28,7 +28,7 @@ fn open_socket(family: AddressFamily, protocol: Protocol) -> Error!Socket
 
 
 fn close_socket(socket: Socket)
-    _ = libc::close(socket.private.handle)
+    _ = libc::close(socket.handle)
 
 
 fn connect(socket: Socket, address: IPAddress, port: u16) -> Error!void
@@ -39,7 +39,7 @@ fn connect(socket: Socket, address: IPAddress, port: u16) -> Error!void
             destination.sin_port = libc::htons(port)
             mn::memory::copy(mn::cast(*[many]u8, &destination.sin_addr.s_addr)[0..bytes.length], bytes[..])
             destination.sin_zero = { 0, 0, 0, 0, 0, 0, 0, 0 }
-            libc::connect(socket.private.handle, mn::cast(const(*libc::sockaddr), &destination), mn::convert(u32, mn::size(libc::sockaddr_in)))
+            libc::connect(socket.handle, mn::cast(const(*libc::sockaddr), &destination), mn::convert(u32, mn::size(libc::sockaddr_in)))
         case IPv6 { bytes }
             var destination: libc::sockaddr_in6 = undefined
             destination.sin6_family = mn::convert(u16, libc::AF_INET6)
@@ -47,7 +47,7 @@ fn connect(socket: Socket, address: IPAddress, port: u16) -> Error!void
             destination.sin6_flowinfo = 0
             mn::memory::copy(mn::cast(*[many]u8, &destination.sin6_addr.s6_addr32)[0..bytes.length], bytes[..])
             destination.sin6_scope_id = 0
-            libc::connect(socket.private.handle, mn::cast(const(*libc::sockaddr), &destination), mn::convert(u32, mn::size(libc::sockaddr_in6)))
+            libc::connect(socket.handle, mn::cast(const(*libc::sockaddr), &destination), mn::convert(u32, mn::size(libc::sockaddr_in6)))
 
     if (status == 0) return
 

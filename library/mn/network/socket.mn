@@ -1,2 +1,42 @@
+import mn
+import mn::stream
+
+import vendor::libc
+
+
 struct Socket
-    private handle: i32
+    handle: i32
+
+    error Error
+        NotConnected
+        ConnectionReset
+        BrokenPipe
+        WriteTimedOut
+        WouldBlock
+        MessageTooLarge
+
+
+instance stream::Writer(Socket)
+    fn write(socket: const(*Socket), bytes: const(*[]u8)) -> !void
+        var remaining = bytes
+        while remaining.length > 0
+            const count = libc::send(socket.handle, remaining.pointer, remaining.length, libc::MSG_NOSIGNAL)
+            if count > 0
+                remaining = remaining[mn::convert(usize, count)..]
+                continue
+            if (count == 0) return mn::network::Error::Unknown
+
+            match libc::__errno_location().*
+                case (libc::EINTR) continue
+                case (libc::ENOTCONN) return Socket::Error::NotConnected
+                case (libc::EBADF) return mn::network::Error::InvalidSocket
+                case (libc::ECONNRESET) return Socket::Error::ConnectionReset
+                case (libc::EPIPE) return Socket::Error::BrokenPipe
+                case (libc::ETIMEDOUT) return Socket::Error::WriteTimedOut
+                case (libc::EAGAIN) return Socket::Error::WouldBlock
+                case (libc::EACCES) return mn::network::Error::PermissionDenied
+                case (libc::EMSGSIZE) return Socket::Error::MessageTooLarge
+                case (libc::ENETUNREACH) return mn::network::Error::NetworkUnreachable
+                case (libc::EHOSTUNREACH) return mn::network::Error::HostUnreachable
+                case (libc::ENOBUFS, libc::ENOMEM) return mn::network::Error::InsufficientResources
+                else return mn::network::Error::Unknown
