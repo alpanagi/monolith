@@ -14449,6 +14449,44 @@ test "integration: builds and runs a program that reads values with catch unreac
     try std.testing.expectEqual(0, result.term.exited);
 }
 
+test "text.concatenate: joins compile-time strings and reflected type names without an allocator" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const allocator = arena.allocator();
+    const path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &directory.sub_path });
+    var loader = @import("monolith").Loader.init(path, "library");
+    const source =
+        \\import mn::memory
+        \\import mn::reflection
+        \\import mn::test::expect
+        \\import mn::text
+        \\
+        \\const empty = text::concatenate("", "")
+        \\
+        \\fn missing(type T) -> const(*[]u8)
+        \\    const message = text::concatenate("missing resource: ", reflection::name(T))
+        \\    return message
+        \\
+        \\fn main -> !void
+        \\    try expect(memory::equal(missing(u32), "missing resource: u32"))
+        \\    try expect(memory::equal(missing(bool), "missing resource: bool"))
+        \\    try expect(memory::equal(text::concatenate("", "right"), "right"))
+        \\    try expect(memory::equal(text::concatenate("left", ""), "left"))
+        \\    try expect(empty.length == 0)
+    ;
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "main.mn", .data = source });
+    try loader.loadMainModule(&arena, std.testing.io, "main");
+    var registry: types.Registry = .{};
+    var analyzer = @import("monolith").Analyzer.init(&arena, std.testing.io, &loader, &registry);
+    var generator = Generator.init(try analyzer.analyze());
+    const output_path = try std.fs.path.join(allocator, &.{ path, "build" });
+    try generator.generate(allocator, std.testing.io, "generators/c", output_path);
+    const result = try std.process.run(allocator, std.testing.io, .{ .argv = &.{"./build/main"}, .cwd = .{ .dir = directory.dir } });
+    try std.testing.expectEqual(0, result.term.exited);
+}
+
 test "Generator.generate: builds an executable that formats into a list of bytes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

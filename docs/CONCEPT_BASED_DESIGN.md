@@ -41,6 +41,8 @@ it functions. It is intuitive.
 - `create` and `destroy` belong to the concept responsible for another
   concept's lifetime. A device creates and destroys a fence with
   `device.create_fence()` and `device.destroy_fence(fence)`.
+- A concept's errors describe only failures of its own operations. Since a
+  device creates a fence, errors from creating the fence belong to the device.
 - Name domain operations in the language of the domain, such as `open` and
   `close` for a file. An `open` function may call `create`, which may call
   `init`. Likewise, `close` may call `destroy`, which may call `deinit`.

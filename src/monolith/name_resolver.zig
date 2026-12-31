@@ -5480,8 +5480,8 @@ pub const NameResolver = struct {
     fn failMissingModule(self: *NameResolver, location: token.Location, parent: ast.Path, name: []const u8) ResolveError {
         const allocator = self.arena.allocator();
         const separator = if (parent.len == 0) "" else "::";
-        const parent_name = try std.mem.join(allocator, "::", parent);
-        const message = try std.fmt.allocPrint(allocator, "there is no module {s}{s}{s}", .{ parent_name, separator, name });
+        const parent_name = try ast.renderPath(allocator, parent);
+        const message = try std.fmt.allocPrint(allocator, "there is no module {s}{s}{s}", .{ parent_name, separator, ast.renderName(name) });
         const name_error = self.fail(location, error.ModuleNotFound);
         self.failure.?.message = message;
         return name_error;

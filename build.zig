@@ -46,6 +46,12 @@ pub fn build(b: *std.Build) void {
     });
 
     b.installDirectory(.{
+        .source_dir = b.path("vendor"),
+        .install_dir = .bin,
+        .install_subdir = "vendor",
+    });
+
+    b.installDirectory(.{
         .source_dir = b.path("library/script"),
         .install_dir = .bin,
         .install_subdir = "script",
@@ -85,6 +91,7 @@ pub fn build(b: *std.Build) void {
 fn addInputMarker(b: *std.Build) std.Build.LazyPath {
     const inputs = b.addWriteFiles();
     _ = inputs.addCopyDirectory(b.path("library"), "library", .{});
+    _ = inputs.addCopyDirectory(b.path("vendor"), "vendor", .{});
     _ = inputs.addCopyDirectory(b.path("generators/c"), "generators/c", .{});
     return inputs.add("marker", "");
 }
