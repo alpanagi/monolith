@@ -1,6 +1,13 @@
 error Error
     PermissionDenied
-    UnsupportedFamily
+    UnsupportedAddressFamily
     UnsupportedProtocol
     InsufficientResources
+    AlreadyConnected
+    InvalidSocket
+    ConnectionRefused
+    NetworkUnreachable
+    HostUnreachable
+    ConnectionTimedOut
+    AddressUnavailable
     Unknown

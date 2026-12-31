@@ -1,8 +1,10 @@
 public import module::address_family::AddressFamily
 public import module::error::Error
+public import module::ip_address::IPAddress
 public import module::protocol::Protocol
 public import module::socket::Socket
 
+import mn
 import vendor::libc
 
 
@@ -19,7 +21,7 @@ fn open_socket(family: AddressFamily, protocol: Protocol) -> Error!Socket
 
     return match libc::__errno_location().*
         case (libc::EACCES, libc::EPERM) Error::PermissionDenied
-        case (libc::EAFNOSUPPORT) Error::UnsupportedFamily
+        case (libc::EAFNOSUPPORT) Error::UnsupportedAddressFamily
         case (libc::EPROTONOSUPPORT) Error::UnsupportedProtocol
         case (libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM) Error::InsufficientResources
         else Error::Unknown
@@ -27,3 +29,37 @@ fn open_socket(family: AddressFamily, protocol: Protocol) -> Error!Socket
 
 fn close_socket(socket: Socket)
     _ = libc::close(socket.private.handle)
+
+
+fn connect(socket: Socket, address: IPAddress, port: u16) -> Error!void
+    const status = match address
+        case IPv4 { bytes }
+            var destination: libc::sockaddr_in = undefined
+            destination.sin_family = mn::convert(u16, libc::AF_INET)
+            destination.sin_port = libc::htons(port)
+            mn::memory::copy(mn::cast(*[many]u8, &destination.sin_addr.s_addr)[0..bytes.length], bytes[..])
+            destination.sin_zero = { 0, 0, 0, 0, 0, 0, 0, 0 }
+            libc::connect(socket.private.handle, mn::cast(const(*libc::sockaddr), &destination), mn::convert(u32, mn::size(libc::sockaddr_in)))
+        case IPv6 { bytes }
+            var destination: libc::sockaddr_in6 = undefined
+            destination.sin6_family = mn::convert(u16, libc::AF_INET6)
+            destination.sin6_port = libc::htons(port)
+            destination.sin6_flowinfo = 0
+            mn::memory::copy(mn::cast(*[many]u8, &destination.sin6_addr.s6_addr32)[0..bytes.length], bytes[..])
+            destination.sin6_scope_id = 0
+            libc::connect(socket.private.handle, mn::cast(const(*libc::sockaddr), &destination), mn::convert(u32, mn::size(libc::sockaddr_in6)))
+
+    if (status == 0) return
+
+    return match libc::__errno_location().*
+        case (libc::EAFNOSUPPORT) Error::UnsupportedAddressFamily
+        case (libc::EISCONN) Error::AlreadyConnected
+        case (libc::EBADF) Error::InvalidSocket
+        case (libc::ECONNREFUSED) Error::ConnectionRefused
+        case (libc::ENETUNREACH) Error::NetworkUnreachable
+        case (libc::EHOSTUNREACH) Error::HostUnreachable
+        case (libc::ETIMEDOUT) Error::ConnectionTimedOut
+        case (libc::EACCES, libc::EPERM) Error::PermissionDenied
+        case (libc::EADDRNOTAVAIL) Error::AddressUnavailable
+        case (libc::ENOBUFS, libc::ENOMEM) Error::InsufficientResources
+        else Error::Unknown

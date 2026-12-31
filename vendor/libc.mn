@@ -1,16 +1,53 @@
 external fn __errno_location -> *i32
 external fn close(handle: i32) -> i32
+external fn connect(handle: i32, address: const(*sockaddr), length: u32) -> i32
+external fn htons(port: u16) -> u16
 external fn socket(domain: i32, kind: i32, protocol: i32) -> i32
 
 const AF_INET: i32 = 2
 const AF_INET6: i32 = 10
 const EACCES: i32 = 13
+const EADDRNOTAVAIL: i32 = 99
 const EAFNOSUPPORT: i32 = 97
+const EBADF: i32 = 9
+const ECONNREFUSED: i32 = 111
+const EHOSTUNREACH: i32 = 113
+const EISCONN: i32 = 106
 const EMFILE: i32 = 24
 const ENFILE: i32 = 23
+const ENETUNREACH: i32 = 101
 const ENOBUFS: i32 = 105
 const ENOMEM: i32 = 12
 const EPERM: i32 = 1
 const EPROTONOSUPPORT: i32 = 93
+const ETIMEDOUT: i32 = 110
 const SOCK_DGRAM: i32 = 2
 const SOCK_STREAM: i32 = 1
+
+
+external struct sockaddr
+    sa_family: u16
+    sa_data: [14]i8
+
+
+external struct sockaddr_in
+    sin_family: u16
+    sin_port: u16
+    sin_addr: in_addr
+    sin_zero: [8]u8
+
+
+external struct sockaddr_in6
+    sin6_family: u16
+    sin6_port: u16
+    sin6_flowinfo: u32
+    sin6_addr: in6_addr
+    sin6_scope_id: u32
+
+
+external struct in_addr
+    s_addr: u32
+
+
+external struct in6_addr
+    s6_addr32: [4]u32
