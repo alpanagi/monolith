@@ -7,6 +7,8 @@ const default_source_directory = "source";
 const default_test_directory = "tests";
 const main_file = "main.mn";
 const main_source = "fn main = noop\n";
+const git_ignore_file = ".gitignore";
+const git_ignore_source = "/build/\n";
 const build_file = "build.mn";
 const build_source =
     \\import mn::build::{ Build, Executable, TestSuite }
@@ -106,6 +108,20 @@ pub const ProjectInitializer = struct {
         const path = default_source_directory ++ std.fs.path.sep_str ++ main_file;
         directory.writeFile(io, .{ .sub_path = path, .data = main_source }) catch |write_error| {
             const message = try std.fmt.allocPrint(allocator, "cannot write '{s}': {t}", .{ path, write_error });
+            self.failure = .{ .message = message };
+            return write_error;
+        };
+        errdefer directory.deleteFile(io, path) catch {};
+        const git_ignore = directory.createFile(io, git_ignore_file, .{ .exclusive = true }) catch |create_error| {
+            if (create_error == error.PathAlreadyExists) return;
+            const message = try std.fmt.allocPrint(allocator, "cannot create '{s}': {t}", .{ git_ignore_file, create_error });
+            self.failure = .{ .message = message };
+            return create_error;
+        };
+        errdefer directory.deleteFile(io, git_ignore_file) catch {};
+        defer git_ignore.close(io);
+        git_ignore.writeStreamingAll(io, git_ignore_source) catch |write_error| {
+            const message = try std.fmt.allocPrint(allocator, "cannot write '{s}': {t}", .{ git_ignore_file, write_error });
             self.failure = .{ .message = message };
             return write_error;
         };
@@ -399,7 +415,7 @@ test "parseCommand: rejects an option without its value, a repeated option and a
     try std.testing.expectEqual(null, try parseCommand(allocator, &.{ "monolith", "test", "tests", "source" }));
 }
 
-test "ProjectInitializer.initialize: creates the source directory holding main.mn with an empty main" {
+test "ProjectInitializer.initialize: creates source/main.mn, build.mn and a .gitignore for the root build directory" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var directory = std.testing.tmpDir(.{ .iterate = true });
@@ -418,11 +434,33 @@ test "ProjectInitializer.initialize: creates the source directory holding main.m
         \\
     ;
     try std.testing.expectEqualStrings(expected_build, try directory.dir.readFileAlloc(std.testing.io, "build.mn", arena.allocator(), .unlimited));
+    try std.testing.expectEqualStrings("/build/\n", try directory.dir.readFileAlloc(std.testing.io, ".gitignore", arena.allocator(), .unlimited));
     var walker = try directory.dir.walk(arena.allocator());
     defer walker.deinit();
     var entry_count: usize = 0;
     while (try walker.next(std.testing.io)) |_| entry_count += 1;
-    try std.testing.expectEqual(@as(usize, 3), entry_count);
+    try std.testing.expectEqual(@as(usize, 4), entry_count);
+}
+
+test "ProjectInitializer.initialize: preserves an existing .gitignore, build directory and other files" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "*.log\n" });
+    try directory.dir.createDir(io, "build", .default_dir);
+    try directory.dir.writeFile(io, .{ .sub_path = "build/main", .data = "existing build" });
+    try directory.dir.writeFile(io, .{ .sub_path = "README.md", .data = "project" });
+    var initializer: ProjectInitializer = .{};
+
+    try initializer.initialize(allocator, io, directory.dir);
+    try directory.dir.access(io, "source/main.mn", .{});
+    try directory.dir.access(io, "build.mn", .{});
+    try std.testing.expectEqualStrings("*.log\n", try directory.dir.readFileAlloc(io, ".gitignore", allocator, .unlimited));
+    try std.testing.expectEqualStrings("existing build", try directory.dir.readFileAlloc(io, "build/main", allocator, .unlimited));
+    try std.testing.expectEqualStrings("project", try directory.dir.readFileAlloc(io, "README.md", allocator, .unlimited));
 }
 
 test "ProjectInitializer.initialize: leaves an existing source directory untouched" {
