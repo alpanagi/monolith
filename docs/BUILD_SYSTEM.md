@@ -6,7 +6,7 @@
   - `monolith build <file.mn> [--output <path>] [--library <name>]...`
   - `monolith test [<directory>] [--source <directory>] [--library <name>]...`
 - Options follow the file or directory in any order. `--output` and `--source` each occur at most once. `--library` can repeat. An invalid command, unknown option or missing option value produces an error showing the four forms.
-- `monolith init` takes no arguments. It creates `source/main.mn` containing `fn main = noop` in the current directory and creates nothing else. If any entry named `source` exists, the command reports it and makes no changes.
+- `monolith init` takes no arguments. It creates `source/main.mn` containing `fn main = noop` and a root `build.mn` that adds a default executable and test suite. If any entry named `source` or `build.mn` exists, the command reports it and makes no changes.
 - `--library <name>` links a program or test executable with a system library. The linker receives each `-l<name>` after the program's code, in command line order.
 
 ## Build Scripts

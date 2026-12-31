@@ -7,6 +7,16 @@ const default_source_directory = "source";
 const default_test_directory = "tests";
 const main_file = "main.mn";
 const main_source = "fn main = noop\n";
+const build_file = "build.mn";
+const build_source =
+    \\import mn::build::{ Build, Executable, TestSuite }
+    \\
+    \\
+    \\fn build(build: *Build) -> !void
+    \\    try build.add_executable(Executable::init({}))
+    \\    try build.add_test_suite(TestSuite::init({}))
+    \\
+;
 const source_extension = ".mn";
 const library_option = "--library";
 const output_option = "--output";
@@ -57,6 +67,16 @@ pub const ProjectInitializer = struct {
     failure: ?Failure = null,
 
     pub fn initialize(self: *ProjectInitializer, allocator: std.mem.Allocator, io: std.Io, directory: std.Io.Dir) InitializeError!void {
+        if (directory.statFile(io, build_file, .{ .follow_symlinks = false })) |_| {
+            self.failure = .{ .message = "'" ++ build_file ++ "' already exists" };
+            return error.PathAlreadyExists;
+        } else |stat_error| {
+            if (stat_error != error.FileNotFound) {
+                const message = try std.fmt.allocPrint(allocator, "cannot inspect '{s}': {t}", .{ build_file, stat_error });
+                self.failure = .{ .message = message };
+                return stat_error;
+            }
+        }
         directory.createDir(io, default_source_directory, .default_dir) catch |create_error| {
             if (create_error == error.PathAlreadyExists) {
                 self.failure = .{ .message = "'" ++ default_source_directory ++ "' already exists" };
@@ -65,6 +85,23 @@ pub const ProjectInitializer = struct {
             const message = try std.fmt.allocPrint(allocator, "cannot create '{s}': {t}", .{ default_source_directory, create_error });
             self.failure = .{ .message = message };
             return create_error;
+        };
+        errdefer directory.deleteDir(io, default_source_directory) catch {};
+        const build = directory.createFile(io, build_file, .{ .exclusive = true }) catch |create_error| {
+            if (create_error == error.PathAlreadyExists) {
+                self.failure = .{ .message = "'" ++ build_file ++ "' already exists" };
+                return create_error;
+            }
+            const message = try std.fmt.allocPrint(allocator, "cannot create '{s}': {t}", .{ build_file, create_error });
+            self.failure = .{ .message = message };
+            return create_error;
+        };
+        errdefer directory.deleteFile(io, build_file) catch {};
+        defer build.close(io);
+        build.writeStreamingAll(io, build_source) catch |write_error| {
+            const message = try std.fmt.allocPrint(allocator, "cannot write '{s}': {t}", .{ build_file, write_error });
+            self.failure = .{ .message = message };
+            return write_error;
         };
         const path = default_source_directory ++ std.fs.path.sep_str ++ main_file;
         directory.writeFile(io, .{ .sub_path = path, .data = main_source }) catch |write_error| {
@@ -76,6 +113,7 @@ pub const ProjectInitializer = struct {
 };
 
 pub const InitializeError = std.mem.Allocator.Error ||
+    std.Io.Dir.StatFileError ||
     std.Io.Dir.CreateDirError ||
     std.Io.Dir.WriteFileError;
 
@@ -370,15 +408,21 @@ test "ProjectInitializer.initialize: creates the source directory holding main.m
 
     try initializer.initialize(arena.allocator(), std.testing.io, directory.dir);
     try std.testing.expectEqualStrings("fn main = noop\n", try directory.dir.readFileAlloc(std.testing.io, "source/main.mn", arena.allocator(), .unlimited));
+    const expected_build =
+        \\import mn::build::{ Build, Executable, TestSuite }
+        \\
+        \\
+        \\fn build(build: *Build) -> !void
+        \\    try build.add_executable(Executable::init({}))
+        \\    try build.add_test_suite(TestSuite::init({}))
+        \\
+    ;
+    try std.testing.expectEqualStrings(expected_build, try directory.dir.readFileAlloc(std.testing.io, "build.mn", arena.allocator(), .unlimited));
     var walker = try directory.dir.walk(arena.allocator());
     defer walker.deinit();
-    const source = (try walker.next(std.testing.io)).?;
-    try std.testing.expectEqualStrings("source", source.path);
-    try std.testing.expectEqual(.directory, source.kind);
-    const main = (try walker.next(std.testing.io)).?;
-    try std.testing.expectEqualStrings("source" ++ std.fs.path.sep_str ++ "main.mn", main.path);
-    try std.testing.expectEqual(.file, main.kind);
-    try std.testing.expectEqual(null, try walker.next(std.testing.io));
+    var entry_count: usize = 0;
+    while (try walker.next(std.testing.io)) |_| entry_count += 1;
+    try std.testing.expectEqual(@as(usize, 3), entry_count);
 }
 
 test "ProjectInitializer.initialize: leaves an existing source directory untouched" {
@@ -411,6 +455,22 @@ test "ProjectInitializer.initialize: leaves an existing file named source untouc
     try std.testing.expectError(error.PathAlreadyExists, initializer.initialize(arena.allocator(), std.testing.io, directory.dir));
     try std.testing.expectEqualStrings("'source' already exists", initializer.failure.?.message);
     try std.testing.expectEqualStrings("notes", try directory.dir.readFileAlloc(std.testing.io, "source", arena.allocator(), .unlimited));
+}
+
+test "ProjectInitializer.initialize: leaves an existing build.mn untouched" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var directory = std.testing.tmpDir(.{ .iterate = true });
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "build.mn", .data = "existing build" });
+    var initializer: ProjectInitializer = .{};
+
+    try std.testing.expectError(error.PathAlreadyExists, initializer.initialize(arena.allocator(), std.testing.io, directory.dir));
+    try std.testing.expectEqualStrings("'build.mn' already exists", initializer.failure.?.message);
+    try std.testing.expectEqualStrings("existing build", try directory.dir.readFileAlloc(std.testing.io, "build.mn", arena.allocator(), .unlimited));
+    var iterator = directory.dir.iterate();
+    try std.testing.expectEqualStrings("build.mn", (try iterator.next(std.testing.io)).?.name);
+    try std.testing.expectEqual(null, try iterator.next(std.testing.io));
 }
 
 test "TestRunner.run: reports an executable it cannot start" {
